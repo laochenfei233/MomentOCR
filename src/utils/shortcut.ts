@@ -11,6 +11,13 @@
 
 export type ShortcutAction = 'screenshot' | 'copy' | 'translate';
 
+/** 动作的中文名：主界面横幅等非设置页场景要按名字指出哪条热键出了问题 */
+export const SHORTCUT_ACTION_LABELS: Record<string, string> = {
+  screenshot: '截图识别',
+  copy: '复制文本',
+  translate: '翻译',
+};
+
 export const DEFAULT_SHORTCUTS: Record<ShortcutAction, string> = {
   screenshot: 'CmdOrCtrl+Shift+S',
   copy: 'CmdOrCtrl+Shift+C',

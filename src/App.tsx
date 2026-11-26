@@ -11,7 +11,7 @@ import { useOcrStore } from './stores/ocrStore';
 import { useSettingsStore } from './stores/settingsStore';
 import { builtinPlugins, findPlugin, runOcr } from './plugins';
 import { GOOGLE_TARGET_CODES } from './utils/languages';
-import { validateShortcut, type ShortcutRegistration } from './utils/shortcut';
+import { validateShortcut, SHORTCUT_ACTION_LABELS, type ShortcutRegistration } from './utils/shortcut';
 import { fetchLatestRelease, cmpVersion } from './utils/updateCheck';
 
 type Tab = 'screenshot' | 'file' | 'settings' | 'snipaste';
@@ -142,6 +142,9 @@ function App() {
 
   // 注册全局快捷键
   const [shortcutIssues, setShortcutIssues] = useState<Record<string, string>>({});
+  // 注册失败此前只在设置页可见，主界面按热键毫无反馈；启动横幅让冲突第一眼可见
+  const [shortcutBannerClosed, setShortcutBannerClosed] = useState(false);
+  const shortcutIssueEntries = Object.entries(shortcutIssues);
   useEffect(() => {
     const registerAll = async () => {
       // 先本地拦截：无修饰键的组合、其他软件的退出/关闭键都不送去注册，
@@ -353,6 +356,26 @@ function App() {
           </div>
         )}
       </header>
+
+      {!shortcutBannerClosed && shortcutIssueEntries.length > 0 && (
+        <div style={{
+          padding: '8px 16px',
+          fontSize: 12,
+          color: '#FF9500',
+          background: 'rgba(255,149,0,0.08)',
+          borderBottom: '0.5px solid rgba(255,149,0,0.25)',
+          display: 'flex',
+          alignItems: 'center',
+          gap: 6,
+        }}>
+          <span>⚠</span>
+          <span style={{ flex: 1 }}>
+            {shortcutIssueEntries.map(([action, msg]) => `${SHORTCUT_ACTION_LABELS[action] || action}热键${msg}`).join('；')}
+          </span>
+          <button onClick={() => setShowSettings(true)} style={{ background: 'none', border: 'none', color: '#007AFF', cursor: 'pointer', fontSize: 12, whiteSpace: 'nowrap' }}>去设置</button>
+          <button onClick={() => setShortcutBannerClosed(true)} title='不再提示' style={{ background: 'none', border: 'none', color: '#8E8E93', cursor: 'pointer', fontSize: 12 }}>✕</button>
+        </div>
+      )}
 
       <main className="main-content">
         {showSidebar && (
