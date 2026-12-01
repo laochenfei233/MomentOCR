@@ -23,52 +23,38 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # 标准变体：推理器在设置里按需下载
+          # 单一安装包：llama.cpp 与 Python 运行时都打进安装包
           - platform: windows-latest
             target: x86_64-pc-windows-msvc
             label: windows-x64
-            variant: standard
           - platform: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
             label: linux-x64
-            variant: standard
           - platform: macos-latest
             target: aarch64-apple-darwin
             label: macos-arm64
-            variant: standard
           - platform: macos-latest
             target: x86_64-apple-darwin
             label: macos-x64
-            variant: standard
-          # -local-inference 变体：llama.cpp 推理器打进安装包（国内免下 23MB，规避不稳的代理源）
-          - platform: windows-latest
-            target: x86_64-pc-windows-msvc
-            label: windows-x64-local-inference
-            variant: local-inference
-          - platform: ubuntu-22.04
-            target: x86_64-unknown-linux-gnu
-            label: linux-x64-local-inference
-            variant: local-inference
-          - platform: macos-latest
-            target: aarch64-apple-darwin
-            label: macos-arm64-local-inference
-            variant: local-inference
-          - platform: macos-latest
-            target: x86_64-apple-darwin
-            label: macos-x64-local-inference
-            variant: local-inference
     steps:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      # 变体构建：下载 llama.cpp 官方预编译 CPU 包解进资源目录，并生成
-      # 带 productName 后缀与额外 resources 的 tauri 配置 override。
-      # runner 直连 GitHub 不限速；标准变体不做任何事，构建路径完全不受影响。
-      - name: Prepare bundled inference runtime
-        if: matrix.variant == 'local-inference'
+      # 单一安装包：下载 llama.cpp 官方预编译 CPU 包与 Python 运行时归档，
+      # 都按固定 sha256 校验后放进资源目录，再生成只追加 resources 的 override。
+      # runner 直连 GitHub / python.org 不限速，构建路径对四个平台一致。
+      - name: Prepare bundled runtimes
         shell: bash
         run: |
           set -euo pipefail
+          # macOS 默认没有 GNU coreutils 的 sha256sum，退回系统自带的 shasum
+          verify_sha256() {
+            if command -v sha256sum >/dev/null 2>&1; then
+              echo "$1  $2" | sha256sum -c -
+            else
+              echo "$1  $2" | shasum -a 256 -c -
+            fi
+          }
           case "${{ matrix.target }}" in
             x86_64-pc-windows-msvc)   ASSET=llama-b11932-bin-win-cpu-x64.zip ; EXPECTED_SHA256=1b57df69f58dc1bfab83c4743a443b1c4973e7f83283ac7a39239e496815d0a3 ;;
             aarch64-apple-darwin)     ASSET=llama-b11932-bin-macos-arm64.tar.gz ; EXPECTED_SHA256=1466def22e5f6c3f1a8f0d9e4e93daa86992c18447dba1d7de5e4465c088e223 ;;
@@ -82,7 +68,7 @@ jobs:
           # 下载即校验：摘要不符 fail-closed，绝不把被替换的二进制打进安装包
           # （审计 run-1: release-ci.llama-runtime.unverified-download；
           #   摘要与 src-tauri/src/translate_engine.rs 的 llama_asset_sha256 一致）
-          echo "$EXPECTED_SHA256  llama-runtime-archive" | sha256sum -c -
+          verify_sha256 "$EXPECTED_SHA256" llama-runtime-archive
           case "$ASSET" in
             # runner 的 bash tar 是 GNU tar，读不了 zip；zip 一律走 python zipfile
             *.zip)   python -c "import zipfile; zipfile.ZipFile('llama-runtime-archive').extractall('src-tauri/resources/llama-runtime')" ;;
@@ -92,13 +78,44 @@ jobs:
           test -n "$(find src-tauri/resources/llama-runtime -name 'llama-server*')" \
             || { echo "::error title=llama.cpp extract::没解出 llama-server"; exit 1; }
           du -sh src-tauri/resources/llama-runtime
-          # 只改 resources，不动 productName：软件本体（应用名/安装目录/卸载项）
-          # 必须与标准版一致，安装包文件名在 Collect 步骤重命名做区分
+
+          # Python 运行时：预置归档，本地识别组件首次安装只解压、不再下载。
+          # 名字固定为 python-runtime.zip / .tar.gz，Rust 侧按这个名字探测。
+          # sha256 与 src-tauri/src/local_engine.rs 的 EMBED_SHA256 / STANDALONE_SHA256 一致。
+          mkdir -p src-tauri/resources/python-runtime
+          case "${{ matrix.target }}" in
+            x86_64-pc-windows-msvc)
+              PY_ASSET=python-3.12.10-embed-amd64.zip
+              PY_URL=https://www.python.org/ftp/python/3.12.10/$PY_ASSET
+              PY_SHA256=4acbed6dd1c744b0376e3b1cf57ce906f9dc9e95e68824584c8099a63025a3c3
+              PY_OUT=python-runtime.zip ;;
+            aarch64-apple-darwin)
+              PY_ASSET=cpython-3.12.10+20250409-aarch64-apple-darwin-install_only.tar.gz
+              PY_URL=https://github.com/astral-sh/python-build-standalone/releases/download/20250409/$PY_ASSET
+              PY_SHA256=2d6477ecd10191675b7e7979e4b9e811fef36833ef3a7f3aa445eec305ce59a2
+              PY_OUT=python-runtime.tar.gz ;;
+            x86_64-apple-darwin)
+              PY_ASSET=cpython-3.12.10+20250409-x86_64-apple-darwin-install_only.tar.gz
+              PY_URL=https://github.com/astral-sh/python-build-standalone/releases/download/20250409/$PY_ASSET
+              PY_SHA256=d0d51fa22c0e99b58de1b1b4baeca467d6fd0a1424c7509ea280c0796306c481
+              PY_OUT=python-runtime.tar.gz ;;
+            x86_64-unknown-linux-gnu)
+              PY_ASSET=cpython-3.12.10+20250409-x86_64-unknown-linux-gnu-install_only.tar.gz
+              PY_URL=https://github.com/astral-sh/python-build-standalone/releases/download/20250409/$PY_ASSET
+              PY_SHA256=e9cf6f7da499a4400ba30ae1da8f7ef25ce97827bd8c1084717aa05438035186
+              PY_OUT=python-runtime.tar.gz ;;
+            *) echo "::error title=python runtime asset::未映射的目标 ${{ matrix.target }}"; exit 1 ;;
+          esac
+          curl -fL --retry 3 -o "src-tauri/resources/python-runtime/$PY_OUT" "$PY_URL"
+          verify_sha256 "$PY_SHA256" "src-tauri/resources/python-runtime/$PY_OUT"
+          ls -lh src-tauri/resources/python-runtime
+
+          # 单安装包：只追加两个 resources，不动 productName / 应用名 / 安装目录
           node -e '
             const fs = require("fs");
             const conf = JSON.parse(fs.readFileSync("src-tauri/tauri.conf.json", "utf8"));
-            conf.bundle.resources.push("resources/llama-runtime/");
-            fs.writeFileSync("src-tauri/tauri.local-inference.conf.json", JSON.stringify(conf, null, 2));
+            conf.bundle.resources.push("resources/llama-runtime/", "resources/python-runtime/");
+            fs.writeFileSync("src-tauri/tauri.bundled.conf.json", JSON.stringify(conf, null, 2));
           '
 
       - name: Install Linux dependencies
@@ -159,16 +176,14 @@ jobs:
         with:
           # 只有推 tag 才生成（草稿）release；手动触发仅构建并上传运行页产物，
           # 避免测试运行反复产生草稿，装包直接从 Actions 运行页下载即可。
-          # local-inference 变体的产物名与标准版相同，不能直接传（会撞 release 资产），
-          # 改为跳过 tauri-action 上传，由下面的重命名步骤改完名再传
-          # 不上传 release：8 个 job 并行各自 gh release create 会建出多个同名草稿
+          # 不上传 release：4 个 job 并行各自 gh release create 会建出多个同名草稿
           # （v0.3.3 实测建了 6 个），统一由下面的 publish job 汇总上传
           tagName: ''
           releaseName: 须臾OCR v__VERSION__
           releaseBody: |
             ## 须臾OCR v__VERSION__
 
-            下载对应平台的安装包：
+            下载对应平台的安装包（已内置 llama.cpp 与 Python 运行时）：
 
             | 平台 | 文件 |
             | --- | --- |
@@ -179,8 +194,8 @@ jobs:
             > macOS 安装包未做代码签名，首次打开需在「系统设置 → 隐私与安全性」中点击「仍要打开」。
           releaseDraft: true
           prerelease: false
-          # -local-inference 变体用生成的 override（只追加资源）+ 打进 llama-runtime 资源
-          args: --target ${{ matrix.target }} --verbose ${{ matrix.variant == 'local-inference' && '--config src-tauri/tauri.local-inference.conf.json' || '' }}
+          # 单一安装包：用生成的 override 追加 llama-runtime / python-runtime 资源
+          args: --target ${{ matrix.target }} --verbose --config src-tauri/tauri.bundled.conf.json
 
       # 把安装包汇总到运行页摘要并作为运行产物上传：不用再翻 Releases 里的草稿
       - name: Collect installers
@@ -194,13 +209,6 @@ jobs:
               \( -name '*.exe' -o -name '*.msi' -o -name '*.dmg' \
                  -o -name '*.AppImage' -o -name '*.deb' -o -name '*.rpm' \) \
               -exec cp {} dist-installers/ \;
-          fi
-          # 变体的软件名与标准版一致，产物文件名在这里加后缀做区分
-          if [ "${{ matrix.variant }}" = "local-inference" ]; then
-            for f in dist-installers/MomentOCR*; do
-              [ -e "$f" ] || continue
-              mv "$f" "${f/MomentOCR/MomentOCR-local-inference}"
-            done
           fi
           count=$(find dist-installers -type f | wc -l)
           echo "收集到 $count 个安装包"

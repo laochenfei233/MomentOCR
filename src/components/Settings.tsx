@@ -31,12 +31,14 @@ const TRANSLATE_QUANTS = [
 /** 本地组件总览：OCR 用隔离运行时，translate（HY-MT 翻译）独立装配 */
 interface ComponentsStatus {
   runtime_installed: boolean;
+  /** 安装包是否内置 Python 运行时（内置时首次安装只解压，不下载） */
+  runtime_bundled: boolean;
   runtime_download_mb: number;
   ocr: ComponentStatus;
   /** Indra 识别引擎（独立 site，与 RapidOCR 互不影响） */
   indra: ComponentStatus;
   translate: ComponentStatus;
-  /** -local-inference 变体把 llama.cpp 打进了安装包，推理器无需下载 */
+  /** 安装包是否内置 llama.cpp 推理器（0.4.0 起正式安装包恒为 true） */
   translate_runtime_bundled: boolean;
   runtime_bytes: number;
 }
@@ -329,6 +331,7 @@ function Settings({ shortcutIssues = {}, autostartIssue = null }: {
                   status={components?.ocr ?? null}
                   bundled={false}
                   runtimeInstalled={components?.runtime_installed ?? false}
+                  runtimeBundled={components?.runtime_bundled ?? false}
                   runtimeDownloadMb={components?.runtime_download_mb ?? 12}
                   busy={engineBusy === 'ocr'}
                   progress={engineBusy === 'ocr' ? engineProgress : null}
@@ -351,6 +354,7 @@ function Settings({ shortcutIssues = {}, autostartIssue = null }: {
                   status={components?.indra ?? null}
                   bundled={false}
                   runtimeInstalled={components?.runtime_installed ?? false}
+                  runtimeBundled={components?.runtime_bundled ?? false}
                   runtimeDownloadMb={components?.runtime_download_mb ?? 12}
                   busy={engineBusy === 'indra'}
                   progress={engineBusy === 'indra' ? engineProgress : null}
@@ -838,7 +842,7 @@ function PluginApiKeyConfig({ pluginId, fields, listProvider, defaultBaseUrl, en
   );
 }
 
-function LocalComponentPanel({ id, title, description, status, bundled, runtimeInstalled, runtimeDownloadMb, busy, progress, msg, onInstall, onRemove, onRefresh }: {
+function LocalComponentPanel({ id, title, description, status, bundled, runtimeInstalled, runtimeBundled, runtimeDownloadMb, busy, progress, msg, onInstall, onRemove, onRefresh }: {
   id: 'ocr' | 'indra' | 'screenshot';
   title: string;
   description: string;
@@ -846,6 +850,8 @@ function LocalComponentPanel({ id, title, description, status, bundled, runtimeI
   /** 安装包里是否已经带了这个组件（Windows 的截图覆盖层） */
   bundled: boolean;
   runtimeInstalled: boolean;
+  /** 安装包是否内置 Python 运行时（内置时无需再算运行时下载量） */
+  runtimeBundled: boolean;
   runtimeDownloadMb: number;
   busy: boolean;
   progress: LocalEngineProgress | null;
@@ -857,8 +863,8 @@ function LocalComponentPanel({ id, title, description, status, bundled, runtimeI
   const installed = !!status?.installed;
   const failed = !!msg && (msg.startsWith('安装失败') || msg.startsWith('移除失败'));
   const toMb = (bytes: number) => Math.round(bytes / 1048576);
-  // 第一次装组件时还要把共享的运行时一起下下来
-  const downloadHint = (status?.download_mb ?? 0) + (runtimeInstalled ? 0 : runtimeDownloadMb);
+  // 第一次装组件时还要把共享的运行时一起下下来；安装包内置时只解压
+  const downloadHint = (status?.download_mb ?? 0) + (runtimeInstalled || runtimeBundled ? 0 : runtimeDownloadMb);
   const buttonStyle: React.CSSProperties = {
     padding: '6px 12px', border: 'none', borderRadius: 12, fontSize: 12, fontWeight: 600,
   };
@@ -912,7 +918,11 @@ function LocalComponentPanel({ id, title, description, status, bundled, runtimeI
       ) : (
         <p style={{ fontSize: 11, color: '#8E8E93', marginTop: 8, lineHeight: 1.6 }}>
           {description} 按需下载：约 {status?.download_mb ?? 0} MB
-          {runtimeInstalled ? '' : `，首次还需下载共享运行时约 ${runtimeDownloadMb} MB`}
+          {runtimeInstalled
+            ? ''
+            : runtimeBundled
+              ? '，安装包已内置 Python 运行时，安装时优先解压'
+              : `，首次还需下载共享运行时约 ${runtimeDownloadMb} MB`}
           ，磁盘约 {status?.disk_mb ?? 0} MB，不改动也不需要系统里预先装 Python。
         </p>
       ))}
@@ -923,7 +933,7 @@ function LocalComponentPanel({ id, title, description, status, bundled, runtimeI
 /** 本地翻译（HY-MT）的安装面板：装配线不依赖 Python 运行时，文案与 LocalComponentPanel 分开 */
 function TranslateComponentPanel({ status, bundledRuntime, quant, onQuantChange, busy, progress, msg, onInstall, onRemove, onRefresh }: {
   status: ComponentStatus | null;
-  /** 安装包是否已内置 llama.cpp 推理器（-local-inference 变体） */
+  /** 安装包是否已内置 llama.cpp 推理器（0.4.0 起正式安装包恒为 true） */
   bundledRuntime: boolean;
   /** 用户选择的档位（未安装时生效；已安装则展示后端回报的实际档位） */
   quant: string;

@@ -1,18 +1,19 @@
 //! 本地组件的「隔离运行时」。
 //!
-//! 安装包里不带 Python，用户也不需要自己配环境：只有主动点「下载并安装」时，
-//! 才把 embeddable Python + 需要的包装进应用自己的数据目录。全程不碰用户的全局
-//! site-packages，卸载时删掉这个目录即可。
+//! 用户不需要自己配环境：0.4.0 起正式安装包内置 Python 运行时归档，只有主动点
+//! 「下载并安装」组件时，才把它解压进应用自己的数据目录（内置资源缺失/损坏的
+//! 开发构建回退到下载）。全程不碰用户的全局 site-packages，卸载时删掉这个目录即可。
 //!
-//! 两个组件共用一个运行时，各自记录装了哪些文件（清单在 `state/<id>.json`），
+//! 两个识别引擎共用一个运行时，各自记录装了哪些文件（清单在 `state/<id>.json`），
 //! 所以能精确移除单个组件、并算出它占了多少磁盘：
-//!   · ocr        → rapidocr + onnxruntime（本地识别引擎，约 112 MB 下载 / 271 MB 磁盘）
-//!   · screenshot → PyQt5（截图覆盖层，约 55 MB 下载 / 150 MB 磁盘）
+//!   · ocr   → rapidocr + onnxruntime（本地识别引擎，约 112 MB 下载 / 271 MB 磁盘）
+//!   · indra → indra-ocr（本地识别引擎，模型 85 MB，独立 site）
 //!
 //! 装配步骤：
-//!   1. 下载解释器：Windows 用 python.org 的 embeddable 包；macOS/Linux 没有 embeddable
-//!      发行版，改用 python-build-standalone 的可重定位构建（归档按架构分 Intel / ARM）。
-//!      两边都是国内主源 + 官方回退
+//!   1. 取解释器：优先解压安装包内置的 `resources/python-runtime/<归档>`；没有内置
+//!      资源时下载——Windows 用 python.org 的 embeddable 包，macOS/Linux 没有
+//!      embeddable 发行版，改用 python-build-standalone 的可重定位构建（归档按
+//!      架构分 Intel / ARM）。下载时国内主源 + 官方回退
 //!   2. 解压到 `<root>/runtime`。unix 归档整棵都在 `python/` 下，剥掉这一层，落点与
 //!      Windows 对齐（`runtime/python.exe` / `runtime/bin/python3`）
 //!   3. 引导 pip/setuptools/wheel：直接把 wheel 解包进 `<root>/site`（unix 的 standalone
@@ -78,6 +79,13 @@ const STANDALONE_SHA256: [(&str, &str); 4] = [
 const RUNTIME_ARCHIVE: &str = "python-embed.zip";
 #[cfg(not(windows))]
 const RUNTIME_ARCHIVE: &str = "python-standalone.tar.gz";
+/// 安装包内置的 Python 运行时归档名（CI 按平台放固定名字）
+#[cfg(windows)]
+const BUNDLED_RUNTIME_ARCHIVE: &str = "python-runtime.zip";
+#[cfg(not(windows))]
+const BUNDLED_RUNTIME_ARCHIVE: &str = "python-runtime.tar.gz";
+/// tauri 按资源在 src-tauri 下的相对路径原样安装；开发期也能从 src-tauri 找到
+const BUNDLED_RUNTIME_RELATIVES: [&str; 2] = ["resources/python-runtime", "python-runtime"];
 /// pip 源：清华 → 阿里 → 官方
 const PIP_INDEXES: [&str; 3] = [
     "https://pypi.tuna.tsinghua.edu.cn/simple",
@@ -217,15 +225,18 @@ pub struct ComponentStatus {
 
 #[derive(Serialize)]
 pub struct Status {
-    /// 共享的解释器 + 引导工具链装好了吗（没装时首次还要多下约 12 MB）
+    /// 共享的解释器 + 引导工具链装好了吗（没装时首次还要多下约 12 MB；
+    /// 安装包内置运行时则只解压）
     pub runtime_installed: bool,
+    /// 安装包是否内置了 Python 运行时（内置时首次安装只解压，不下载）
+    pub runtime_bundled: bool,
     pub runtime_download_mb: u64,
     pub ocr: ComponentStatus,
     /// Indra 本地识别引擎（独立 site，见 Component::Indra）
     pub indra: ComponentStatus,
     /// 本地翻译模型（HY-MT），不依赖 Python 运行时，见 translate_engine
     pub translate: ComponentStatus,
-    /// -local-inference 变体把 llama.cpp 打进了安装包，推理器无需下载
+    /// 正式安装包内置 llama.cpp，推理器无需下载
     pub translate_runtime_bundled: bool,
     pub runtime_bytes: u64,
 }
@@ -422,6 +433,7 @@ pub fn status(app: &AppHandle) -> Status {
 
     Status {
         runtime_installed: layout.as_ref().map(|l| l.installed()).unwrap_or(false),
+        runtime_bundled: bundled_runtime(app.path().resource_dir().ok().as_deref()).is_some(),
         runtime_download_mb: RUNTIME_DOWNLOAD_MB,
         ocr: component_status(Component::Ocr),
         indra: component_status(Component::Indra),
@@ -578,19 +590,59 @@ fn normalize(text: &str) -> String {
     text.replace("\r\n", "\n").trim_end().to_string()
 }
 
+/// 在某个基目录下找内置运行时归档
+fn bundled_runtime_in(base: &Path) -> Option<PathBuf> {
+    BUNDLED_RUNTIME_RELATIVES
+        .iter()
+        .map(|relative| base.join(relative).join(BUNDLED_RUNTIME_ARCHIVE))
+        .find(|path| path.is_file())
+}
+
+/// 探测安装包内置的 Python 运行时。基目录依次是：资源目录、exe 向上 3 级
+/// （安装版资源与 exe 同级，开发期 target/debug 向上能到 src-tauri）、
+/// CARGO_MANIFEST_DIR（测试/编译期）。
+pub fn bundled_runtime(resource_hint: Option<&Path>) -> Option<PathBuf> {
+    let mut bases: Vec<PathBuf> = Vec::new();
+    if let Some(hint) = resource_hint {
+        bases.push(hint.to_path_buf());
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        let mut dir = exe.parent().map(|d| d.to_path_buf());
+        for _ in 0..3 {
+            let Some(current) = dir else { break };
+            dir = current.parent().map(|d| d.to_path_buf());
+            bases.push(current);
+        }
+    }
+    if let Ok(manifest) = std::env::var("CARGO_MANIFEST_DIR") {
+        bases.push(PathBuf::from(manifest));
+    }
+    bases.into_iter().find_map(|base| bundled_runtime_in(&base))
+}
+
 /// 下载并装配某个组件。进度通过 `local-engine-progress` 事件上报。
 pub async fn install(app: &AppHandle, component: Component, scripts_dir: &Path) -> Result<String> {
     let layout = Layout::resolve(app)?;
     let report = |stage: &str, percent: u8, detail: &str| emit(app, stage, percent, detail);
-    let message = install_into(&layout.root, component, scripts_dir, &report).await?;
+    let hint = app.path().resource_dir().ok();
+    let message = install_into(
+        &layout.root,
+        component,
+        scripts_dir,
+        hint.as_deref(),
+        &report,
+    )
+    .await?;
     Ok(message)
 }
 
-/// 装配逻辑本体：不依赖 Tauri，便于直接测试（见文件末尾的测试）
+/// 装配逻辑本体：不依赖 Tauri，便于直接测试（见文件末尾的测试）。
+/// `resource_hint` 是安装包资源目录，用来探测内置的 Python 运行时。
 pub async fn install_into(
     root: &Path,
     component: Component,
     scripts_dir: &Path,
+    resource_hint: Option<&Path>,
     progress: &(dyn Fn(&str, u8, &str) + Sync),
 ) -> Result<String> {
     let layout = Layout {
@@ -615,7 +667,15 @@ pub async fn install_into(
 
     // 1~4) 解释器与引导工具链：两个组件共用，装过就跳过
     if !layout.installed() {
-        install_runtime(&layout, &client, scripts_dir, progress).await?;
+        let bundled = bundled_runtime(resource_hint);
+        install_runtime(
+            &layout,
+            &client,
+            scripts_dir,
+            bundled.as_deref(),
+            progress,
+        )
+        .await?;
     }
 
     // 5) 装组件依赖
@@ -820,48 +880,68 @@ async fn install_runtime(
     layout: &Layout,
     client: &reqwest::Client,
     scripts_dir: &Path,
+    bundled: Option<&Path>,
     progress: &(dyn Fn(&str, u8, &str) + Sync),
 ) -> Result<()> {
-    progress("python", 2, "正在下载 Python 运行时…");
-    let archive = layout.scratch().join(RUNTIME_ARCHIVE);
-    let mut last_error = None;
-    for (url, sha256) in runtime_urls()? {
-        match download(client, &url, &archive, sha256, |done, total| {
-            let percent = if total > 0 { (done * 100 / total).min(100) as u8 } else { 0 };
-            progress(
-                "python",
-                (percent / 10).min(9),
-                &format!(
-                    "正在下载 Python 运行时… {:.1} / {:.1} MB",
-                    done as f64 / 1_048_576.0,
-                    total as f64 / 1_048_576.0
-                ),
-            );
-        })
-        .await
-        {
-            Ok(()) => {
-                last_error = None;
-                break;
-            }
-            Err(err) => last_error = Some(err),
-        }
-    }
-    if let Some(err) = last_error {
-        anyhow::bail!("下载 Python 运行时失败：{err}");
-    }
-
-    progress("extract", 10, "正在解压运行时…");
     let dest = layout.runtime();
     std::fs::create_dir_all(&dest)?;
-    let archive_for_extract = archive.clone();
-    let dest_for_extract = dest.clone();
-    tokio::task::spawn_blocking(move || {
-        extract_runtime_archive(&archive_for_extract, &dest_for_extract)
-    })
-    .await??;
-    // 解压完就没用了；unix 的归档有 60 多 MB，留着白占磁盘（引导用的 wheel 同理）
-    let _ = std::fs::remove_file(&archive);
+    let mut extracted = false;
+
+    // 安装包内置了归档就优先用，省掉 10-60 MB 的运行时下载
+    if let Some(path) = bundled {
+        progress("python", 2, "正在解压安装包内置的 Python 运行时…");
+        let archive = path.to_path_buf();
+        let target = dest.clone();
+        match tokio::task::spawn_blocking(move || extract_runtime_archive(&archive, &target)).await {
+            Ok(Ok(())) if layout.python().is_file() => extracted = true,
+            Ok(Ok(())) => progress("python", 2, "内置运行时不完整，改走下载…"),
+            _ => progress("python", 2, "内置运行时不可用，改走下载…"),
+        }
+    }
+
+    if !extracted {
+        progress("python", 2, "正在下载 Python 运行时…");
+        let archive = layout.scratch().join(RUNTIME_ARCHIVE);
+        let mut last_error = None;
+        for (url, sha256) in runtime_urls()? {
+            match download(client, &url, &archive, sha256, |done, total| {
+                let percent = if total > 0 { (done * 100 / total).min(100) as u8 } else { 0 };
+                progress(
+                    "python",
+                    (percent / 10).min(9),
+                    &format!(
+                        "正在下载 Python 运行时… {:.1} / {:.1} MB",
+                        done as f64 / 1_048_576.0,
+                        total as f64 / 1_048_576.0
+                    ),
+                );
+            })
+            .await
+            {
+                Ok(()) => {
+                    last_error = None;
+                    break;
+                }
+                Err(err) => last_error = Some(err),
+            }
+        }
+        if let Some(err) = last_error {
+            anyhow::bail!("下载 Python 运行时失败：{err}");
+        }
+
+        progress("extract", 10, "正在解压运行时…");
+        let archive_for_extract = archive.clone();
+        let dest_for_extract = dest.clone();
+        tokio::task::spawn_blocking(move || {
+            extract_runtime_archive(&archive_for_extract, &dest_for_extract)
+        })
+        .await??;
+        // 解压完就没用了；unix 的归档有 60 多 MB，留着白占磁盘（引导用的 wheel 同理）
+        let _ = std::fs::remove_file(&archive);
+    }
+    if extracted {
+        progress("python", 9, "内置 Python 运行时已就绪");
+    }
 
     progress("bootstrap", 14, "正在准备安装工具…");
     for name in BOOTSTRAP_PACKAGES {
@@ -1285,15 +1365,28 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         let scripts = crate::overlay::scripts_dir().expect("找不到脚本目录");
 
+        // MOMENTOCR_TEST_RESOURCE_HINT 指向一个含 resources/python-runtime/ 的目录，
+        // 用来验证「内置运行时」安装路径
+        let hint = std::env::var("MOMENTOCR_TEST_RESOURCE_HINT").ok();
+        let log = std::sync::Mutex::new(Vec::<String>::new());
         let message = install_into(
             &root,
             component,
             &scripts,
-            &|stage, percent, detail| println!("[{stage} {percent}%] {detail}"),
+            hint.as_deref().map(Path::new),
+            &|stage, percent, detail| {
+                println!("[{stage} {percent}%] {detail}");
+                log.lock().unwrap().push(format!("{stage} {detail}"));
+            },
         )
         .await
         .expect("装配失败");
         println!("安装结果: {message}");
+        if hint.is_some() {
+            let log = log.lock().unwrap().join("\n");
+            assert!(log.contains("解压安装包内置的 Python 运行时"), "{log}");
+            assert!(!log.contains("正在下载 Python 运行时"), "{log}");
+        }
 
         let layout = Layout { root: root.clone() };
         assert!(layout.has(component), "组件标志物不存在");
@@ -1373,6 +1466,21 @@ mod tests {
         let legacy = serde_json::json!({"digests": {"sha256": "bb"}});
         assert_eq!(wheel_sha256(&legacy), Some("bb"));
         assert_eq!(wheel_sha256(&serde_json::json!({"filename": "x"})), None);
+    }
+
+    /// 内置运行时按固定归档名探测；没放归档时不能误判
+    #[test]
+    fn bundled_runtime_probe_uses_fixed_archive_name() {
+        let base = std::env::temp_dir().join("momentocr-bundled-runtime-test");
+        let _ = std::fs::remove_dir_all(&base);
+        let folder = base.join("resources/python-runtime");
+        std::fs::create_dir_all(&folder).unwrap();
+        assert_eq!(bundled_runtime_in(&base), None);
+
+        let archive = folder.join(BUNDLED_RUNTIME_ARCHIVE);
+        std::fs::write(&archive, b"not a real archive").unwrap();
+        assert_eq!(bundled_runtime_in(&base), Some(archive));
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     /// Indra 与 RapidOCR 必须各用各的 site（依赖顶层包重叠），模型表要总额、哈希齐全
