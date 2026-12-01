@@ -10,6 +10,7 @@ commands.allow = [
   "snipaste_crop_session",
   "snipaste_detect_window",
   "snipaste_finish",
+  "snipaste_finish_pin",
   "snipaste_get_monitor_display_base64",
   "snipaste_get_monitors",
   "snipaste_get_screenshot_base64",

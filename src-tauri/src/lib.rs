@@ -463,6 +463,8 @@ fn register_shortcuts(app: tauri::AppHandle, shortcuts: HashMap<String, String>)
                 for (label, win) in handle.webview_windows() {
                     if label.starts_with("pin-") {
                         let _ = win.set_ignore_cursor_events(false);
+                        // 贴图窗口据此撤掉「穿透中」徽标
+                        let _ = win.emit("pin-through-released", ());
                     }
                 }
             }
@@ -830,10 +832,10 @@ fn preflight_screen_capture() -> bool {
     unsafe { CGPreflightScreenCaptureAccess() != 0 }
 }
 
-/// 结束本轮会话：清状态、隐藏全部 overlay（窗口保留复用）、还主窗口。
+/// 结束本轮会话：清状态、隐藏全部 overlay（窗口保留复用）。
 /// 窗口都活在主进程内，不存在子进程孤儿问题；这里同时递增会话代次
 /// 让空闲计时任务退出、放开会话互斥锁。
-fn teardown_session(app: &tauri::AppHandle) {
+fn teardown_session_hidden(app: &tauri::AppHandle) {
     snipaste::clear_session();
     SESSION_SEQ.fetch_add(1, Ordering::SeqCst);
     SESSION_LOCK.store(false, Ordering::SeqCst);
@@ -842,6 +844,15 @@ fn teardown_session(app: &tauri::AppHandle) {
     for w in overlay_windows(app) {
         let _ = w.hide();
     }
+    // 主窗口在会话开始时被 cloak；无论收尾后是否显示，都必须解除，
+    // 否则之后从托盘唤出的主窗口会是一个「隐形窗口」。
+    #[cfg(windows)]
+    set_main_window_cloaked(app, false);
+}
+
+/// 常规收尾：清会话并把主窗口还给用户
+fn teardown_session(app: &tauri::AppHandle) {
+    teardown_session_hidden(app);
     restore_main_window(app);
 }
 
@@ -1428,9 +1439,12 @@ async fn snipaste_create_pin(
         .title("贴图")
         .visible(false)
         .decorations(false)
+        // 透明窗口：贴图降低不透明度/旋转留角时能透出桌面（否则露出窗口底色）
+        .transparent(true)
         // resizable(false) 与无装饰组合下 tao/WebView2 的 set_size 会原生崩溃，保持默认可改尺寸
         .always_on_top(true)
-        .shadow(false)
+        // 保留系统投影：无装饰窗口没有标题栏，投影是「浮在桌面上」最直接的视觉线索
+        .shadow(true)
         .skip_taskbar(true)
         .build();
     if let Err(ref e) = built { eprintln!("[create_pin] build failed: {e}"); }
@@ -1441,11 +1455,26 @@ async fn snipaste_create_pin(
         let _ = win.close();
         return Err(e.to_string());
     }
+    // 无装饰但可缩放的窗口在 Windows 上带一圈隐形边框：outer 比 client 大
+    // （实测左边框 11px）。按 client 原点反推一次，贴图内容才和选区像素对齐。
+    if let (Ok(outer), Ok(inner)) = (win.outer_position(), win.inner_position()) {
+        let dx = inner.x - outer.x;
+        let dy = inner.y - outer.y;
+        if dx != 0 || dy != 0 {
+            let _ = win.set_position(tauri::Position::Physical(tauri::PhysicalPosition::new(
+                px as i32 - dx,
+                py as i32 - dy,
+            )));
+        }
+    }
     if let Err(e) = win.show() {
         eprintln!("[create_pin] show failed: {e}");
         let _ = win.close();
         return Err(e.to_string());
     }
+    // show 之后再压一次 topmost：混合 DPI 多屏下创建阶段的置顶标志偶尔会被
+    // 系统按目标屏重建窗口样式时丢掉（用户报「贴图不置顶」的直接兜底）
+    let _ = win.set_always_on_top(true);
     let _ = win.set_focus();
     eprintln!("[create_pin] ok label={label}");
     Ok(())
@@ -1532,6 +1561,12 @@ fn snipaste_pin_start_drag(window: tauri::Window) -> Result<(), String> {
     window.start_dragging().map_err(|e| e.to_string())
 }
 
+/// 贴图置顶开关（仅自身）。右键菜单可临时取消置顶，再打开时重新压到最上层。
+#[tauri::command]
+fn snipaste_pin_set_always_on_top(window: tauri::Window, enabled: bool) -> Result<(), String> {
+    window.set_always_on_top(enabled).map_err(|e| e.to_string())
+}
+
 #[tauri::command]
 fn snipaste_toggle_mouse_through(
     window: tauri::Window,
@@ -1564,6 +1599,14 @@ fn snipaste_history_step(delta: i32) -> Result<String, String> {
 fn snipaste_finish(app: tauri::AppHandle) -> Result<(), String> {
     // OCR/保存/复制等动作完成后由前端调用：统一走会话收尾
     teardown_session(&app);
+    Ok(())
+}
+
+/// 贴图后的收尾：收起覆盖层但不弹出主窗口——贴图本身就是成品，
+/// 应用留在托盘，桌面只剩那张浮图（Snipaste 行为）。
+#[tauri::command]
+fn snipaste_finish_pin(app: tauri::AppHandle) -> Result<(), String> {
+    teardown_session_hidden(&app);
     Ok(())
 }
 
@@ -1603,9 +1646,10 @@ pub fn run() {
             start_snipaste, start_long_screenshot, snipaste_crop_region,
             snipaste_stitch_screenshots, snipaste_capture_next, snipaste_save_screenshot,
             snipaste_copy_to_clipboard, snipaste_get_screenshot_base64,
-            snipaste_create_pin, snipaste_finish, snipaste_get_pin_image,
+            snipaste_create_pin, snipaste_finish, snipaste_finish_pin, snipaste_get_pin_image,
             snipaste_list_pins, snipaste_set_pin_visible, snipaste_close_pin,
             snipaste_pin_resize, snipaste_pin_close, snipaste_pin_start_drag,
+            snipaste_pin_set_always_on_top,
             snipaste_toggle_mouse_through, snipaste_detect_window, snipaste_history_step,
             snipaste_get_monitor_display_base64, snipaste_get_monitors, snipaste_select_event,
             snipaste_session_snapshot, snipaste_report_viewport,

@@ -1,14 +1,15 @@
-import { useState, useCallback, useEffect, useRef } from 'react';
+import { useState, useCallback, useEffect, useRef, useLayoutEffect, useMemo } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { emit, listen } from '@tauri-apps/api/event';
 import { useSnipasteStore, type Point, type Annotation, type AnnotationType } from '../stores/snipasteStore';
 import { drawAnnotation, hitTestAnnotation, getResizeHandles } from '../lib/annotations';
+import { pickColorFromImage, drawMagnifier } from '../lib/colorPicker';
+import InlineText from '../components/InlineText';
 import {
   IconPen, IconLine, IconArrow, IconRect, IconHighlighter, IconText, IconMosaic, IconBlur,
-  IconSave, IconCopy, IconPin, IconScanText, IconScan, IconX,
+  IconSave, IconCopy, IconPin, IconScanText, IconX, IconUndo, IconRedo,
 } from '../lib/icons';
-import { pickColorFromImage, drawLoupe } from '../lib/colorPicker';
 
 interface Selection {
   startX: number;
@@ -46,6 +47,15 @@ interface CropOutput {
   base64: string;
 }
 
+type SelHandle = 'move' | 'n' | 's' | 'e' | 'w' | 'nw' | 'ne' | 'sw' | 'se';
+
+interface SelDrag {
+  mode: SelHandle;
+  startX: number;
+  startY: number;
+  base: { x: number; y: number; w: number; h: number };
+}
+
 /// 本窗口所属显示器（Rust 建窗时经 URL 参数写入）：
 /// ?mode=instant|toolbar|long&m={index}&mx={物理原点}&my=…&mscale={scale}
 function initMonitor() {
@@ -70,6 +80,44 @@ function base64ToBytes(b64: string): Uint8Array {
 }
 
 const COLORS = ['#FF3B30', '#FF9500', '#FFCC00', '#34C759', '#007AFF', '#5856D6', '#AF52DE', '#000000', '#FFFFFF'];
+const WIDTHS = [2, 3, 5];
+
+const TOOL_KEYS: Record<string, AnnotationType> = {
+  p: 'pen', l: 'line', a: 'arrow', r: 'rectangle',
+  h: 'highlighter', t: 'text', m: 'mosaic', b: 'blur',
+};
+
+const TOOL_HINTS: Record<AnnotationType, string> = {
+  pen: '按住鼠标拖动绘制',
+  line: '按住鼠标拖动绘制直线',
+  arrow: '按住鼠标拖动绘制箭头',
+  rectangle: '按住鼠标拖动绘制矩形',
+  text: '点击画布添加文字',
+  mosaic: '按住鼠标拖动添加马赛克',
+  highlighter: '按住鼠标拖动高亮',
+  blur: '按住鼠标拖动添加模糊',
+};
+
+const HANDLE_HIT = 12;
+
+/// 选区手柄命中（CSS 坐标）。8 个方向 + 拖动区；命中区比视觉手柄大，
+/// 避免 1px 级瞄准。角点优先于边中点。
+function hitSelectionHandle(x: number, y: number, r: { left: number; top: number; width: number; height: number }): SelHandle | null {
+  const right = r.left + r.width;
+  const bottom = r.top + r.height;
+  const cx = r.left + r.width / 2;
+  const cy = r.top + r.height / 2;
+  const near = (hx: number, hy: number) => Math.abs(x - hx) <= HANDLE_HIT && Math.abs(y - hy) <= HANDLE_HIT;
+  const points: [SelHandle, number, number][] = [
+    ['nw', r.left, r.top], ['ne', right, r.top], ['sw', r.left, bottom], ['se', right, bottom],
+    ['n', cx, r.top], ['s', cx, bottom], ['w', r.left, cy], ['e', right, cy],
+  ];
+  for (const [mode, px, py] of points) {
+    if (near(px, py)) return mode;
+  }
+  if (x > r.left && x < right && y > r.top && y < bottom) return 'move';
+  return null;
+}
 
 export default function SnipasteOverlay() {
   const [imageSrc, setImageSrc] = useState<string>('');
@@ -81,6 +129,10 @@ export default function SnipasteOverlay() {
   const [picking, setPicking] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
   const [detectRect, setDetectRect] = useState<GhostRect | null>(null);
+  const [cursor, setCursor] = useState<Point | null>(null);
+  const [selDrag, setSelDrag] = useState<SelDrag | null>(null);
+  const [editing, setEditing] = useState<{ x: number; y: number; id?: string; value: string } | null>(null);
+  const [toolbarSize, setToolbarSize] = useState({ w: 0, h: 0 });
 
   // 绘图状态
   const [isDrawing, setIsDrawing] = useState(false);
@@ -88,7 +140,7 @@ export default function SnipasteOverlay() {
   const [drawStart, setDrawStart] = useState<Point | null>(null);
   const [drawEnd, setDrawEnd] = useState<Point | null>(null);
 
-  // 选择和调整状态
+  // 标注选择/调整状态
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [isResizing, setIsResizing] = useState(false);
   const [resizeHandle, setResizeHandle] = useState<string | null>(null);
@@ -102,24 +154,28 @@ export default function SnipasteOverlay() {
     annotations,
     addAnnotation,
     updateAnnotation,
+    removeAnnotation,
     undoAnnotation,
     redoAnnotation,
     clearAnnotations,
+    undoneAnnotations,
     annotationColor,
     setAnnotationColor,
     strokeWidth,
     setStrokeWidth,
     opacity,
-    setOpacity,
   } = useSnipasteStore();
 
   const canvasRef = useRef<HTMLCanvasElement>(null);
-  const containerRef = useRef<HTMLDivElement>(null);
   const imgRef = useRef<HTMLImageElement>(null);
-  const loupeRef = useRef<HTMLCanvasElement>(null);
+  const magnifierRef = useRef<HTMLCanvasElement>(null);
+  const toolbarRef = useRef<HTMLDivElement>(null);
   const monitorRef = useRef(initMonitor());
   const monitorsRef = useRef<{ x: number; y: number; width: number; height: number }[]>([]);
   const lastDetectRef = useRef(0);
+  const lastAdoptRef = useRef(0);
+  const editingRef = useRef(false);
+  editingRef.current = editing !== null;
   // 背景当前显示的是不是历史回放帧：是则 OCR/保存/复制/贴图都裁「显示中的这张图」，
   // 而不是本轮会话的冻结图（两者可能是不同内容，裁错就是静默返回错误结果）
   const sourceIsHistoryRef = useRef(false);
@@ -178,7 +234,7 @@ export default function SnipasteOverlay() {
     w: window.innerWidth * dpr,
     h: window.innerHeight * dpr,
   };
-  const showToolbar = !!(gRect && !isDragging
+  const showToolbar = !!(gRect && !isDragging && !selDrag
     && gRect.x + gRect.width / 2 >= ownBounds.x && gRect.x + gRect.width / 2 < ownBounds.x + ownBounds.w
     && gRect.y + gRect.height / 2 >= ownBounds.y && gRect.y + gRect.height / 2 < ownBounds.y + ownBounds.h);
 
@@ -198,6 +254,13 @@ export default function SnipasteOverlay() {
     setGlobalSel({ dragging: false, start: null, current: [0, 0] });
     setSelectedId(null);
     setDetectRect(null);
+    setEditing(null);
+    setSelDrag(null);
+    setPicking(false);
+    setShowColorPicker(false);
+    // 工具与颜色是上一轮的编辑意图，新会话从干净状态开始；
+    // 否则上一轮选中的「文字」会让本轮第一次拖选变成点开输入框
+    setActiveTool(null);
     clearAnnotations();
 
     const myIndex = monitorRef.current.index;
@@ -225,7 +288,7 @@ export default function SnipasteOverlay() {
     });
     // 兜底：编码异常时别让监听泄漏
     setTimeout(() => { un(); }, 6000);
-  }, [clearAnnotations]);
+  }, [clearAnnotations, setActiveTool]);
 
   useEffect(() => {
     let cancelled = false;
@@ -273,6 +336,14 @@ export default function SnipasteOverlay() {
     void invoke('snipaste_select_event', { kind, x: g.x, y: g.y }).catch(() => {});
   }, [toGlobal]);
 
+  // 采纳一个完整矩形（移动/缩放选区用）：16ms 节流，Rust 广播回各屏
+  const adoptRect = useCallback((x: number, y: number, w: number, h: number, force = false) => {
+    const now = Date.now();
+    if (!force && now - lastAdoptRef.current < 16) return;
+    lastAdoptRef.current = now;
+    void invoke('snipaste_select_event', { kind: 'adopt', x, y, w, h }).catch(() => {});
+  }, []);
+
   // 历史回放：,/. 在最近截图间切换
   const stepHistory = useCallback(async (delta: number) => {
     try {
@@ -311,20 +382,6 @@ export default function SnipasteOverlay() {
     }
   }, [toGlobal, dpr]);
 
-  // 取色：跟随光标绘制放大镜
-  const drawLoupeAt = useCallback((cssX: number, cssY: number) => {
-    const canvas = loupeRef.current;
-    const img = imgRef.current;
-    if (!canvas || !img) return;
-    canvas.width = canvas.clientWidth * dpr;
-    canvas.height = canvas.clientHeight * dpr;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    ctx.clearRect(0, 0, canvas.clientWidth, canvas.clientHeight);
-    drawLoupe(ctx, img, cssX, cssY, { dpr, cssW: canvas.clientWidth, cssH: canvas.clientHeight });
-  }, [dpr]);
-
   const copyPickedColor = useCallback(async (cssX: number, cssY: number) => {
     const img = imgRef.current;
     if (!img) return;
@@ -338,7 +395,15 @@ export default function SnipasteOverlay() {
     }
   }, [showToast, dpr]);
 
-  // 绘制画布
+  // 选区矩形（CSS）
+  const rect = selection ? {
+    left: Math.min(selection.startX, selection.endX),
+    top: Math.min(selection.startY, selection.endY),
+    width: Math.abs(selection.endX - selection.startX),
+    height: Math.abs(selection.endY - selection.startY),
+  } : null;
+
+  // 绘制画布（标注 + 选中框）
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
@@ -346,19 +411,15 @@ export default function SnipasteOverlay() {
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
 
-    // 设置画布大小
     canvas.width = window.innerWidth;
     canvas.height = window.innerHeight;
-
-    // 清空画布
     ctx.clearRect(0, 0, canvas.width, canvas.height);
 
-    // 绘制所有标注
+    const source = imgRef.current ?? undefined;
     for (const annotation of annotations) {
-      drawAnnotation(ctx, annotation);
+      drawAnnotation(ctx, annotation, source);
     }
 
-    // 绘制选中状态和调整手柄
     if (selectedId) {
       const selected = annotations.find(a => a.id === selectedId);
       if (selected) {
@@ -367,21 +428,16 @@ export default function SnipasteOverlay() {
         ctx.lineWidth = 2;
         ctx.setLineDash([5, 5]);
 
-        // 绘制选中框
         if (selected.width !== undefined && selected.height !== undefined) {
           ctx.strokeRect(selected.x - 2, selected.y - 2, selected.width + 4, selected.height + 4);
-
-          // 绘制调整手柄
           ctx.setLineDash([]);
           ctx.fillStyle = '#007AFF';
-          const handles = getResizeHandles(selected);
-          for (const handle of handles) {
+          for (const handle of getResizeHandles(selected)) {
             ctx.beginPath();
             ctx.arc(handle.x, handle.y, 5, 0, Math.PI * 2);
             ctx.fill();
           }
         } else if (selected.endX !== undefined && selected.endY !== undefined) {
-          // 线段类标注
           ctx.strokeRect(
             Math.min(selected.x, selected.endX) - 2,
             Math.min(selected.y, selected.endY) - 2,
@@ -389,9 +445,9 @@ export default function SnipasteOverlay() {
             Math.abs(selected.endY - selected.y) + 4
           );
         } else if (selected.type === 'text') {
-          // 文字标注
-          const textWidth = (selected.text?.length || 5) * 10;
-          ctx.strokeRect(selected.x - 2, selected.y - 22, textWidth + 4, 26);
+          const lines = (selected.text ?? '').split('\n');
+          const textWidth = Math.max(5, ...lines.map(l => l.length)) * 9;
+          ctx.strokeRect(selected.x - 2, selected.y - lines.length * 20 - 4, textWidth + 4, lines.length * 20 + 6);
         }
 
         ctx.restore();
@@ -399,13 +455,51 @@ export default function SnipasteOverlay() {
     }
   }, [annotations, selectedId]);
 
-  // 选区外的暗色遮罩（跨屏时本屏表现为全屏变暗）
-  const rect = selection ? {
-    left: Math.min(selection.startX, selection.endX),
-    top: Math.min(selection.startY, selection.endY),
-    width: Math.abs(selection.endX - selection.startX),
-    height: Math.abs(selection.endY - selection.startY),
-  } : null;
+  // 常驻放大镜：左下角固定卡片，跟随光标显示像素与颜色
+  useEffect(() => {
+    const canvas = magnifierRef.current;
+    if (!canvas) return;
+    const cssW = 136;
+    const cssH = 162;
+    canvas.width = cssW * dpr;
+    canvas.height = cssH * dpr;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, cssW, cssH);
+    drawMagnifier(ctx, imgRef.current, cursor?.x ?? 0, cursor?.y ?? 0, { cssW, cssH, dpr, margin: 0 });
+  }, [cursor, imageSrc, dpr]);
+
+  // 工具栏尺寸实测（首次渲染与字号变化时更新落位）
+  useLayoutEffect(() => {
+    const el = toolbarRef.current;
+    if (!el) return;
+    const r = el.getBoundingClientRect();
+    if (Math.abs(r.width - toolbarSize.w) > 0.5 || Math.abs(r.height - toolbarSize.h) > 0.5) {
+      setToolbarSize({ w: r.width, h: r.height });
+    }
+  }, [showToolbar, toolbarSize.w, toolbarSize.h, isLongScreenshot]);
+
+  // 工具栏落位：优先选区下方，放不下挪到上方，水平方向夹在屏幕内
+  const barPos = useMemo(() => {
+    if (!rect) return null;
+    const gap = 10;
+    const margin = 8;
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    const w = toolbarSize.w || 640;
+    const h = toolbarSize.h || 40;
+    let left = rect.left + rect.width / 2 - w / 2;
+    left = Math.min(Math.max(margin, left), Math.max(margin, vw - w - margin));
+    let top = rect.top + rect.height + gap;
+    let above = false;
+    if (top + h > vh - margin) {
+      top = rect.top - h - gap;
+      above = true;
+    }
+    top = Math.max(margin, top);
+    return { left, top, above };
+  }, [rect, toolbarSize]);
 
   // 选区是否跨屏（与超过一块会话显示器相交时无法用窗口局部标注导出）
   const selectionCrosses = useCallback(() => {
@@ -421,15 +515,27 @@ export default function SnipasteOverlay() {
     return count > 1;
   }, [gRect]);
 
-  // 鼠标按下
+  // ---- 鼠标交互 ----
   const handleMouseDown = useCallback((e: React.MouseEvent) => {
+    if (e.button !== 0) return;
+    if (editing) return; // 内联编辑器自己处理
+
     // 取色模式：复制颜色
     if (picking) {
       void copyPickedColor(e.clientX, e.clientY);
       return;
     }
 
-    // 如果有活动工具，开始绘图（标注是窗口局部状态，不走会话）
+    // 文字工具：在点击处开内联输入。
+    // preventDefault 阻止浏览器在 mousedown 默认动作里把焦点移回 body——
+    // 否则刚挂载的 textarea 立刻 blur，等于点了没反应。
+    if (activeTool === 'text') {
+      e.preventDefault();
+      setEditing({ x: e.clientX, y: e.clientY, value: '' });
+      return;
+    }
+
+    // 有活动绘图工具：开始绘制（标注是窗口局部状态，不走会话）
     if (activeTool) {
       setIsDrawing(true);
       const point = { x: e.clientX, y: e.clientY };
@@ -441,12 +547,11 @@ export default function SnipasteOverlay() {
       return;
     }
 
-    // 检查是否点击了调整手柄
+    // 调整/移动已有标注
     if (selectedId) {
       const selected = annotations.find(a => a.id === selectedId);
       if (selected) {
-        const handles = getResizeHandles(selected);
-        for (const handle of handles) {
+        for (const handle of getResizeHandles(selected)) {
           if (Math.abs(e.clientX - handle.x) < 8 && Math.abs(e.clientY - handle.y) < 8) {
             setIsResizing(true);
             setResizeHandle(handle.id);
@@ -454,7 +559,6 @@ export default function SnipasteOverlay() {
             return;
           }
         }
-        // 检查是否点击了选中的标注内部（用于移动）
         if (hitTestAnnotation(annotations, e.clientX, e.clientY)?.id === selectedId) {
           setIsMoving(true);
           setMoveStart({ x: e.clientX, y: e.clientY });
@@ -463,24 +567,67 @@ export default function SnipasteOverlay() {
       }
     }
 
-    // 检查是否点击了已有标注
     const hit = hitTestAnnotation(annotations, e.clientX, e.clientY);
     if (hit) {
       setSelectedId(hit.id);
       return;
     }
 
-    // 否则开始选区（上报 Rust，广播回来渲染）
-    if (showToolbar) return;
+    // 选区编辑：手柄缩放 / 内部拖动（instant 模式松手即识别，不进入编辑态）
+    if (rect && !isInstant && gRect) {
+      const mode = hitSelectionHandle(e.clientX, e.clientY, rect);
+      if (mode) {
+        setSelDrag({
+          mode,
+          startX: e.clientX,
+          startY: e.clientY,
+          base: { x: gRect.x, y: gRect.y, w: gRect.width, h: gRect.height },
+        });
+        setSelectedId(null);
+        return;
+      }
+    }
+
+    // 否则开始新选区（上报 Rust，广播回来渲染）
     setSelectedId(null);
     reportPointer('down', e);
-  }, [activeTool, showToolbar, selectedId, annotations, picking, copyPickedColor, reportPointer]);
+  }, [activeTool, selectedId, annotations, picking, copyPickedColor, reportPointer, rect, isInstant, gRect, editing]);
 
-  // 鼠标移动
+  // 选区拖动/缩放的几何计算（全局物理坐标，夹在本屏内）
+  const applySelDrag = useCallback((base: SelDrag['base'], mode: SelHandle, dx: number, dy: number, force: boolean) => {
+    let { x, y, w, h } = base;
+    if (mode === 'move') {
+      x += dx;
+      y += dy;
+    } else {
+      if (mode.includes('w')) { x += dx; w -= dx; }
+      if (mode.includes('e')) { w += dx; }
+      if (mode.includes('n')) { y += dy; h -= dy; }
+      if (mode.includes('s')) { h += dy; }
+      if (w < 0) { x += w; w = -w; }
+      if (h < 0) { y += h; h = -h; }
+    }
+    const bx = monitorRef.current.x;
+    const by = monitorRef.current.y;
+    const bw = window.innerWidth * dpr;
+    const bh = window.innerHeight * dpr;
+    x = Math.max(bx, Math.min(x, bx + bw - 10));
+    y = Math.max(by, Math.min(y, by + bh - 10));
+    w = Math.max(10, Math.min(w, bx + bw - x));
+    h = Math.max(10, Math.min(h, by + bh - y));
+    adoptRect(x, y, w, h, force);
+  }, [dpr, adoptRect]);
+
   const handleMouseMove = useCallback((e: React.MouseEvent) => {
-    // 取色模式：绘制放大镜
-    if (picking) {
-      drawLoupeAt(e.clientX, e.clientY);
+    setCursor({ x: e.clientX, y: e.clientY });
+
+    if (picking) return;
+
+    // 选区拖动/缩放
+    if (selDrag) {
+      const g = toGlobal(e.clientX, e.clientY);
+      const sg = toGlobal(selDrag.startX, selDrag.startY);
+      applySelDrag(selDrag.base, selDrag.mode, g.x - sg.x, g.y - sg.y, false);
       return;
     }
 
@@ -489,7 +636,7 @@ export default function SnipasteOverlay() {
       void detectWindowAt(e.clientX, e.clientY);
     }
 
-    // 移动模式
+    // 移动标注
     if (isMoving && selectedId && moveStart) {
       const dx = e.clientX - moveStart.x;
       const dy = e.clientY - moveStart.y;
@@ -499,17 +646,12 @@ export default function SnipasteOverlay() {
           x: annotation.x + dx,
           y: annotation.y + dy,
         };
-        // 如果有 endX/endY（线段类），也需要移动
         if (annotation.endX !== undefined && annotation.endY !== undefined) {
           updates.endX = annotation.endX + dx;
           updates.endY = annotation.endY + dy;
         }
-        // 如果有 points（画笔/荧光笔），需要移动所有点
         if (annotation.points) {
-          updates.points = annotation.points.map(p => ({
-            x: p.x + dx,
-            y: p.y + dy,
-          }));
+          updates.points = annotation.points.map(p => ({ x: p.x + dx, y: p.y + dy }));
         }
         updateAnnotation(selectedId, updates);
         setMoveStart({ x: e.clientX, y: e.clientY });
@@ -517,7 +659,7 @@ export default function SnipasteOverlay() {
       return;
     }
 
-    // 调整大小模式
+    // 调整标注大小
     if (isResizing && selectedId && resizeStart && resizeHandle) {
       const dx = e.clientX - resizeStart.x;
       const dy = e.clientY - resizeStart.y;
@@ -528,33 +670,18 @@ export default function SnipasteOverlay() {
         let newWidth = annotation.width;
         let newHeight = annotation.height;
 
-        if (resizeHandle.includes('w')) {
-          newX += dx;
-          newWidth -= dx;
-        }
-        if (resizeHandle.includes('e')) {
-          newWidth += dx;
-        }
-        if (resizeHandle.includes('n')) {
-          newY += dy;
-          newHeight -= dy;
-        }
-        if (resizeHandle.includes('s')) {
-          newHeight += dy;
-        }
+        if (resizeHandle.includes('w')) { newX += dx; newWidth -= dx; }
+        if (resizeHandle.includes('e')) { newWidth += dx; }
+        if (resizeHandle.includes('n')) { newY += dy; newHeight -= dy; }
+        if (resizeHandle.includes('s')) { newHeight += dy; }
 
-        updateAnnotation(selectedId, {
-          x: newX,
-          y: newY,
-          width: newWidth,
-          height: newHeight,
-        });
+        updateAnnotation(selectedId, { x: newX, y: newY, width: newWidth, height: newHeight });
         setResizeStart({ x: e.clientX, y: e.clientY });
       }
       return;
     }
 
-    // 绘图模式
+    // 绘制中
     if (isDrawing && drawStart) {
       const point = { x: e.clientX, y: e.clientY };
       setDrawEnd(point);
@@ -568,26 +695,21 @@ export default function SnipasteOverlay() {
     // 会落到光标所在的那块屏，不需要全局鼠标钩子）
     if (!isDragging) return;
     reportPointer('move', e);
-  }, [isResizing, selectedId, resizeStart, resizeHandle, annotations, isDrawing, drawStart, activeTool, isDragging, picking, drawLoupeAt, detectWindowAt, selection, reportPointer]);
+  }, [isResizing, selectedId, resizeStart, resizeHandle, annotations, isDrawing, drawStart, activeTool, isDragging, picking, detectWindowAt, selection, reportPointer, selDrag, toGlobal, applySelDrag]);
 
-  // 鼠标抬起
   const handleMouseUp = useCallback((e: React.MouseEvent) => {
-    // 移动模式 - 结束移动
-    if (isMoving) {
-      setIsMoving(false);
-      setMoveStart(null);
+    // 选区拖动/缩放收尾：最终矩形强制提交一次，保证广播落地
+    if (selDrag) {
+      const g = toGlobal(e.clientX, e.clientY);
+      const sg = toGlobal(selDrag.startX, selDrag.startY);
+      applySelDrag(selDrag.base, selDrag.mode, g.x - sg.x, g.y - sg.y, true);
+      setSelDrag(null);
       return;
     }
 
-    // 调整大小模式 - 结束调整
-    if (isResizing) {
-      setIsResizing(false);
-      setResizeHandle(null);
-      setResizeStart(null);
-      return;
-    }
+    if (isMoving) { setIsMoving(false); setMoveStart(null); return; }
+    if (isResizing) { setIsResizing(false); setResizeHandle(null); setResizeStart(null); return; }
 
-    // 绘图模式 - 完成标注
     if (isDrawing && drawStart && drawEnd && activeTool) {
       const newAnnotation: Annotation = {
         id: Date.now().toString(),
@@ -615,18 +737,6 @@ export default function SnipasteOverlay() {
           newAnnotation.width = drawEnd.x - drawStart.x;
           newAnnotation.height = drawEnd.y - drawStart.y;
           break;
-        case 'text':
-          const text = prompt('请输入文字:');
-          if (text) {
-            newAnnotation.text = text;
-          } else {
-            setIsDrawing(false);
-            setDrawStart(null);
-            setDrawEnd(null);
-            setCurrentPoints([]);
-            return;
-          }
-          break;
       }
 
       addAnnotation(newAnnotation);
@@ -637,8 +747,6 @@ export default function SnipasteOverlay() {
       return;
     }
 
-    // 选区模式 - 完成选区。mouseup 必然落在某个 overlay 窗口上，
-    // 拖拽跨屏时真正收到它的可能是另一个窗口，所以按全局状态判断
     if (!isDragging || !globalSel.start) return;
     const startLocalX = toLocalX(globalSel.start[0]);
     const startLocalY = toLocalY(globalSel.start[1]);
@@ -657,67 +765,125 @@ export default function SnipasteOverlay() {
       }).catch(() => {});
       setDetectRect(null);
     } else if (isInstant) {
-      // 空白处单击：Rust 侧按取消处理
       reportPointer('up', e);
     } else {
-      // 工具栏模式：太小的矩形不值得出工具栏，直接清掉
       void invoke('snipaste_select_event', { kind: 'clear' }).catch(() => {});
     }
-  }, [isMoving, isResizing, isDrawing, drawStart, drawEnd, activeTool, currentPoints, annotationColor, strokeWidth, opacity, isDragging, globalSel, toLocalX, toLocalY, reportPointer, detectRect, isInstant, dpr]);
+  }, [isMoving, isResizing, isDrawing, drawStart, drawEnd, activeTool, currentPoints, annotationColor, strokeWidth, opacity, isDragging, globalSel, toLocalX, toLocalY, reportPointer, detectRect, isInstant, dpr, selDrag, toGlobal, applySelDrag]);
 
-  // ESC 取消 / 快捷键
+  // 内联文字提交
+  const commitEditing = useCallback((text: string) => {
+    if (!editing) return;
+    if (text) {
+      if (editing.id) {
+        updateAnnotation(editing.id, { text });
+      } else {
+        addAnnotation({
+          id: Date.now().toString(),
+          type: 'text',
+          x: editing.x,
+          y: editing.y,
+          color: annotationColor,
+          strokeWidth,
+          opacity,
+          text,
+        });
+      }
+    }
+    setEditing(null);
+  }, [editing, updateAnnotation, addAnnotation, annotationColor, strokeWidth, opacity]);
+
+  // 逐级退出：取色/调色板 → 工具 → 整个会话。ESC 与右键共用。
+  const escapeAction = useCallback(() => {
+    if (picking) { setPicking(false); return; }
+    if (showColorPicker) { setShowColorPicker(false); return; }
+    if (activeTool) {
+      setActiveTool(null);
+      setIsDrawing(false);
+      setDrawStart(null);
+      setDrawEnd(null);
+      setCurrentPoints([]);
+      return;
+    }
+    void invoke('snipaste_cancel').catch(() => {});
+  }, [picking, showColorPicker, activeTool, setActiveTool]);
+
+  // ESC / 快捷键 / 方向键微调
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
+      if (editingRef.current) return; // 编辑器自己处理 Enter/Esc
+      const mod = e.ctrlKey || e.metaKey;
+
       if (e.key === 'Escape') {
-        if (picking) {
-          setPicking(false);
-          return;
-        }
-        if (activeTool) {
-          setActiveTool(null);
-          setIsDrawing(false);
-          setDrawStart(null);
-          setDrawEnd(null);
-          setCurrentPoints([]);
-        } else {
-          handleCancel();
-        }
-      } else if (e.key.toLowerCase() === 'c' && !e.ctrlKey && !e.metaKey && !e.altKey) {
-        // 取色器开关
-        if (!activeTool && !selection) {
-          setPicking((v) => !v);
+        escapeAction();
+        return;
+      }
+
+      if (e.key === 'c' || e.key === 'C') {
+        if (!mod && !activeTool && !selection) {
+          setPicking(v => !v);
           setDetectRect(null);
         }
-      } else if (e.key === ',') {
-        stepHistory(-1);
-      } else if (e.key === '.') {
-        stepHistory(1);
-      } else if (e.key === 'z' && (e.ctrlKey || e.metaKey) && !e.shiftKey) {
-        undoAnnotation();
-      } else if ((e.key === 'z' && (e.ctrlKey || e.metaKey) && e.shiftKey) || (e.key === 'y' && (e.ctrlKey || e.metaKey))) {
+        return;
+      }
+      if (e.key === ',' || e.key === '.') {
+        if (!mod) stepHistory(e.key === ',' ? -1 : 1);
+        return;
+      }
+      if (e.key.toLowerCase() === 'z' && mod) {
+        e.preventDefault();
+        if (e.shiftKey) redoAnnotation(); else undoAnnotation();
+        return;
+      }
+      if (e.key.toLowerCase() === 'y' && mod) {
+        e.preventDefault();
         redoAnnotation();
-      } else if (e.key === 'Delete' && selectedId) {
-        // Delete 键删除选中的标注
-        const { removeAnnotation } = useSnipasteStore.getState();
+        return;
+      }
+      if (e.key === 'Delete' && selectedId) {
         removeAnnotation(selectedId);
         setSelectedId(null);
+        return;
+      }
+
+      // 方向键微调选区：默认移动 1px，Shift 改尺寸（Snipaste 手感）
+      if (rect && gRect && !activeTool && !picking && !isInstant && e.key.startsWith('Arrow')) {
+        e.preventDefault();
+        const step = e.shiftKey ? 10 : 1;
+        const dx = e.key === 'ArrowLeft' ? -step : e.key === 'ArrowRight' ? step : 0;
+        const dy = e.key === 'ArrowUp' ? -step : e.key === 'ArrowDown' ? step : 0;
+        const base = { x: gRect.x, y: gRect.y, w: gRect.width, h: gRect.height };
+        if (e.shiftKey) {
+          const mode: SelHandle = dy < 0 ? 'n' : dy > 0 ? 's' : dx < 0 ? 'w' : 'e';
+          applySelDrag(base, mode, dx, dy, true);
+        } else {
+          applySelDrag(base, 'move', dx, dy, true);
+        }
+        return;
+      }
+
+      // 工具热键（title 里一直写着但从未绑定）
+      if (!mod && !e.altKey) {
+        const tool = TOOL_KEYS[e.key.toLowerCase()];
+        if (tool) {
+          e.preventDefault();
+          setActiveTool(activeTool === tool ? null : tool);
+          setPicking(false);
+        }
       }
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [activeTool, undoAnnotation, redoAnnotation, selectedId, picking, stepHistory, selection]);
+  }, [activeTool, undoAnnotation, redoAnnotation, selectedId, picking, stepHistory, selection, rect, gRect, isInstant, applySelDrag, removeAnnotation, setActiveTool, escapeAction]);
 
-  // 双击编辑文字
+  // 双击已有文字标注 → 内联编辑
   const handleDoubleClick = useCallback((e: React.MouseEvent) => {
-    if (activeTool) return;
+    if (activeTool || editing) return;
     const hit = hitTestAnnotation(annotations, e.clientX, e.clientY);
     if (hit && hit.type === 'text') {
-      const newText = prompt('编辑文字:', hit.text || '');
-      if (newText !== null) {
-        updateAnnotation(hit.id, { text: newText });
-      }
+      setEditing({ x: hit.x, y: hit.y, id: hit.id, value: hit.text ?? '' });
     }
-  }, [activeTool, annotations]);
+  }, [activeTool, annotations, editing]);
 
   // 生成带标注的图片（物理像素分辨率：CSS 坐标 × devicePixelRatio 映射到背景图）。
   // 仅用于选区完整落在本屏内的场景；跨屏选区走 Rust 的 crop_session。
@@ -731,28 +897,26 @@ export default function SnipasteOverlay() {
     const pw = Math.max(1, Math.round(width * dpr));
     const ph = Math.max(1, Math.round(height * dpr));
 
-    // 创建临时画布
     const tempCanvas = document.createElement('canvas');
     tempCanvas.width = pw;
     tempCanvas.height = ph;
     const ctx = tempCanvas.getContext('2d');
     if (!ctx) throw new Error('Failed to create canvas');
 
-    // 绘制背景图片：源图为物理像素，平移到裁剪原点后 1:1 贴上
     const img = new Image();
     img.src = imageSrc;
     await new Promise((resolve) => { img.onload = resolve; });
     ctx.setTransform(1, 0, 0, 1, -px, -py);
     ctx.drawImage(img, 0, 0);
 
-    // 绘制标注（CSS 坐标，经 dpr 变换对齐物理像素）
     ctx.setTransform(dpr, 0, 0, dpr, -px, -py);
+    // 马赛克/模糊从同一张背景图采样，预览与成图一致
+    const source = imgRef.current ?? undefined;
     for (const annotation of annotations) {
-      drawAnnotation(ctx, annotation);
+      drawAnnotation(ctx, annotation, source);
     }
     ctx.setTransform(1, 0, 0, 1, 0, 0);
 
-    // 转换为 base64
     return tempCanvas.toDataURL('image/png').split(',')[1];
   }, [imageSrc, annotations, dpr]);
 
@@ -809,7 +973,6 @@ export default function SnipasteOverlay() {
   const handlePin = useCallback(async () => {
     if (!gRect || !selection) return;
     try {
-      // 带标注导出的 base64（跨屏时为 Rust 拼合图），矩形按全局物理像素传
       const cross = selectionCrosses() && !sourceIsHistoryRef.current;
       const imageData = cross
         ? (await cropSession()).base64
@@ -821,20 +984,17 @@ export default function SnipasteOverlay() {
         width: gRect.width,
         height: gRect.height,
       });
-      if (cross) showToast('跨屏选区已贴图（不含标注）');
-      // 贴图后清空选区，留在 overlay 里继续下一次框选（与原行为一致）
-      void invoke('snipaste_select_event', { kind: 'clear' }).catch(() => {});
+      // 贴图即成品：收起覆盖层但不弹主窗口（Snipaste 行为）
+      await invoke('snipaste_finish_pin');
     } catch (err) {
       console.error('Pin failed:', err);
-      alert(`贴图失败: ${err}`);
+      showToast(`贴图失败：${err}`);
     }
   }, [gRect, selection, selectionCrosses, cropSession, generateAnnotatedImage, showToast]);
 
   const handleOCR = useCallback(async () => {
     if (!gRect || !selection || !rect) return;
     try {
-      // 历史回放态：裁当前显示的那张历史帧（last_screenshot，与画面一致）；
-      // 会话态：按全局物理矩形从会话冻结图裁剪
       const cropPath = sourceIsHistoryRef.current
         ? await invoke<string>('snipaste_crop_region', {
             x: Math.max(0, Math.round(rect.left * dpr)),
@@ -853,7 +1013,6 @@ export default function SnipasteOverlay() {
   const handleContinueLongScreenshot = useCallback(async () => {
     try {
       await invoke<string>('snipaste_capture_next');
-      // capture_next 已更新 last_screenshot，直接重取 base64
       const base64 = await invoke<string>('snipaste_get_screenshot_base64');
       setImageSrc(`data:image/png;base64,${base64}`);
       void invoke('snipaste_select_event', { kind: 'clear' }).catch(() => {});
@@ -872,49 +1031,55 @@ export default function SnipasteOverlay() {
     }
   }, []);
 
-  // 工具栏按钮样式：对齐主窗口 .tool-btn（透明底灰字，active 蓝字浅蓝底）
-  const toolBtnStyle = (tool: AnnotationType) => ({
-    display: 'flex',
-    alignItems: 'center',
-    justifyContent: 'center',
-    padding: 6,
-    background: activeTool === tool ? 'rgba(0, 122, 255, 0.12)' : 'transparent',
-    color: activeTool === tool ? '#007AFF' : '#6E6E73',
-    border: 'none',
-    borderRadius: 6,
-    cursor: 'pointer' as const,
-  });
-
-  const actionBtnStyle = {
-    display: 'flex',
-    alignItems: 'center',
-    gap: 4,
-    padding: '6px 10px',
-    border: 'none',
-    borderRadius: 6,
-    fontSize: 12,
-    cursor: 'pointer' as const,
+  const toolIcon: Record<AnnotationType, React.ReactNode> = {
+    pen: <IconPen size={16} />,
+    line: <IconLine size={16} />,
+    arrow: <IconArrow size={16} />,
+    rectangle: <IconRect size={16} />,
+    highlighter: <IconHighlighter size={16} />,
+    text: <IconText size={16} />,
+    mosaic: <IconMosaic size={16} />,
+    blur: <IconBlur size={16} />,
   };
+  const toolTitle: Record<AnnotationType, string> = {
+    pen: '画笔 (P)', line: '直线 (L)', arrow: '箭头 (A)', rectangle: '矩形 (R)',
+    highlighter: '荧光笔 (H)', text: '文字 (T)', mosaic: '马赛克 (M)', blur: '模糊 (B)',
+  };
+  const toolOrder: AnnotationType[] = ['pen', 'line', 'arrow', 'rectangle', 'highlighter', 'text', 'mosaic', 'blur'];
+
+  // 十字准线只在「可框选」的干净状态出现
+  const showCrosshair = !!imageSrc && !picking && !activeTool && !editing;
+  const showMagnifier = !!imageSrc && !!cursor && !picking && !editing;
+
+  const gx = cursor ? Math.round(monitorRef.current.x + cursor.x * dpr) : 0;
+  const gy = cursor ? Math.round(monitorRef.current.y + cursor.y * dpr) : 0;
 
   return (
     <div
-      ref={containerRef}
-      style={{ position: 'fixed', top: 0, left: 0, width: '100vw', height: '100vh', background: '#000', cursor: picking ? 'none' : activeTool ? 'crosshair' : isMoving ? 'grabbing' : selectedId ? 'move' : 'crosshair' }}
+      style={{
+        position: 'fixed',
+        top: 0,
+        left: 0,
+        width: '100vw',
+        height: '100vh',
+        background: '#000',
+        cursor: picking ? 'crosshair' : activeTool ? 'crosshair' : selDrag ? 'default' : selectedId ? 'move' : 'crosshair',
+      }}
       onMouseDown={handleMouseDown}
       onMouseMove={handleMouseMove}
       onMouseUp={handleMouseUp}
+      onMouseLeave={() => setCursor(null)}
       onDoubleClick={handleDoubleClick}
+      onContextMenu={(e) => { e.preventDefault(); escapeAction(); }}
     >
       {/* 截图背景（物理像素图 1:1 铺满显示器逻辑尺寸；后台编码完成后淡入） */}
       {imageSrc && (
         <img
           ref={imgRef}
           src={imageSrc}
-          style={{ position: 'absolute', top: 0, left: 0, width: '100%', height: '100%', objectFit: 'fill', opacity: framesReady ? 1 : 0, transition: 'opacity 120ms' }}
+          style={{ position: 'absolute', top: 0, left: 0, width: '100%', height: '100%', objectFit: 'fill', opacity: framesReady ? 1 : 0, transition: 'opacity 120ms', pointerEvents: 'none' }}
           draggable={false}
           onLoad={(e) => {
-            // 诊断：视口/图片尺寸对不上时，覆盖层会表现为「整套桌面缩在一小块里」。
-            // 只在图片就绪时报一次，成本可忽略。
             const img = e.currentTarget;
             invoke('snipaste_report_viewport', {
               payload: JSON.stringify({
@@ -939,20 +1104,34 @@ export default function SnipasteOverlay() {
         style={{ position: 'absolute', top: 0, left: 0, width: '100%', height: '100%', pointerEvents: 'none' }}
       />
 
-      {/* 取色放大镜层 */}
-      {picking && (
-        <canvas
-          ref={loupeRef}
-          style={{ position: 'absolute', top: 0, left: 0, width: '100%', height: '100%', pointerEvents: 'none' }}
-        />
+      {/* 十字准线 */}
+      {showCrosshair && cursor && (
+        <>
+          <div style={{ position: 'absolute', left: cursor.x, top: 0, width: 1, height: '100%', background: 'rgba(0,0,0,0.45)', boxShadow: '0 0 1px rgba(255,255,255,0.55)', pointerEvents: 'none' }} />
+          <div style={{ position: 'absolute', left: 0, top: cursor.y, width: '100%', height: 1, background: 'rgba(0,0,0,0.45)', boxShadow: '0 0 1px rgba(255,255,255,0.55)', pointerEvents: 'none' }} />
+        </>
+      )}
+
+      {/* 光标坐标：有选区后交给尺寸标签，避免和工具栏/标签重叠 */}
+      {showCrosshair && cursor && !rect && (
+        <div className="sn-tag" style={{
+          left: Math.min(cursor.x + 14, window.innerWidth - 92),
+          top: Math.min(cursor.y + 16, window.innerHeight - 30),
+        }}>
+          {gx}, {gy}
+        </div>
       )}
 
       {/* 窗口自动检测高亮 */}
       {detectRect && !selection && !picking && detectRect.width > 0 && (
         <>
-          <div style={{ position: 'absolute', left: detectRect.left, top: detectRect.top, width: detectRect.width, height: detectRect.height, border: '2px dashed #00C8FF', background: 'rgba(0,200,255,0.08)', pointerEvents: 'none' }} />
-          <div style={{ position: 'absolute', left: detectRect.left, top: detectRect.top - 22, padding: '2px 8px', background: 'rgba(0,0,0,0.75)', color: '#00C8FF', fontSize: 11, borderRadius: 3, pointerEvents: 'none', whiteSpace: 'nowrap' }}>
-            点击选中窗口 {Math.round(detectRect.width)} × {Math.round(detectRect.height)}
+          <div style={{ position: 'absolute', left: detectRect.left, top: detectRect.top, width: detectRect.width, height: detectRect.height, border: '1.5px solid rgba(0, 200, 255, 0.95)', borderRadius: 2, background: 'rgba(0,200,255,0.08)', boxShadow: '0 0 0 1px rgba(0,0,0,0.25)', pointerEvents: 'none' }} />
+          <div className="sn-tag" style={{
+            left: Math.min(detectRect.left, window.innerWidth - 170),
+            top: Math.max(8, detectRect.top - 26),
+            color: '#7fe3ff',
+          }}>
+            单击选中窗口 · {Math.round(detectRect.width)} × {Math.round(detectRect.height)}
           </div>
         </>
       )}
@@ -961,228 +1140,187 @@ export default function SnipasteOverlay() {
       {rect && (
         <div
           style={{
-            position: 'absolute', inset: 0, background: 'rgba(0,0,0,0.3)', pointerEvents: 'none',
+            position: 'absolute', inset: 0, background: 'rgba(0,0,0,0.32)', pointerEvents: 'none',
             clipPath: `polygon(0 0, 100% 0, 100% 100%, 0 100%, 0 0, ${rect.left}px ${rect.top}px, ${rect.left}px ${rect.top + rect.height}px, ${rect.left + rect.width}px ${rect.top + rect.height}px, ${rect.left + rect.width}px ${rect.top}px, ${rect.left}px ${rect.top}px)`
           }}
         />
       )}
 
-      {/* 选区边框 */}
+      {/* 选区边框 + 手柄 + 尺寸 */}
       {rect && rect.width > 0 && rect.height > 0 && (
         <>
-          <div style={{ position: 'absolute', left: rect.left, top: rect.top, width: rect.width, height: rect.height, border: '2px solid #007AFF', pointerEvents: 'none' }} />
-          <div style={{ position: 'absolute', left: rect.left + rect.width / 2, top: rect.top - 24, transform: 'translateX(-50%)', padding: '2px 8px', background: 'rgba(0,0,0,0.75)', color: 'white', fontSize: 11, borderRadius: 3, pointerEvents: 'none', whiteSpace: 'nowrap' }}>
+          <div style={{ position: 'absolute', left: rect.left, top: rect.top, width: rect.width, height: rect.height, border: '1px solid #0A84FF', boxShadow: '0 0 0 1px rgba(0,0,0,0.18)', pointerEvents: 'none' }} />
+          {!isDragging && !activeTool && !picking && !isInstant && (
+            <>
+              {([
+                ['nw', rect.left, rect.top], ['n', rect.left + rect.width / 2, rect.top], ['ne', rect.left + rect.width, rect.top],
+                ['w', rect.left, rect.top + rect.height / 2], ['e', rect.left + rect.width, rect.top + rect.height / 2],
+                ['sw', rect.left, rect.top + rect.height], ['s', rect.left + rect.width / 2, rect.top + rect.height], ['se', rect.left + rect.width, rect.top + rect.height],
+              ] as [string, number, number][]).map(([id, x, y]) => (
+                <div key={id} className="sn-handle" style={{ left: x - 5, top: y - 5 }} />
+              ))}
+            </>
+          )}
+          <div className="sn-tag" style={{
+            left: Math.min(Math.max(8, rect.left + rect.width / 2 - 34), window.innerWidth - 84),
+            top: rect.top >= 30 ? rect.top - 26 : rect.top + 8,
+          }}>
             {Math.round(rect.width * dpr)} × {Math.round(rect.height * dpr)}
           </div>
         </>
       )}
 
-      {/* 提示文字：图还没编码完就显示"正在截取"，别让用户以为卡死 */}
+      {/* 常驻放大镜（左下角） */}
+      <canvas
+        ref={magnifierRef}
+        style={{
+          position: 'absolute', left: 16, bottom: 16, width: 136, height: 162,
+          pointerEvents: 'none', display: showMagnifier ? 'block' : 'none',
+        }}
+      />
+
+      {/* 提示：图还没编码完 / 框选引导 */}
       {!imageSrc && (
-        <div style={{ position: 'absolute', top: '50%', left: '50%', transform: 'translate(-50%, -50%)', padding: '8px 16px', background: 'rgba(0,0,0,0.6)', color: 'white', fontSize: 13, borderRadius: 6, pointerEvents: 'none' }}>
+        <div className="sn-badge" style={{ top: '50%', left: '50%', transform: 'translate(-50%, -50%)' }}>
           正在截取屏幕…
         </div>
       )}
-      {imageSrc && !isDragging && !showToolbar && !selection && !activeTool && !isDrawing && !picking && (
-        <div style={{ position: 'absolute', top: '50%', left: '50%', transform: 'translate(-50%, -50%)', padding: '8px 16px', background: 'rgba(0,0,0,0.6)', color: 'white', fontSize: 13, borderRadius: 6, pointerEvents: 'none' }}>
+      {imageSrc && !isDragging && !showToolbar && !selection && !activeTool && !isDrawing && !picking && !editing && (
+        <div className="sn-badge" style={{ top: '50%', left: '50%', transform: 'translate(-50%, -50%)' }}>
           {isInstant
             ? '拖拽选择要识别的区域 · 单击选窗口 · ESC 取消'
             : isLongScreenshot
               ? '拖拽选择区域 · C 取色 · ESC 取消'
-              : '拖拽选择要识别的区域 · 单击选窗口 · C 取色 · ,/. 历史 · ESC 取消'}
+              : '拖拽选择区域 · 单击选窗口 · C 取色 · ,/. 历史 · ESC 取消'}
         </div>
       )}
 
-      {/* 取色模式提示 */}
+      {/* 取色 / 标注提示 */}
       {picking && (
-        <div style={{ position: 'absolute', top: 20, left: '50%', transform: 'translateX(-50%)', padding: '6px 12px', background: 'rgba(0,0,0,0.75)', color: 'white', fontSize: 12, borderRadius: 4, pointerEvents: 'none' }}>
+        <div className="sn-badge" style={{ top: 20, left: '50%', transform: 'translateX(-50%)' }}>
           单击复制颜色 · C / ESC 退出
+        </div>
+      )}
+      {activeTool && !editing && (
+        <div className="sn-badge" style={{ top: 20, left: '50%', transform: 'translateX(-50%)' }}>
+          {TOOL_HINTS[activeTool]} · ESC 取消
         </div>
       )}
 
       {/* 轻提示 */}
       {toast && (
-        <div style={{ position: 'absolute', bottom: 24, left: '50%', transform: 'translateX(-50%)', padding: '6px 14px', background: 'rgba(0,0,0,0.75)', color: 'white', fontSize: 13, borderRadius: 5, pointerEvents: 'none', whiteSpace: 'nowrap' }}>
+        <div className="sn-badge" style={{ bottom: 190, left: '50%', transform: 'translateX(-50%)', fontSize: 12.5 }}>
           {toast}
         </div>
       )}
 
-      {/* 标注工具提示 */}
-      {activeTool && (
-        <div style={{ position: 'absolute', top: 20, left: '50%', transform: 'translateX(-50%)', padding: '6px 12px', background: 'rgba(0,0,0,0.75)', color: 'white', fontSize: 12, borderRadius: 4, pointerEvents: 'none' }}>
-          {activeTool === 'pen' ? '按住鼠标拖动绘制' :
-           activeTool === 'line' ? '按住鼠标拖动绘制直线' :
-           activeTool === 'arrow' ? '按住鼠标拖动绘制箭头' :
-           activeTool === 'rectangle' ? '按住鼠标拖动绘制矩形' :
-           activeTool === 'text' ? '点击添加文字' :
-           activeTool === 'mosaic' ? '按住鼠标拖动添加马赛克' :
-           activeTool === 'highlighter' ? '按住鼠标拖动高亮' :
-           activeTool === 'blur' ? '按住鼠标拖动添加模糊' : ''} · ESC 取消
-        </div>
+      {/* 内联文字 */}
+      {editing && (
+        <InlineText
+          x={editing.x}
+          y={editing.y}
+          color={annotationColor}
+          initial={editing.value}
+          onCommit={commitEditing}
+          onCancel={() => setEditing(null)}
+        />
       )}
 
       {/* 主工具栏 */}
-      {showToolbar && rect && (
-        <div style={{
-          position: 'absolute',
-          left: rect.left + rect.width / 2,
-          top: rect.top + rect.height + 8,
-          transform: 'translateX(-50%)',
-          display: 'flex',
-          gap: 4,
-          padding: 4,
-          background: 'white',
-          borderRadius: 6,
-          boxShadow: '0 2px 12px rgba(0,0,0,0.2)',
-          flexWrap: 'wrap',
-          maxWidth: '90vw',
-        }}>
-          {/* 绘图工具 */}
-          <button onClick={() => setActiveTool(activeTool === 'pen' ? null : 'pen')} style={toolBtnStyle('pen')} title="画笔 (P)"><IconPen /></button>
-          <button onClick={() => setActiveTool(activeTool === 'line' ? null : 'line')} style={toolBtnStyle('line')} title="直线 (L)"><IconLine /></button>
-          <button onClick={() => setActiveTool(activeTool === 'arrow' ? null : 'arrow')} style={toolBtnStyle('arrow')} title="箭头 (A)"><IconArrow /></button>
-          <button onClick={() => setActiveTool(activeTool === 'rectangle' ? null : 'rectangle')} style={toolBtnStyle('rectangle')} title="矩形 (R)"><IconRect /></button>
-          <button onClick={() => setActiveTool(activeTool === 'highlighter' ? null : 'highlighter')} style={toolBtnStyle('highlighter')} title="荧光笔 (H)"><IconHighlighter /></button>
-          <button onClick={() => setActiveTool(activeTool === 'text' ? null : 'text')} style={toolBtnStyle('text')} title="文字 (T)"><IconText /></button>
-          <button onClick={() => setActiveTool(activeTool === 'mosaic' ? null : 'mosaic')} style={toolBtnStyle('mosaic')} title="马赛克 (M)"><IconMosaic /></button>
-          <button onClick={() => setActiveTool(activeTool === 'blur' ? null : 'blur')} style={toolBtnStyle('blur')} title="模糊 (B)"><IconBlur /></button>
-
-          <div style={{ width: 1, background: '#E5E5EA', margin: '0 4px' }} />
-
-          {/* 颜色选择 */}
-          <div style={{ position: 'relative' }}>
+      {showToolbar && rect && barPos && (
+        <div
+          ref={toolbarRef}
+          className="sn-glass sn-bar"
+          style={{ position: 'absolute', left: barPos.left, top: barPos.top }}
+          onMouseDown={(e) => e.stopPropagation()}
+          onDoubleClick={(e) => e.stopPropagation()}
+          onContextMenu={(e) => e.stopPropagation()}
+        >
+          {toolOrder.map((t) => (
             <button
-              onClick={() => setShowColorPicker(!showColorPicker)}
-              style={{
-                padding: '6px 10px',
-                background: annotationColor,
-                border: '2px solid #ccc',
-                borderRadius: 4,
-                cursor: 'pointer',
+              key={t}
+              className="sn-btn"
+              data-active={activeTool === t}
+              title={toolTitle[t]}
+              onClick={() => {
+                setActiveTool(activeTool === t ? null : t);
+                setPicking(false);
               }}
-              title="选择颜色"
+            >
+              {toolIcon[t]}
+            </button>
+          ))}
+
+          <div className="sn-div" />
+
+          <div style={{ position: 'relative', display: 'flex', alignItems: 'center' }}>
+            <button
+              className="sn-swatch"
+              title="标注颜色"
+              style={{ background: annotationColor }}
+              onClick={() => setShowColorPicker(v => !v)}
             />
             {showColorPicker && (
-              <div style={{
-                position: 'absolute',
-                bottom: '100%',
-                left: 0,
-                background: 'white',
-                padding: 4,
-                borderRadius: 4,
-                boxShadow: '0 2px 8px rgba(0,0,0,0.2)',
-                display: 'flex',
-                gap: 2,
-                flexWrap: 'wrap',
-                width: 120,
-              }}>
-                {COLORS.map(color => (
+              <div
+                className="sn-pop sn-glass"
+                style={barPos.above ? { left: 0, top: 'calc(100% + 10px)' } : { left: 0, bottom: 'calc(100% + 10px)' }}
+                onMouseDown={(e) => e.stopPropagation()}
+              >
+                {COLORS.map((color) => (
                   <button
                     key={color}
+                    className="sn-swatch"
+                    style={{ width: 22, height: 22, background: color, boxShadow: annotationColor === color ? '0 0 0 2px #007AFF' : undefined }}
                     onClick={() => { setAnnotationColor(color); setShowColorPicker(false); }}
-                    style={{
-                      width: 20,
-                      height: 20,
-                      background: color,
-                      border: annotationColor === color ? '2px solid #007AFF' : '1px solid #ccc',
-                      borderRadius: 3,
-                      cursor: 'pointer',
-                    }}
                   />
                 ))}
               </div>
             )}
           </div>
 
-          {/* 线宽选择 */}
-          <select
-            value={strokeWidth}
-            onChange={(e) => setStrokeWidth(Number(e.target.value))}
-            style={{ padding: '4px', borderRadius: 4, border: '1px solid #ccc', fontSize: 12 }}
-          >
-            <option value={1}>细</option>
-            <option value={3}>中</option>
-            <option value={5}>粗</option>
-            <option value={8}>特粗</option>
-          </select>
-
-          {/* 透明度选择 */}
-          <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
-            <span style={{ fontSize: 11, color: '#666' }}>透明度</span>
-            <input
-              type="range"
-              min="0.1"
-              max="1"
-              step="0.1"
-              value={opacity}
-              onChange={(e) => setOpacity(Number(e.target.value))}
-              style={{ width: 60 }}
-            />
-            <span style={{ fontSize: 11, color: '#666' }}>{Math.round(opacity * 100)}%</span>
+          <div className="sn-widths">
+            {WIDTHS.map((w) => (
+              <button
+                key={w}
+                className="sn-width-dot"
+                data-active={strokeWidth === w}
+                title={`笔宽 ${w}`}
+                onClick={() => setStrokeWidth(w)}
+              >
+                <span style={{ width: 4 + w * 3, height: 4 + w * 3 }} />
+              </button>
+            ))}
           </div>
 
-          <div style={{ width: 1, background: '#E5E5EA', margin: '0 4px' }} />
+          <div className="sn-div" />
 
-          {/* 操作按钮 */}
-          <button onClick={handleSave} style={{ ...actionBtnStyle, background: '#f0f0f0', color: '#333' }}>
-            <IconSave size={13} /> 保存
+          <button className="sn-btn" title="撤销 (Ctrl+Z)" disabled={annotations.length === 0} onClick={undoAnnotation}>
+            <IconUndo size={16} />
           </button>
-          <button onClick={handleCopy} style={{ ...actionBtnStyle, background: '#f0f0f0', color: '#333' }}>
-            <IconCopy size={13} /> 复制
+          <button className="sn-btn" title="重做 (Ctrl+Shift+Z)" disabled={undoneAnnotations.length === 0} onClick={redoAnnotation}>
+            <IconRedo size={16} />
           </button>
-          <button onClick={handlePin} style={{ ...actionBtnStyle, background: '#34C759', color: 'white' }}>
-            <IconPin size={13} /> 贴图
+
+          <div className="sn-div" />
+
+          <button className="sn-btn" title="保存到桌面" onClick={handleSave}><IconSave size={16} /></button>
+          <button className="sn-btn" title="复制图片" onClick={handleCopy}><IconCopy size={16} /></button>
+          <button className="sn-btn" title="贴图（钉在屏幕上）" onClick={handlePin}><IconPin size={16} /></button>
+
+          <button className="sn-primary" title="识别选中区域" onClick={handleOCR}>
+            <IconScanText size={14} /> 识别
           </button>
-          <button onClick={handleOCR} style={{ ...actionBtnStyle, background: '#007AFF', color: 'white' }}>
-            <IconScanText size={13} /> OCR
-          </button>
-          <button onClick={handleOCR} style={{ ...actionBtnStyle, background: '#FF9500', color: 'white' }}>
-            <IconScan size={13} /> 识别
-          </button>
-          <button onClick={handleCancel} style={{ ...actionBtnStyle, background: '#FF3B30', color: 'white' }}>
-            <IconX size={13} /> 取消
-          </button>
+          <button className="sn-btn" title="取消 (Esc)" onClick={handleCancel}><IconX size={16} /></button>
         </div>
       )}
 
       {/* 长截图继续按钮 */}
       {isLongScreenshot && showToolbar && (
-        <div style={{
-          position: 'absolute',
-          bottom: 40,
-          left: '50%',
-          transform: 'translateX(-50%)',
-          display: 'flex',
-          gap: 8
-        }}>
-          <button
-            onClick={handleContinueLongScreenshot}
-            style={{
-              padding: '10px 20px',
-              background: '#007AFF',
-              color: 'white',
-              border: 'none',
-              borderRadius: 8,
-              fontSize: 14,
-              cursor: 'pointer',
-              boxShadow: '0 2px 8px rgba(0,0,0,0.2)'
-            }}
-          >
+        <div style={{ position: 'absolute', bottom: 40, left: '50%', transform: 'translateX(-50%)', display: 'flex', gap: 8 }}>
+          <button className="sn-primary" style={{ height: 36, padding: '0 18px', fontSize: 13 }} onClick={handleContinueLongScreenshot}>
             继续截图
           </button>
-          <button
-            onClick={handleFinishLongScreenshot}
-            style={{
-              padding: '10px 20px',
-              background: '#34C759',
-              color: 'white',
-              border: 'none',
-              borderRadius: 8,
-              fontSize: 14,
-              cursor: 'pointer',
-              boxShadow: '0 2px 8px rgba(0,0,0,0.2)'
-            }}
-          >
+          <button className="sn-primary" style={{ height: 36, padding: '0 18px', fontSize: 13, background: '#34C759', boxShadow: '0 1px 3px rgba(52,199,89,.35)' }} onClick={handleFinishLongScreenshot}>
             完成拼接
           </button>
         </div>

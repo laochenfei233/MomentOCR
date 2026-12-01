@@ -4,6 +4,7 @@
   "windows": ["pin-*"],
   "permissions": [
     "core:default",
+    "core:window:allow-start-resize-dragging",
     "pin-commands"
   ]
 }

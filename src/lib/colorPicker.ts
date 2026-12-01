@@ -10,7 +10,8 @@ export interface ColorInfo {
 
 const sourceCache = new WeakMap<HTMLImageElement, { src: string; canvas: HTMLCanvasElement; data: ImageData }>();
 
-function getSource(img: HTMLImageElement): { canvas: HTMLCanvasElement; data: ImageData } {
+/** 背景图像素缓存（取色与马赛克/模糊采样共用；按 <img> 节点 + src 失效） */
+export function getPixelSource(img: HTMLImageElement): { canvas: HTMLCanvasElement; data: ImageData } {
   // 同一 <img> 节点会随历史回放/续拍换 src，缓存必须按 src 失效
   const cached = sourceCache.get(img);
   if (cached && cached.src === img.src) {
@@ -25,6 +26,8 @@ function getSource(img: HTMLImageElement): { canvas: HTMLCanvasElement; data: Im
   sourceCache.set(img, entry);
   return entry;
 }
+
+const getSource = getPixelSource;
 
 export function toHex(r: number, g: number, b: number): string {
   const h = (v: number) => v.toString(16).padStart(2, '0');
@@ -113,5 +116,82 @@ export function drawLoupe(
     ctx.fillText(`${info.hex}  ${info.r},${info.g},${info.b}`, bx + 32, by + boxW + 17);
   }
 
+  ctx.restore();
+}
+
+// 常驻放大镜（截图层左下角）：固定卡片 + 像素网格 + 中心色 HEX/RGB。
+// 取色模式仍用跟手放大镜 drawLoupe；这里是「随时知道光标下是什么颜色」的那块。
+export function drawMagnifier(
+  ctx: CanvasRenderingContext2D,
+  img: HTMLImageElement | null,
+  cssX: number,
+  cssY: number,
+  opts: { cssW: number; cssH: number; dpr: number; margin?: number }
+) {
+  const margin = opts.margin ?? 16;
+  const pad = 8;
+  const grid = 12;
+  const zoom = 10;
+  const boxW = grid * zoom;
+  const boxH = boxW + 26;
+  const cardW = boxW + pad * 2;
+  const cardH = boxH + pad * 2;
+  const bx = margin;
+  const by = opts.cssH - cardH - margin;
+
+  ctx.save();
+  ctx.fillStyle = 'rgba(28,28,30,0.78)';
+  ctx.beginPath();
+  ctx.roundRect(bx, by, cardW, cardH, 10);
+  ctx.fill();
+
+  const gx = bx + pad;
+  const gy = by + pad;
+
+  if (!img) {
+    ctx.fillStyle = 'rgba(255,255,255,0.5)';
+    ctx.font = '11px monospace';
+    ctx.textBaseline = 'middle';
+    ctx.fillText('—', gx + 4, gy + boxW / 2);
+    ctx.restore();
+    return;
+  }
+
+  const { data } = getSource(img);
+  const half = Math.floor(grid / 2);
+  const srcX = Math.round(cssX * opts.dpr);
+  const srcY = Math.round(cssY * opts.dpr);
+  const at = (sx: number, sy: number): [number, number, number] | null => {
+    if (sx < 0 || sy < 0 || sx >= data.width || sy >= data.height) return null;
+    const i = (sy * data.width + sx) * 4;
+    return [data.data[i], data.data[i + 1], data.data[i + 2]];
+  };
+
+  for (let y = 0; y < grid; y++) {
+    for (let x = 0; x < grid; x++) {
+      const c = at(srcX - half + x, srcY - half + y);
+      ctx.fillStyle = c ? `rgb(${c[0]},${c[1]},${c[2]})` : '#111';
+      ctx.fillRect(gx + x * zoom, gy + y * zoom, zoom, zoom);
+    }
+  }
+
+  // 中心像素框
+  ctx.strokeStyle = '#FFFFFF';
+  ctx.lineWidth = 1;
+  ctx.strokeRect(gx + half * zoom + 0.5, gy + half * zoom + 0.5, zoom - 1, zoom - 1);
+
+  // 信息条
+  const info = pickColorFromImage(img, cssX, cssY, opts.dpr);
+  const infoY = gy + boxW + 13;
+  if (info) {
+    ctx.fillStyle = info.hex;
+    ctx.fillRect(gx, infoY - 6, 12, 12);
+    ctx.strokeStyle = 'rgba(255,255,255,0.5)';
+    ctx.strokeRect(gx + 0.5, infoY - 5.5, 11, 11);
+    ctx.fillStyle = '#FFFFFF';
+    ctx.font = '10px "SF Mono", Consolas, monospace';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(info.hex, gx + 18, infoY);
+  }
   ctx.restore();
 }

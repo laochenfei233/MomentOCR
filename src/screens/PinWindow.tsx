@@ -1,96 +1,283 @@
 import { useState, useCallback, useEffect, useRef } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { getCurrentWindow } from '@tauri-apps/api/window';
+import { listen } from '@tauri-apps/api/event';
 import { useSnipasteStore, type Annotation, type AnnotationType, type Point, type PinData } from '../stores/snipasteStore';
 import { drawAnnotation } from '../lib/annotations';
 import { pickColorFromImage, drawLoupe } from '../lib/colorPicker';
+import InlineText from '../components/InlineText';
 import {
   IconPen, IconHighlighter, IconText, IconArrow, IconRect,
-  IconRotateCcw, IconRotateCw, IconFlipH, IconFlipV, IconThrough, IconPipette, IconX,
+  IconThrough, IconPipette, IconX, IconCopy, IconSave, IconCheck,
 } from '../lib/icons';
 
+/// @tauri-apps/api 的 window 模块没有导出这个类型，按 API 文档的取值本地声明
+type ResizeDirection = 'East' | 'North' | 'NorthEast' | 'NorthWest' | 'South' | 'SouthEast' | 'SouthWest' | 'West';
+
 const PIN_TOOLS: AnnotationType[] = ['pen', 'arrow', 'rectangle', 'text', 'highlighter'];
+const WIDTHS = [2, 3, 5];
+const COLORS = ['#FF3B30', '#FF9500', '#FFCC00', '#34C759', '#007AFF', '#5856D6', '#AF52DE', '#000000', '#FFFFFF'];
+const OPACITIES = [1, 0.8, 0.6, 0.4];
+
+/// 八向缩放手柄：命中区 + 系统级 resize 拖动方向
+const RESIZE_ZONES: { id: string; dir: ResizeDirection; style: React.CSSProperties }[] = [
+  { id: 'n', dir: 'North', style: { top: 0, left: 10, right: 10, height: 6, cursor: 'ns-resize' } },
+  { id: 's', dir: 'South', style: { bottom: 0, left: 10, right: 10, height: 6, cursor: 'ns-resize' } },
+  { id: 'w', dir: 'West', style: { left: 0, top: 10, bottom: 10, width: 6, cursor: 'ew-resize' } },
+  { id: 'e', dir: 'East', style: { right: 0, top: 10, bottom: 10, width: 6, cursor: 'ew-resize' } },
+  { id: 'nw', dir: 'NorthWest', style: { left: 0, top: 0, width: 12, height: 12, cursor: 'nwse-resize' } },
+  { id: 'ne', dir: 'NorthEast', style: { right: 0, top: 0, width: 12, height: 12, cursor: 'nesw-resize' } },
+  { id: 'sw', dir: 'SouthWest', style: { left: 0, bottom: 0, width: 12, height: 12, cursor: 'nesw-resize' } },
+  { id: 'se', dir: 'SouthEast', style: { right: 0, bottom: 0, width: 12, height: 12, cursor: 'nwse-resize' } },
+];
+
+const MENU_W = 208;
 
 export default function PinWindow() {
   const [pin, setPin] = useState<PinData | null>(null);
-  const [scale, setScale] = useState(1);
+  // 未旋转时的图片物理尺寸：窗口尺寸 = 旋转奇偶决定是否交换
+  const [content, setContent] = useState({ w: 0, h: 0 });
   const [opacity, setOpacity] = useState(1);
   const [quarterTurns, setQuarterTurns] = useState(0);
   const [flipH, setFlipH] = useState(false);
   const [flipV, setFlipV] = useState(false);
-  const [showControls, setShowControls] = useState(false);
+  const [menu, setMenu] = useState<{ x: number; y: number } | null>(null);
+  const [topmost, setTopmost] = useState(true);
+  const [through, setThrough] = useState(false);
   const [annotating, setAnnotating] = useState(false);
   const [picking, setPicking] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
+  const [editing, setEditing] = useState<{ x: number; y: number; id?: string; value: string } | null>(null);
 
   // 贴图本地标注（与 overlay 的全局 store 独立）
   const [annotations, setAnnotations] = useState<Annotation[]>([]);
   const [isDrawing, setIsDrawing] = useState(false);
   const [draft, setDraft] = useState<Annotation | null>(null);
-  const { activeTool, setActiveTool, annotationColor, setAnnotationColor, strokeWidth } = useSnipasteStore();
+  const { activeTool, setActiveTool, annotationColor, setAnnotationColor, strokeWidth, setStrokeWidth } = useSnipasteStore();
 
-  const win = getCurrentWindow();
-  const containerRef = useRef<HTMLDivElement>(null);
+  // getCurrentWindow() 每次调用返回新对象：直接放渲染体再进 effect 依赖，
+  // 会变成「每次渲染重跑 effect → setState → 再渲染」的无限循环（实测 ~900 次/秒）
+  const win = useRef(getCurrentWindow()).current;
+  const winLabel = win.label;
+  const rootRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const imgRef = useRef<HTMLImageElement>(null);
   const annotatingRef = useRef(false);
   const pickingRef = useRef(false);
+  const turnsRef = useRef(0);
+  const expandedRef = useRef<{ w: number; h: number } | null>(null);
   annotatingRef.current = annotating;
   pickingRef.current = picking;
+  turnsRef.current = quarterTurns;
+
+  const dpr = window.devicePixelRatio || 1;
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
-    setTimeout(() => setToast(null), 1600);
+    setTimeout(() => setToast(null), 1800);
+  }, []);
+
+  // 透明窗口：贴图降低不透明度时要透出桌面，而不是窗口底色
+  useEffect(() => {
+    document.documentElement.style.background = 'transparent';
+    document.body.style.background = 'transparent';
   }, []);
 
   // 按 label 取回贴图数据（Rust 侧 PIN_IMAGES）
   useEffect(() => {
-    invoke<PinData>('snipaste_get_pin_image', { label: win.label })
-      .then(setPin)
+    void invoke<PinData>('snipaste_get_pin_image', { label: winLabel })
+      .then((data) => {
+        setPin(data);
+        setContent({ w: Math.round(data.width), h: Math.round(data.height) });
+      })
       .catch((err) => console.error('Failed to load pin data:', err));
+  }, [winLabel]);
+
+  // 窗口尺寸跟随（拖边缘缩放、滚轮缩放、旋转后都是系统/命令改窗口，这里统一回读）
+  useEffect(() => {
+    let un: (() => void) | undefined;
+    void win.onResized(({ payload }) => {
+      const odd = turnsRef.current % 2 === 1;
+      const next = odd
+        ? { w: payload.height, h: payload.width }
+        : { w: payload.width, h: payload.height };
+      // 尺寸没变就别 setState：resize 事件在拖拽/DPI 变化时会连发
+      setContent((prev) => (prev.w === next.w && prev.h === next.h ? prev : next));
+    }).then((f) => { un = f; }).catch(() => {});
+    return () => { un?.(); };
   }, [win]);
 
-  const exitModes = useCallback(() => {
-    setAnnotating(false);
-    setPicking(false);
-    setDraft(null);
-    setIsDrawing(false);
+  // 全局 Alt+P 解除穿透时同步徽标
+  useEffect(() => {
+    const p = listen('pin-through-released', () => setThrough(false));
+    return () => { p.then((f) => f()).catch(() => {}); };
   }, []);
 
-  // 归位视图变换：奇数次旋转交换过窗口物理尺寸，这里一并还原
+  // 归位视图变换：标注/取色在未旋转坐标系里工作，进入前把旋转/镜像还原。
+  // 缩放尺寸保留（用户滚轮调过的贴图大小不该因为标注被打回原形）。
   const resetTransform = useCallback(async () => {
-    setScale(1);
+    const wasOdd = quarterTurns % 2 === 1;
+    turnsRef.current = 0;
     setQuarterTurns(0);
     setFlipH(false);
     setFlipV(false);
-    if (pin) {
+    if (wasOdd) {
       try {
-        await invoke('snipaste_pin_resize', { width: Math.round(pin.width), height: Math.round(pin.height) });
+        await invoke('snipaste_pin_resize', { width: Math.round(content.w), height: Math.round(content.h) });
       } catch (err) {
         console.error('reset size failed:', err);
       }
     }
-  }, [pin, win]);
+  }, [quarterTurns, content]);
 
   // 旋转：奇数次 90° 交换窗口物理尺寸
   const rotate = useCallback(async (dir: 1 | -1) => {
-    const p = pin;
-    if (!p) return;
     const next = (quarterTurns + (dir === 1 ? 1 : 3)) % 4;
+    turnsRef.current = next;
     setQuarterTurns(next);
-    const w = next % 2 === 1 ? p.height : p.width;
-    const h = next % 2 === 1 ? p.width : p.height;
+    const w = next % 2 === 1 ? content.h : content.w;
+    const h = next % 2 === 1 ? content.w : content.h;
     try {
       await invoke('snipaste_pin_resize', { width: Math.round(w), height: Math.round(h) });
     } catch (err) {
       console.error('rotate resize failed:', err);
     }
-  }, [pin, quarterTurns, win]);
+  }, [quarterTurns, content]);
+
+  // 滚轮缩放：直接改窗口尺寸（Snipaste 是贴图整体缩放，不是画布里缩放内容）
+  const zoom = useCallback(async (factor: number) => {
+    const w = Math.max(40, Math.min(8000, Math.round(window.innerWidth * factor * dpr)));
+    const h = Math.max(40, Math.min(8000, Math.round(window.innerHeight * factor * dpr)));
+    try {
+      await invoke('snipaste_pin_resize', { width: w, height: h });
+    } catch (err) {
+      console.error('zoom failed:', err);
+    }
+  }, [dpr]);
+
+  // ---- 右键菜单 ----
+  const openMenu = useCallback(async (x: number, y: number) => {
+    // 菜单固定 208 宽、约 300 高；贴图比菜单还小时临时把窗口撑开，
+    // 关掉菜单再恢复原尺寸（HTML 菜单不能超出窗口，Snipaste 的原生弹窗才行）
+    const needW = MENU_W + 12;
+    const needH = 320;
+    const innerW = window.innerWidth;
+    const innerH = window.innerHeight;
+    if (innerW < needW || innerH < needH) {
+      expandedRef.current = { w: Math.round(innerW * dpr), h: Math.round(innerH * dpr) };
+      await invoke('snipaste_pin_resize', {
+        width: Math.max(Math.round(needW * dpr), Math.round(innerW * dpr)),
+        height: Math.max(Math.round(needH * dpr), Math.round(innerH * dpr)),
+      }).catch(() => {});
+    }
+    setMenu({
+      x: Math.max(6, Math.min(x, window.innerWidth - MENU_W - 6)),
+      y: Math.max(6, Math.min(y, window.innerHeight - needH)),
+    });
+  }, [dpr]);
+
+  const closeMenuAndRestore = useCallback(async () => {
+    setMenu(null);
+    const prev = expandedRef.current;
+    expandedRef.current = null;
+    if (prev) {
+      await invoke('snipaste_pin_resize', { width: prev.w, height: prev.h }).catch(() => {});
+    }
+  }, []);
+
+  // 导出当前画面（旋转/翻转/透明度 + 本地标注），复制与另存为共用
+  const composeImage = useCallback(async (): Promise<string | null> => {
+    const img = imgRef.current;
+    if (!img || content.w === 0 || content.h === 0) return null;
+    const odd = quarterTurns % 2 === 1;
+    const w = odd ? content.h : content.w;
+    const h = odd ? content.w : content.h;
+    const canvas = document.createElement('canvas');
+    canvas.width = w;
+    canvas.height = h;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return null;
+    ctx.translate(w / 2, h / 2);
+    ctx.rotate((quarterTurns * Math.PI) / 2);
+    ctx.scale(flipH ? -1 : 1, flipV ? -1 : 1);
+    ctx.globalAlpha = opacity;
+    ctx.drawImage(img, -content.w / 2, -content.h / 2, content.w, content.h);
+    ctx.globalAlpha = 1;
+    // 标注是在未旋转的 CSS 坐标系里画的：回到内容原点再按 dpr 放大
+    ctx.translate(-content.w / 2, -content.h / 2);
+    ctx.scale(dpr, dpr);
+    for (const a of annotations) drawAnnotation(ctx, a, img);
+    return canvas.toDataURL('image/png').split(',')[1];
+  }, [content, quarterTurns, flipH, flipV, opacity, annotations, dpr]);
+
+  // 退出标注/取色：先把标注烘进图片，再退出。这样之后的旋转/缩放/复制
+  // 都只面对一张成品图，不会再出现「标注没跟着图转」的坐标系问题。
+  const exitModes = useCallback(() => {
+    if (annotations.length > 0) {
+      void composeImage().then((b64) => {
+        if (b64) {
+          setPin((p) => (p ? { ...p, image_data: b64 } : p));
+          setAnnotations([]);
+        }
+      });
+    }
+    setAnnotating(false);
+    setPicking(false);
+    setDraft(null);
+    setIsDrawing(false);
+    setEditing(null);
+  }, [annotations, composeImage]);
+
+  const copyImage = useCallback(async () => {
+    const b64 = await composeImage();
+    if (!b64) return;
+    const bytes = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+    try {
+      await invoke('snipaste_copy_to_clipboard', { data: Array.from(bytes) });
+      showToast('已复制到剪贴板');
+    } catch (err) {
+      showToast(`复制失败：${err}`);
+    }
+  }, [composeImage, showToast]);
+
+  const saveImage = useCallback(async () => {
+    const b64 = await composeImage();
+    if (!b64) return;
+    const bytes = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+    try {
+      const path = await invoke<string>('snipaste_save_screenshot', { data: Array.from(bytes) });
+      showToast(`已保存到 ${path}`);
+    } catch (err) {
+      showToast(`保存失败：${err}`);
+    }
+  }, [composeImage, showToast]);
+
+  const toggleTopmost = useCallback(async () => {
+    const next = !topmost;
+    try {
+      await invoke('snipaste_pin_set_always_on_top', { enabled: next });
+      setTopmost(next);
+    } catch (err) {
+      showToast(`置顶切换失败：${err}`);
+    }
+  }, [topmost, showToast]);
+
+  const enableThrough = useCallback(async () => {
+    try {
+      await invoke('snipaste_toggle_mouse_through', { label: win.label, enable: true });
+      setThrough(true);
+      showToast('已开启鼠标穿透 · Alt+P 恢复');
+    } catch (err) {
+      console.error('mouse-through failed:', err);
+    }
+  }, [win, showToast]);
 
   // 键盘：ESC 退出模式或关闭；1/2 旋转、3/4 镜像、空格标注
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
+      if (editing) return;
       if (e.key === 'Escape') {
+        if (menu) { void closeMenuAndRestore(); return; }
         if (annotating || picking || activeTool) {
           exitModes();
           setActiveTool(null);
@@ -112,63 +299,74 @@ export default function PinWindow() {
       else if (e.key === '4') setFlipV((v) => !v);
       else if (e.key === ' ') {
         e.preventDefault();
+        setMenu(null);
         setActiveTool(null);
         void resetTransform().then(() => setAnnotating(true));
       }
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [annotating, picking, activeTool, win, exitModes, setActiveTool, rotate, resetTransform]);
+  }, [annotating, picking, activeTool, exitModes, setActiveTool, rotate, resetTransform, menu, closeMenuAndRestore, editing]);
 
-  // 滚轮：普通=缩放内容，Ctrl=透明度（原生非 passive 监听以便 preventDefault）
+  // 滚轮：普通=缩放贴图，Ctrl=透明度（原生非 passive 监听以便 preventDefault）
   useEffect(() => {
-    const el = containerRef.current;
+    const el = rootRef.current;
     if (!el) return;
     const onWheel = (e: WheelEvent) => {
       e.preventDefault();
-      if (annotatingRef.current || pickingRef.current) return;
+      if (annotatingRef.current || pickingRef.current || menu) return;
       const delta = e.deltaY > 0 ? -0.1 : 0.1;
       if (e.ctrlKey) {
         setOpacity((o) => Math.max(0.1, Math.min(1, +(o + delta).toFixed(2))));
       } else {
-        setScale((s) => Math.max(0.1, Math.min(5, +(s + delta).toFixed(2))));
+        void zoom(e.deltaY > 0 ? 0.92 : 1.08);
       }
     };
     el.addEventListener('wheel', onWheel, { passive: false });
     return () => el.removeEventListener('wheel', onWheel);
-  }, []);
+  }, [zoom, menu]);
 
-  // 左键按住 → 原生拖拽（标注/取色模式下不拖拽）。
+  // 左键按住 → 原生拖拽（标注/取色/菜单下不拖拽）。
   // startDragging 的原生循环会吞掉后续鼠标事件，浏览器的 dblclick 永远不会触发，
-  // 所以双击隐藏用自计时（400ms 内第二次按下）实现，且该次按下不再启动拖拽。
+  // 所以双击关闭用自计时（400ms 内第二次按下）实现，且该次按下不再启动拖拽。
   const lastPressRef = useRef(0);
   const handleMouseDown = useCallback((e: React.MouseEvent) => {
     if (e.button !== 0 || annotating || picking) return;
+    if (menu) { void closeMenuAndRestore(); return; }
     const now = Date.now();
     if (now - lastPressRef.current < 400) {
       lastPressRef.current = 0;
-      invoke('snipaste_set_pin_visible', { label: win.label, visible: false })
-        .catch((err) => console.error('hide failed:', err));
+      invoke('snipaste_pin_close').catch((err) => console.error('close failed:', err));
       return;
     }
     lastPressRef.current = now;
     invoke('snipaste_pin_start_drag').catch((err) => console.error('startDragging failed:', err));
-  }, [win, annotating, picking]);
+  }, [annotating, picking, menu, closeMenuAndRestore]);
+
+  const handleContextMenu = useCallback((e: React.MouseEvent) => {
+    e.preventDefault();
+    if (annotating || picking) {
+      exitModes();
+      setActiveTool(null);
+      return;
+    }
+    void openMenu(e.clientX, e.clientY);
+  }, [annotating, picking, openMenu, exitModes, setActiveTool]);
 
   // ---- 贴图内标注绘制 ----
   const redrawPinCanvas = useCallback(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
-    const dpr = window.devicePixelRatio || 1;
     canvas.width = canvas.clientWidth * dpr;
     canvas.height = canvas.clientHeight * dpr;
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, canvas.clientWidth, canvas.clientHeight);
-    for (const a of annotations) drawAnnotation(ctx, a);
-    if (draft) drawAnnotation(ctx, draft);
-  }, [annotations, draft]);
+    const source = imgRef.current ?? undefined;
+    for (const a of annotations) drawAnnotation(ctx, a, source);
+    if (draft) drawAnnotation(ctx, draft, source);
+  }, [annotations, draft, dpr]);
 
   useEffect(() => {
     if (annotating) redrawPinCanvas();
@@ -187,14 +385,13 @@ export default function PinWindow() {
       color: annotationColor,
       strokeWidth,
     };
-    if (activeTool === 'pen' || activeTool === 'highlighter') base.points = [p];
     if (activeTool === 'text') {
-      const text = prompt('请输入文字:');
-      if (text) {
-        setAnnotations((prev) => [...prev, { ...base, text }]);
-      }
+      // 同 overlay：阻止 mousedown 默认取焦把刚挂载的 textarea 立刻 blur 掉
+      e.preventDefault();
+      setEditing({ x: p.x, y: p.y, value: '' });
       return;
     }
+    if (activeTool === 'pen' || activeTool === 'highlighter') base.points = [p];
     setIsDrawing(true);
     setDraft(base);
   }, [annotating, activeTool, annotationColor, strokeWidth]);
@@ -216,29 +413,14 @@ export default function PinWindow() {
     setIsDrawing(false);
   }, [isDrawing, draft]);
 
-  // ---- 取色（Alt 切换，单击复制 HEX）----
-  useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.altKey && e.key.toLowerCase() === 'p') return;
-      if (e.altKey && e.key === 'Alt') {
-        e.preventDefault();
-        if (picking) {
-          setPicking(false);
-        } else {
-          void resetTransform().then(() => setPicking(true));
-        }
-      }
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [picking, resetTransform]);
-
+  // ---- 取色（右键菜单进入，单击复制 HEX）----
+  // 不绑定单独的 Alt：全局 Alt+P（解除穿透）会先送来一次 Alt keydown，
+  // 任何基于 Alt 按下的切换都会把贴图误切进取色模式、直接导致拖不动。
   const handlePickMove = useCallback((e: React.MouseEvent) => {
     if (!picking) return;
     const canvas = canvasRef.current;
     const img = imgRef.current;
     if (!canvas || !img) return;
-    const dpr = window.devicePixelRatio || 1;
     canvas.width = canvas.clientWidth * dpr;
     canvas.height = canvas.clientHeight * dpr;
     const ctx = canvas.getContext('2d');
@@ -246,13 +428,13 @@ export default function PinWindow() {
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, canvas.clientWidth, canvas.clientHeight);
     drawLoupe(ctx, img, e.clientX, e.clientY, { dpr, cssW: canvas.clientWidth, cssH: canvas.clientHeight });
-  }, [picking]);
+  }, [picking, dpr]);
 
   const handlePickClick = useCallback(async (e: React.MouseEvent) => {
     if (!picking) return;
     const img = imgRef.current;
     if (!img) return;
-    const info = pickColorFromImage(img, e.clientX, e.clientY, window.devicePixelRatio || 1);
+    const info = pickColorFromImage(img, e.clientX, e.clientY, dpr);
     if (info) {
       try {
         await navigator.clipboard.writeText(info.hex);
@@ -261,61 +443,77 @@ export default function PinWindow() {
         showToast(info.hex);
       }
     }
-  }, [picking, showToast]);
+  }, [picking, dpr, showToast]);
 
-  // 鼠标穿透（开启后本窗口收不到输入，Alt+P 全局恢复）
-  const enableMouseThrough = useCallback(() => {
-    invoke('snipaste_toggle_mouse_through', { label: win.label, enable: true })
-      .catch((err) => console.error('mouse-through failed:', err));
-  }, [win]);
+  const commitEditing = useCallback((text: string) => {
+    if (!editing) return;
+    if (text) {
+      if (editing.id) {
+        setAnnotations((prev) => prev.map((a) => (a.id === editing.id ? { ...a, text } : a)));
+      } else {
+        setAnnotations((prev) => [...prev, {
+          id: `pin-${Date.now()}`,
+          type: 'text',
+          x: editing.x,
+          y: editing.y,
+          color: annotationColor,
+          strokeWidth,
+          text,
+        }]);
+      }
+    }
+    setEditing(null);
+  }, [editing, annotationColor, strokeWidth]);
 
   if (!pin) {
     return <div style={{ width: '100%', height: '100%', background: 'transparent' }} />;
   }
 
-  const dpr = window.devicePixelRatio || 1;
-  const showImgControls = showControls && !annotating && !picking;
+  const imgW = content.w / dpr;
+  const imgH = content.h / dpr;
+
   const toolIcon: Partial<Record<AnnotationType, React.ReactNode>> = {
-    pen: <IconPen size={13} />, arrow: <IconArrow size={13} />, rectangle: <IconRect size={13} />,
-    text: <IconText size={13} />, highlighter: <IconHighlighter size={13} />,
+    pen: <IconPen size={15} />, arrow: <IconArrow size={15} />, rectangle: <IconRect size={15} />,
+    text: <IconText size={15} />, highlighter: <IconHighlighter size={15} />,
   };
 
   return (
     <div
-      ref={containerRef}
+      ref={rootRef}
+      className="sn-pin-root"
       style={{
-        // fixed 而非 100%：#root/body 没有高度，100% 会把内容塌成 0 高推出视口
         position: 'fixed',
-        top: 0,
-        left: 0,
-        width: '100vw',
-        height: '100vh',
+        inset: 0,
         background: 'transparent',
-        cursor: annotating ? 'crosshair' : picking ? 'none' : 'grab',
+        cursor: annotating ? 'crosshair' : picking ? 'none' : menu ? 'default' : 'grab',
         userSelect: 'none',
         overflow: 'hidden',
       }}
       onMouseDown={handleMouseDown}
-      onMouseEnter={() => setShowControls(true)}
-      onMouseLeave={() => { setShowControls(false); if (picking) { const c = canvasRef.current?.getContext('2d'); c?.clearRect(0, 0, 10000, 10000); } }}
+      onContextMenu={handleContextMenu}
     >
-      {/* 图片：CSS 尺寸=原始物理/dpr，居中后做旋转/翻转/缩放变换 */}
-      <img
-        ref={imgRef}
-        src={`data:image/png;base64,${pin.image_data}`}
+      {/* 图片本体 + 发丝描边（旋转/翻转/透明度都作用在这一层） */}
+      <div
         style={{
           position: 'absolute',
           left: '50%',
           top: '50%',
-          width: `${pin.width / dpr}px`,
-          height: `${pin.height / dpr}px`,
-          transform: `translate(-50%, -50%) rotate(${quarterTurns * 90}deg) scale(${scale}) scaleX(${flipH ? -1 : 1}) scaleY(${flipV ? -1 : 1})`,
+          width: imgW,
+          height: imgH,
+          transform: `translate(-50%, -50%) rotate(${quarterTurns * 90}deg) scaleX(${flipH ? -1 : 1}) scaleY(${flipV ? -1 : 1})`,
           transformOrigin: 'center',
           opacity,
           pointerEvents: 'none',
         }}
-        draggable={false}
-      />
+      >
+        <img
+          ref={imgRef}
+          src={`data:image/png;base64,${pin.image_data}`}
+          style={{ width: '100%', height: '100%', display: 'block' }}
+          draggable={false}
+        />
+        <div style={{ position: 'absolute', inset: 0, boxShadow: 'inset 0 0 0 1px rgba(0,0,0,0.16)', borderRadius: 1 }} />
+      </div>
 
       {/* 标注 / 取色画布层 */}
       {(annotating || picking) && (
@@ -329,102 +527,156 @@ export default function PinWindow() {
         />
       )}
 
-      {/* hover 工具条 */}
-      {showImgControls && (
-        <div
-          style={{
-            position: 'absolute', top: 4, right: 4, display: 'flex', flexDirection: 'column', gap: 4,
-            background: 'rgba(0,0,0,0.55)', borderRadius: 6, padding: 4,
-          }}
-          onMouseDown={(e) => e.stopPropagation()}
-          onDoubleClick={(e) => e.stopPropagation()}
-        >
-          <PinBtn title="鼠标穿透开启（Alt+P 恢复）" onClick={enableMouseThrough}><IconThrough size={13} /></PinBtn>
-          <PinBtn title="逆时针旋转 (1)" onClick={() => rotate(-1)}><IconRotateCcw size={13} /></PinBtn>
-          <PinBtn title="顺时针旋转 (2)" onClick={() => rotate(1)}><IconRotateCw size={13} /></PinBtn>
-          <PinBtn title="水平镜像 (3)" onClick={() => setFlipH((v) => !v)}><IconFlipH size={13} /></PinBtn>
-          <PinBtn title="垂直镜像 (4)" onClick={() => setFlipV((v) => !v)}><IconFlipV size={13} /></PinBtn>
-          <PinBtn title="标注 (空格)" onClick={() => { void resetTransform().then(() => setAnnotating(true)); }}><IconPen size={13} /></PinBtn>
-          <PinBtn title="取色 (Alt)" onClick={() => { void resetTransform().then(() => setPicking(true)); }}><IconPipette size={13} /></PinBtn>
-          <PinBtn title="关闭 (Esc)" onClick={() => invoke('snipaste_pin_close').catch(() => {})}><IconX size={13} /></PinBtn>
-        </div>
+      {/* 内联文字 */}
+      {editing && (
+        <InlineText
+          x={editing.x}
+          y={editing.y}
+          color={annotationColor}
+          initial={editing.value}
+          onCommit={commitEditing}
+          onCancel={() => setEditing(null)}
+        />
       )}
 
-      {/* 标注模式工具条 */}
-      {annotating && (
+      {/* 标注工具条 */}
+      {annotating && !editing && (
         <div
-          style={{
-            position: 'absolute', top: 4, left: 4, display: 'flex', gap: 4, alignItems: 'center',
-            background: 'rgba(0,0,0,0.55)', borderRadius: 6, padding: 4,
-          }}
+          className="sn-glass sn-bar"
+          style={{ position: 'absolute', top: 6, left: 6, right: 6, flexWrap: 'wrap' }}
           onMouseDown={(e) => e.stopPropagation()}
+          onContextMenu={(e) => e.stopPropagation()}
         >
           {PIN_TOOLS.map((t) => (
             <button
               key={t}
+              className="sn-btn"
+              data-active={activeTool === t}
               title={t}
               onClick={() => setActiveTool(activeTool === t ? null : t)}
-              style={{
-                width: 24, height: 24, border: 'none', borderRadius: 4, cursor: 'pointer', fontSize: 12,
-                background: activeTool === t ? '#007AFF' : 'transparent', color: '#fff',
-              }}
             >
               {toolIcon[t]}
             </button>
           ))}
-          <input
-            type="color"
-            value={annotationColor}
-            onChange={(e) => setAnnotationColor(e.target.value)}
-            style={{ width: 24, height: 24, border: 'none', background: 'transparent', cursor: 'pointer' }}
-            title="标注颜色"
-          />
+          <div className="sn-div" />
+          <div style={{ display: 'flex', alignItems: 'center', gap: 3 }}>
+            {COLORS.slice(0, 7).map((c) => (
+              <button
+                key={c}
+                className="sn-swatch"
+                style={{ width: 16, height: 16, borderWidth: 1, background: c, boxShadow: annotationColor === c ? '0 0 0 2px #007AFF' : '0 0 0 1px rgba(0,0,0,.15)' }}
+                onClick={() => setAnnotationColor(c)}
+              />
+            ))}
+          </div>
+          <div className="sn-widths">
+            {WIDTHS.map((w) => (
+              <button
+                key={w}
+                className="sn-width-dot"
+                data-active={strokeWidth === w}
+                title={`笔宽 ${w}`}
+                onClick={() => setStrokeWidth(w)}
+                style={{ width: 22, height: 22 }}
+              >
+                <span style={{ width: 3 + w * 2, height: 3 + w * 2 }} />
+              </button>
+            ))}
+          </div>
           <button
-            onClick={exitModes}
-            style={{ width: 24, height: 24, border: 'none', borderRadius: 4, background: '#FF3B30', color: '#fff', cursor: 'pointer' }}
-            title="退出标注 (空格)"
+            className="sn-primary"
+            style={{ marginLeft: 'auto', height: 26, padding: '0 10px' }}
+            onClick={() => { exitModes(); setActiveTool(null); }}
           >
-            ✓
+            <IconCheck size={13} /> 完成
           </button>
         </div>
       )}
 
-      {/* 状态提示 */}
+      {/* 八向缩放命中区（不遮挡中间拖动区） */}
+      {!annotating && !picking && !menu && RESIZE_ZONES.map((z) => (
+        <div
+          key={z.id}
+          style={{ position: 'absolute', ...z.style, zIndex: 5 }}
+          onMouseDown={(e) => {
+            if (e.button !== 0) return;
+            e.stopPropagation();
+            void win.startResizeDragging(z.dir).catch((err) => console.error('resize failed:', err));
+          }}
+          onContextMenu={(e) => e.stopPropagation()}
+        />
+      ))}
+
+      {/* 右键菜单 */}
+      {menu && (
+        <div
+          className="sn-glass sn-menu"
+          style={{ left: menu.x, top: menu.y, minWidth: MENU_W }}
+          onMouseDown={(e) => e.stopPropagation()}
+          onContextMenu={(e) => { e.preventDefault(); e.stopPropagation(); }}
+        >
+          <button className="sn-menu-item" onClick={() => { void closeMenuAndRestore(); void copyImage(); }}>
+            <IconCopy size={14} /> 复制图片
+          </button>
+          <button className="sn-menu-item" onClick={() => { void closeMenuAndRestore(); void saveImage(); }}>
+            <IconSave size={14} /> 另存为…
+          </button>
+          <div className="sn-menu-sep" />
+          <button className="sn-menu-item" onClick={() => { void toggleTopmost(); }}>
+            <span className="sn-menu-check">{topmost && <IconCheck size={13} />}</span> 始终置顶
+          </button>
+          <div className="sn-menu-item" style={{ cursor: 'default' }}>
+            不透明度
+            <div style={{ marginLeft: 'auto', display: 'flex', gap: 2 }}>
+              {OPACITIES.map((v) => (
+                <button
+                  key={v}
+                  className="sn-btn"
+                  style={{ width: 26, height: 22, fontSize: 10.5, background: opacity === v ? 'rgba(0,122,255,.12)' : undefined, color: opacity === v ? '#007AFF' : '#6E6E73' }}
+                  onClick={() => setOpacity(v)}
+                >
+                  {Math.round(v * 100)}
+                </button>
+              ))}
+            </div>
+          </div>
+          <div className="sn-menu-sep" />
+          <button className="sn-menu-item" onClick={() => { void closeMenuAndRestore(); setActiveTool(null); void resetTransform().then(() => setAnnotating(true)); }}>
+            <IconPen size={14} /> 标注<span className="sn-menu-hint">空格</span>
+          </button>
+          <button className="sn-menu-item" onClick={() => { void closeMenuAndRestore(); void resetTransform().then(() => setPicking(true)); }}>
+            <IconPipette size={14} /> 取色
+          </button>
+          <button className="sn-menu-item" onClick={() => { void closeMenuAndRestore(); void enableThrough(); }}>
+            <IconThrough size={14} /> 鼠标穿透<span className="sn-menu-hint">Alt+P 恢复</span>
+          </button>
+          <div className="sn-menu-sep" />
+          <button className="sn-menu-item" onClick={() => { void closeMenuAndRestore(); void invoke('snipaste_pin_close'); }}>
+            <IconX size={14} /> 关闭
+          </button>
+        </div>
+      )}
+
+      {/* 取色模式提示 */}
+      {picking && !through && (
+        <div className="sn-badge" style={{ top: 8, left: 8 }}>
+          取色模式 · 单击复制 HEX · Esc 退出
+        </div>
+      )}
+
+      {/* 穿透徽标：窗口收不到输入了，只剩这块提示怎么恢复 */}
+      {through && (
+        <div className="sn-badge" style={{ top: 8, left: 8 }}>
+          穿透中 · Alt+P 恢复
+        </div>
+      )}
+
+      {/* 轻提示 */}
       {toast && (
-        <div style={{
-          position: 'absolute', bottom: 8, left: '50%', transform: 'translateX(-50%)',
-          padding: '4px 10px', background: 'rgba(0,0,0,0.75)', color: '#fff', fontSize: 12, borderRadius: 4,
-          pointerEvents: 'none', whiteSpace: 'nowrap',
-        }}>
+        <div className="sn-badge" style={{ bottom: 10, left: '50%', transform: 'translateX(-50%)', maxWidth: '80vw', overflow: 'hidden', textOverflow: 'ellipsis' }}>
           {toast}
         </div>
       )}
-
-      {/* 缩放比例 */}
-      {showImgControls && scale !== 1 && (
-        <div style={{
-          position: 'absolute', bottom: 4, right: 4, padding: '2px 6px',
-          background: 'rgba(0,0,0,0.6)', color: 'white', fontSize: 10, borderRadius: 3,
-        }}>
-          {Math.round(scale * 100)}%
-        </div>
-      )}
     </div>
-  );
-}
-
-function PinBtn({ title, onClick, children }: { title: string; onClick: () => void; children: React.ReactNode }) {
-  return (
-    <button
-      title={title}
-      onClick={onClick}
-      style={{
-        width: 22, height: 22, border: 'none', borderRadius: 4, cursor: 'pointer',
-        background: 'transparent', color: '#fff', fontSize: 12, lineHeight: 1,
-        display: 'flex', alignItems: 'center', justifyContent: 'center',
-      }}
-    >
-      {children}
-    </button>
   );
 }

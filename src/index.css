@@ -349,3 +349,205 @@ input:focus-visible, select:focus-visible, textarea:focus-visible {
 @media (prefers-contrast: more) {
   :root { --system-gray5: #C7C7CC; --system-gray4: #8E8E93; }
 }
+
+/* ========== Snipaste 截图/贴图浮层 ==========
+   覆盖层与贴图窗口共用的玻璃材质、图标按钮、浮层菜单。
+   都跑在独立窗口里，样式独立于主窗口布局。 */
+.sn-glass {
+  background: rgba(252, 252, 253, 0.86);
+  backdrop-filter: blur(24px) saturate(180%);
+  -webkit-backdrop-filter: blur(24px) saturate(180%);
+  border: 1px solid rgba(0, 0, 0, 0.08);
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.18), 0 1px 2px rgba(0, 0, 0, 0.06);
+  border-radius: 12px;
+}
+
+.sn-bar {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding: 5px;
+}
+
+.sn-btn {
+  width: 30px;
+  height: 30px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: #3a3a3c;
+  cursor: pointer;
+  transition: background 150ms ease, color 150ms ease;
+}
+.sn-btn:hover { background: rgba(0, 0, 0, 0.06); }
+.sn-btn[data-active="true"] { background: #007AFF; color: #fff; }
+.sn-btn[data-active="true"]:hover { background: #0A84FF; }
+.sn-btn:disabled { color: #c7c7cc; background: transparent; cursor: default; }
+.sn-btn:focus-visible { outline: 2px solid #007AFF; outline-offset: 1px; }
+
+.sn-div {
+  width: 1px;
+  height: 18px;
+  margin: 0 5px;
+  flex-shrink: 0;
+  background: rgba(0, 0, 0, 0.1);
+}
+
+/* 蓝色主按钮（识别） */
+.sn-primary {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  height: 30px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: 8px;
+  background: #007AFF;
+  color: #fff;
+  font: 600 12px/1 -apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif;
+  cursor: pointer;
+  box-shadow: 0 1px 3px rgba(0, 122, 255, 0.35);
+  transition: background 150ms ease;
+}
+.sn-primary:hover { background: #0A84FF; }
+.sn-primary:focus-visible { outline: 2px solid #0055cc; outline-offset: 2px; }
+
+/* 颜色圆点 */
+.sn-swatch {
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: 2px solid #fff;
+  border-radius: 50%;
+  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.18);
+  cursor: pointer;
+}
+
+/* 笔宽档位：三个圆点 */
+.sn-widths { display: flex; align-items: center; gap: 2px; }
+.sn-width-dot {
+  width: 26px;
+  height: 26px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  cursor: pointer;
+}
+.sn-width-dot:hover { background: rgba(0, 0, 0, 0.06); }
+.sn-width-dot[data-active="true"] { background: rgba(0, 122, 255, 0.12); }
+.sn-width-dot span {
+  display: block;
+  border-radius: 50%;
+  background: #3a3a3c;
+}
+.sn-width-dot[data-active="true"] span { background: #007AFF; }
+
+/* 浮层（调色板 / 右键菜单） */
+.sn-pop {
+  position: absolute;
+  padding: 8px;
+  display: grid;
+  grid-template-columns: repeat(5, 22px);
+  gap: 7px;
+  z-index: 20;
+}
+.sn-menu {
+  position: absolute;
+  min-width: 188px;
+  padding: 5px;
+  z-index: 30;
+}
+.sn-menu-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  height: 30px;
+  padding: 0 9px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: #1c1c1e;
+  font: 12.5px/1 -apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif;
+  text-align: left;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.sn-menu-item:hover { background: #007AFF; color: #fff; }
+.sn-menu-item .sn-menu-hint { margin-left: auto; opacity: 0.5; font-size: 11px; }
+.sn-menu-item[data-checked="true"] .sn-menu-check { opacity: 1; }
+.sn-menu-check { width: 14px; opacity: 0; flex-shrink: 0; }
+.sn-menu-sep { height: 1px; margin: 4px 6px; background: rgba(0, 0, 0, 0.08); }
+
+/* 选区手柄 */
+.sn-handle {
+  position: absolute;
+  width: 10px;
+  height: 10px;
+  border: 1.5px solid #007AFF;
+  border-radius: 50%;
+  background: #fff;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.28);
+  pointer-events: none;
+}
+.sn-handle::after {
+  /* 角/边手柄的命中区比视觉大一圈，避免 1px 精准瞄准 */
+  content: '';
+  position: absolute;
+  inset: -6px;
+}
+
+/* 覆盖层小标签（尺寸/坐标/提示） */
+.sn-tag {
+  position: absolute;
+  padding: 3px 7px;
+  border-radius: 6px;
+  background: rgba(28, 28, 30, 0.82);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  color: #fff;
+  font: 500 11px/1.3 -apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  pointer-events: none;
+}
+
+.sn-badge {
+  position: absolute;
+  padding: 4px 9px;
+  border-radius: 999px;
+  background: rgba(28, 28, 30, 0.6);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  color: #fff;
+  font: 500 11px/1.3 -apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif;
+  pointer-events: none;
+}
+
+/* 画布内联文字输入 */
+.sn-text-input {
+  position: absolute;
+  min-width: 48px;
+  padding: 0 2px;
+  border: 1px dashed currentColor;
+  border-radius: 3px;
+  background: rgba(255, 255, 255, 0.06);
+  outline: none;
+  resize: none;
+  overflow: hidden;
+  white-space: pre;
+  line-height: 1.25;
+  font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif;
+}
+
+/* 贴图右键菜单触发区不需要文字选择 */
+.sn-pin-root { cursor: grab; }
+.sn-pin-root[data-dragging="true"] { cursor: grabbing; }

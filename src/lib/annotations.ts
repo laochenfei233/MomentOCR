@@ -1,9 +1,17 @@
 import type { Annotation } from '../stores/snipasteStore';
+import { getPixelSource } from './colorPicker';
 
 // 从 SnipasteOverlay 提取的共享绘制引擎：截图 overlay 与贴图窗口共用。
 // 所有函数在当前 canvas 变换下工作（CSS 坐标），调用方负责设置变换。
+//
+// `source` 是背景截图（<img>）：马赛克/模糊要从画面本身取色。预览画布上只有标注、
+// 没有背景图，所以只能靠它采样；导出时也传同一张图，保证预览与成图一致。
 
-export function drawAnnotation(ctx: CanvasRenderingContext2D, annotation: Annotation) {
+export function drawAnnotation(
+  ctx: CanvasRenderingContext2D,
+  annotation: Annotation,
+  source?: HTMLImageElement,
+) {
   ctx.save();
   ctx.strokeStyle = annotation.color;
   ctx.fillStyle = annotation.color;
@@ -29,13 +37,13 @@ export function drawAnnotation(ctx: CanvasRenderingContext2D, annotation: Annota
       drawText(ctx, annotation);
       break;
     case 'mosaic':
-      drawMosaic(ctx, annotation);
+      drawPixelated(ctx, annotation, source, 12);
       break;
     case 'highlighter':
       drawHighlighter(ctx, annotation);
       break;
     case 'blur':
-      drawBlur(ctx, annotation);
+      drawPixelated(ctx, annotation, source, 8);
       break;
   }
 
@@ -95,23 +103,56 @@ function drawRectangle(ctx: CanvasRenderingContext2D, annotation: Annotation) {
   ctx.strokeRect(annotation.x, annotation.y, annotation.width, annotation.height);
 }
 
-// 文字
+// 文字锚点是基线（与 canvas fillText 一致），字号固定 16px
+export const TEXT_FONT = '16px -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif';
+export const TEXT_LINE_HEIGHT = 20;
+
 function drawText(ctx: CanvasRenderingContext2D, annotation: Annotation) {
   if (!annotation.text) return;
-  ctx.font = '16px sans-serif';
-  ctx.fillText(annotation.text, annotation.x, annotation.y);
+  ctx.font = TEXT_FONT;
+  ctx.textBaseline = 'alphabetic';
+  annotation.text.split('\n').forEach((line, i) => {
+    ctx.fillText(line, annotation.x, annotation.y + i * TEXT_LINE_HEIGHT);
+  });
 }
 
-// 马赛克（色块近似）
-function drawMosaic(ctx: CanvasRenderingContext2D, annotation: Annotation) {
+// 马赛克 / 模糊共用：按块取背景图块中心像素填色。
+// 之前马赛克用当前标注色涂色块、模糊对空白标注层做 getImageData —— 都不采样画面，
+// 用户看到的是一块纯色。统一改为从 source（背景截图）采样。
+function drawPixelated(
+  ctx: CanvasRenderingContext2D,
+  annotation: Annotation,
+  source: HTMLImageElement | undefined,
+  blockCss: number,
+) {
   if (annotation.width === undefined || annotation.height === undefined) return;
-  const blockSize = 10;
-  ctx.fillStyle = annotation.color;
-  for (let x = annotation.x; x < annotation.x + annotation.width; x += blockSize) {
-    for (let y = annotation.y; y < annotation.y + annotation.height; y += blockSize) {
-      ctx.fillRect(x, y, blockSize - 1, blockSize - 1);
+  const x = Math.min(annotation.x, annotation.x + annotation.width);
+  const y = Math.min(annotation.y, annotation.y + annotation.height);
+  const w = Math.abs(annotation.width);
+  const h = Math.abs(annotation.height);
+  if (w < 1 || h < 1) return;
+
+  const src = source ? getPixelSource(source) : null;
+  const scale = src && src.data.width > 0 && source!.clientWidth > 0
+    ? src.data.width / source!.clientWidth
+    : 1;
+
+  ctx.save();
+  ctx.globalAlpha = 1;
+  for (let by = 0; by < h; by += blockCss) {
+    for (let bx = 0; bx < w; bx += blockCss) {
+      if (src) {
+        const sx = Math.min(src.data.width - 1, Math.max(0, Math.round((x + bx + blockCss / 2) * scale)));
+        const sy = Math.min(src.data.height - 1, Math.max(0, Math.round((y + by + blockCss / 2) * scale)));
+        const i = (sy * src.data.width + sx) * 4;
+        ctx.fillStyle = `rgb(${src.data.data[i]},${src.data.data[i + 1]},${src.data.data[i + 2]})`;
+      } else {
+        ctx.fillStyle = annotation.color;
+      }
+      ctx.fillRect(x + bx, y + by, Math.min(blockCss, w - bx), Math.min(blockCss, h - by));
     }
   }
+  ctx.restore();
 }
 
 // 荧光笔
@@ -165,8 +206,9 @@ export function hitTestAnnotation(annotations: Annotation[], x: number, y: numbe
       const maxY = Math.max(a.y, a.endY) + padding;
       if (x >= minX && x <= maxX && y >= minY && y <= maxY) return a;
     } else if (a.type === 'text') {
-      const textWidth = (a.text?.length || 5) * 10;
-      const textHeight = 20;
+      const lines = (a.text ?? '').split('\n');
+      const textWidth = Math.max(5, ...lines.map((l) => l.length)) * 9;
+      const textHeight = lines.length * TEXT_LINE_HEIGHT;
       if (x >= a.x - padding && x <= a.x + textWidth + padding &&
           y >= a.y - textHeight - padding && y <= a.y + padding) return a;
     } else if (a.points && a.points.length > 0) {
