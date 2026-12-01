@@ -921,7 +921,7 @@ function LocalComponentPanel({ id, title, description, status, bundled, runtimeI
           {runtimeInstalled
             ? ''
             : runtimeBundled
-              ? '，安装包已内置 Python 运行时，安装时直接解压'
+              ? '，安装包已内置 Python 运行时，安装时优先解压'
               : `，首次还需下载共享运行时约 ${runtimeDownloadMb} MB`}
           ，磁盘约 {status?.disk_mb ?? 0} MB，不改动也不需要系统里预先装 Python。
         </p>

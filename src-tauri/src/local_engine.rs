@@ -1,18 +1,19 @@
 //! 本地组件的「隔离运行时」。
 //!
-//! 安装包里不带 Python，用户也不需要自己配环境：只有主动点「下载并安装」时，
-//! 才把 embeddable Python + 需要的包装进应用自己的数据目录。全程不碰用户的全局
-//! site-packages，卸载时删掉这个目录即可。
+//! 用户不需要自己配环境：0.4.0 起正式安装包内置 Python 运行时归档，只有主动点
+//! 「下载并安装」组件时，才把它解压进应用自己的数据目录（内置资源缺失/损坏的
+//! 开发构建回退到下载）。全程不碰用户的全局 site-packages，卸载时删掉这个目录即可。
 //!
-//! 两个组件共用一个运行时，各自记录装了哪些文件（清单在 `state/<id>.json`），
+//! 两个识别引擎共用一个运行时，各自记录装了哪些文件（清单在 `state/<id>.json`），
 //! 所以能精确移除单个组件、并算出它占了多少磁盘：
-//!   · ocr        → rapidocr + onnxruntime（本地识别引擎，约 112 MB 下载 / 271 MB 磁盘）
-//!   · screenshot → PyQt5（截图覆盖层，约 55 MB 下载 / 150 MB 磁盘）
+//!   · ocr   → rapidocr + onnxruntime（本地识别引擎，约 112 MB 下载 / 271 MB 磁盘）
+//!   · indra → indra-ocr（本地识别引擎，模型 85 MB，独立 site）
 //!
 //! 装配步骤：
-//!   1. 下载解释器：Windows 用 python.org 的 embeddable 包；macOS/Linux 没有 embeddable
-//!      发行版，改用 python-build-standalone 的可重定位构建（归档按架构分 Intel / ARM）。
-//!      两边都是国内主源 + 官方回退
+//!   1. 取解释器：优先解压安装包内置的 `resources/python-runtime/<归档>`；没有内置
+//!      资源时下载——Windows 用 python.org 的 embeddable 包，macOS/Linux 没有
+//!      embeddable 发行版，改用 python-build-standalone 的可重定位构建（归档按
+//!      架构分 Intel / ARM）。下载时国内主源 + 官方回退
 //!   2. 解压到 `<root>/runtime`。unix 归档整棵都在 `python/` 下，剥掉这一层，落点与
 //!      Windows 对齐（`runtime/python.exe` / `runtime/bin/python3`）
 //!   3. 引导 pip/setuptools/wheel：直接把 wheel 解包进 `<root>/site`（unix 的 standalone
@@ -224,7 +225,8 @@ pub struct ComponentStatus {
 
 #[derive(Serialize)]
 pub struct Status {
-    /// 共享的解释器 + 引导工具链装好了吗（没装时首次还要多下约 12 MB）
+    /// 共享的解释器 + 引导工具链装好了吗（没装时首次还要多下约 12 MB；
+    /// 安装包内置运行时则只解压）
     pub runtime_installed: bool,
     /// 安装包是否内置了 Python 运行时（内置时首次安装只解压，不下载）
     pub runtime_bundled: bool,
@@ -891,7 +893,8 @@ async fn install_runtime(
         let archive = path.to_path_buf();
         let target = dest.clone();
         match tokio::task::spawn_blocking(move || extract_runtime_archive(&archive, &target)).await {
-            Ok(Ok(())) => extracted = true,
+            Ok(Ok(())) if layout.python().is_file() => extracted = true,
+            Ok(Ok(())) => progress("python", 2, "内置运行时不完整，改走下载…"),
             _ => progress("python", 2, "内置运行时不可用，改走下载…"),
         }
     }

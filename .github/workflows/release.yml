@@ -47,6 +47,14 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          # macOS 默认没有 GNU coreutils 的 sha256sum，退回系统自带的 shasum
+          verify_sha256() {
+            if command -v sha256sum >/dev/null 2>&1; then
+              echo "$1  $2" | sha256sum -c -
+            else
+              echo "$1  $2" | shasum -a 256 -c -
+            fi
+          }
           case "${{ matrix.target }}" in
             x86_64-pc-windows-msvc)   ASSET=llama-b11932-bin-win-cpu-x64.zip ; EXPECTED_SHA256=1b57df69f58dc1bfab83c4743a443b1c4973e7f83283ac7a39239e496815d0a3 ;;
             aarch64-apple-darwin)     ASSET=llama-b11932-bin-macos-arm64.tar.gz ; EXPECTED_SHA256=1466def22e5f6c3f1a8f0d9e4e93daa86992c18447dba1d7de5e4465c088e223 ;;
@@ -60,7 +68,7 @@ jobs:
           # 下载即校验：摘要不符 fail-closed，绝不把被替换的二进制打进安装包
           # （审计 run-1: release-ci.llama-runtime.unverified-download；
           #   摘要与 src-tauri/src/translate_engine.rs 的 llama_asset_sha256 一致）
-          echo "$EXPECTED_SHA256  llama-runtime-archive" | sha256sum -c -
+          verify_sha256 "$EXPECTED_SHA256" llama-runtime-archive
           case "$ASSET" in
             # runner 的 bash tar 是 GNU tar，读不了 zip；zip 一律走 python zipfile
             *.zip)   python -c "import zipfile; zipfile.ZipFile('llama-runtime-archive').extractall('src-tauri/resources/llama-runtime')" ;;
@@ -99,7 +107,7 @@ jobs:
             *) echo "::error title=python runtime asset::未映射的目标 ${{ matrix.target }}"; exit 1 ;;
           esac
           curl -fL --retry 3 -o "src-tauri/resources/python-runtime/$PY_OUT" "$PY_URL"
-          echo "$PY_SHA256  src-tauri/resources/python-runtime/$PY_OUT" | sha256sum -c -
+          verify_sha256 "$PY_SHA256" "src-tauri/resources/python-runtime/$PY_OUT"
           ls -lh src-tauri/resources/python-runtime
 
           # 单安装包：只追加两个 resources，不动 productName / 应用名 / 安装目录
