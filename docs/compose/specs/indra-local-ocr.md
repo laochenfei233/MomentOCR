@@ -48,7 +48,9 @@ Indra 的卸载直接整目录删除（连 selftest 产生的 `__pycache__` 一�
    `hf-mirror.com`（tag `v1.2.0`，不可变）→ ModelScope（master）→ `huggingface.co`
    逐个尝试，每个文件按固定 sha256 校验；sha 不符删文件换下一个源。
 4. 依赖与模型落盘后写入清单（模型文件在 site 内，天然计入清单与磁盘统计）；
-   清单先于自检落盘，自检失败时用户可重试而不丢已下载的文件。
+   清单先于自检落盘，失败后重试可复用已下载的文件。
+5. 自检通过后才写 `.ready` 就绪标记；下载或自检失败时 `has()` 仍为 false，
+   界面保持「未安装」并给出安装按钮，用户可以直接重试而不是只能先移除。
 
 运行时通过 `INDRA_OCR_MODEL_DIR` 指向本地模型目录，因此不需要 HuggingFace 联网
 （`huggingface_hub` 只是 pip 的传递依赖，不会被调用）。
@@ -58,8 +60,11 @@ Indra 的卸载直接整目录删除（连 selftest 产生的 `__pycache__` 一�
 新增脚本 `indra_recognize.py`：
 
 - 从 `MOMENTOCR_SITE` 取出本组件 site 并插到 `sys.path[0]`；
+- 用 Python 读图片字节 + `cv2.imdecode` 解码：OpenCV 在 Windows 上走窄字符文件
+  API，中文用户名 / 截图文件名会打不开；Indra 内部同样用 `cv2.imread`，所以不能
+  把路径直接交给 `conv.convert`；
 - `indra_ocr.load(math=False)`（不做公式 LaTeX，省 47 MB 模型）；
-- `conv.convert(image_path)` 取第一页，`page.lines` 的 `[x0,y0,x1,y1]` 转四角点后
+- `conv.ocr(gray)` 识别单页，`page.lines` 的 `[x0,y0,x1,y1]` 转四角点后
   交给现有的 `ocr_text.merge_boxes`，与 RapidOCR 共用段落合并 / 表格保持独立 /
   列表分段的排版规则；
 - 输出与现有脚本相同的 JSON：`{"success", "data", "error", "confidence", "language"}`。
@@ -71,9 +76,10 @@ Indra 的卸载直接整目录删除（连 selftest 产生的 `__pycache__` 一�
 
 `indra_selftest.py` 用 OpenCV 现画一张白底英文字图（"Hello Moment Self Check"），
 走与正式识别相同的 `ocr_recognize` 路径，必须识别出 "Moment"。Pillow 不是 Indra
-的依赖，因此不用 PIL。自检用英文而非「须臾」：实测 Indra 会把生僻的「臾」误识成
-「史」，这是模型字符表/训练数据限制，不影响整条加载与识别通路的验证；中文常用字
-（整句、表格、列表）另行真机验证正常。
+的依赖，因此不用 PIL；图片写成中文目录 + 中文文件名（Python 文件 API 落盘），
+每次安装都顺带验证 Windows 中文路径。自检用英文而非「须臾」：实测 Indra 会把
+生僻的「臾」误识成「史」，这是模型字符表/训练数据限制，不影响整条加载与识别通路
+的验证；中文常用字（整句、表格、列表）另行真机验证正常。
 
 另外修复了安装链路上的一个既有回归：引导工具链读取 PyPI simple 索引时用了
 `digests.sha256`，而 PEP 691 现行字段是 `hashes.sha256`，导致所有 wheel 条目被
@@ -120,6 +126,8 @@ Indra 的卸载直接整目录删除（连 selftest 产生的 `__pycache__` 一�
 - [ ] 未安装 Indra 时选它识别：返回「尚未安装，请下载安装」类提示，不 panic、不误报成功
 - [ ] 安装：进度事件依次经过 python/packages/models/selftest；自检真实识别出 "Moment"；清单记录全部模型与依赖文件
 - [ ] 模型文件 sha256 不符时删除并换源；所有源都失败时报错而不是静默通过
+- [ ] 下载或自检失败时状态仍为「未安装」，可直接重试并复用已下载文件
+- [ ] 中文用户名 / 中文截图路径下安装自检与识别都能正常工作
 - [ ] 安装后识别中英混排截图返回文本，结果按现有段落/表格规则排版
 - [ ] 移除 Indra 后 site-indra 与模型全部删除、磁盘释放；RapidOCR 仍可正常识别（反之亦然）
 - [ ] 两个组件都移除后共享运行时一并清理

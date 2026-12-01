@@ -30,6 +30,7 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use serde::Serialize;
@@ -148,7 +149,17 @@ impl Component {
         match self {
             // onnxruntime 不在 rapidocr 的依赖里，必须显式装
             Component::Ocr => &["rapidocr", "onnxruntime"],
-            Component::Indra => &["indra-ocr"],
+            // 模型文件按 indra-ocr 1.2.0 的 v1.2.0 发布固定，升级包时要同步换模型表
+            Component::Indra => &["indra-ocr==1.2.0"],
+        }
+    }
+
+    /// 自检通过后写的就绪标记。RapidOCR 沿用旧语义（有包即算装好）；Indra 必须
+    /// 等模型下全且自检通过才算数，否则失败后界面会显示「已安装」且只剩移除按钮。
+    fn ready_marker(self) -> Option<&'static str> {
+        match self {
+            Component::Ocr => None,
+            Component::Indra => Some(".ready"),
         }
     }
 
@@ -293,7 +304,17 @@ impl Layout {
 
     /// 某个组件装好了吗
     pub fn has(&self, component: Component) -> bool {
-        self.installed() && self.site_for(component).join(component.marker()).exists()
+        if !self.installed() {
+            return false;
+        }
+        let site = self.site_for(component);
+        if !site.join(component.marker()).exists() {
+            return false;
+        }
+        component
+            .ready_marker()
+            .map(|marker| site.join(marker).is_file())
+            .unwrap_or(true)
     }
 
     /// 运行时总占用
@@ -373,7 +394,11 @@ pub fn prepare(app: &AppHandle, component: Component) -> Result<PythonEnv> {
 pub fn status(app: &AppHandle) -> Status {
     let layout = Layout::resolve(app).ok();
     // key 必须与 Component::marker() 一致（ocr_engine_info.py 原样回传包名）
-    let versions = read_versions(app, &["rapidocr", "indra_ocr"]);
+    let packages = COMPONENTS
+        .iter()
+        .map(|component| component.marker())
+        .collect::<Vec<_>>();
+    let versions = read_versions(app, &packages);
 
     let component_status = |component: Component| {
         let installed = layout.as_ref().map(|l| l.has(component)).unwrap_or(false);
@@ -503,8 +528,10 @@ fn pth_name() -> String {
 #[cfg(windows)]
 fn pth_content(_layout: &Layout, scripts_dir: &Path) -> String {
     format!(
-        "python{}.zip\n.\n..\\site\n..\\site-indra\n{}\nimport site\n",
+        "python{}.zip\n.\n..\\{}\n..\\{}\n{}\nimport site\n",
         version_minor().replace('.', ""),
+        Component::Ocr.site_dir(),
+        Component::Indra.site_dir(),
         scripts_dir.display()
     )
 }
@@ -576,6 +603,10 @@ pub async fn install_into(
 
     let client = reqwest::Client::builder()
         .user_agent("MomentOCR-local-engine")
+        // 卡住的镜像不能把安装无限拖住：连接/读取超时后换下一个源
+        .connect_timeout(Duration::from_secs(15))
+        .read_timeout(Duration::from_secs(60))
+        .timeout(Duration::from_secs(600))
         .build()?;
 
     // 1~4) 解释器与引导工具链：两个组件共用，装过就跳过
@@ -621,6 +652,10 @@ pub async fn install_into(
         ),
     ];
     let text = selftest(&layout.python(), &scripts_dir.join(component.selftest()), &envs)?;
+    // 只有自检通过才算装好；失败时界面保持未安装，可直接重试（已下载的文件会复用）
+    if let Some(marker) = component.ready_marker() {
+        std::fs::write(site.join(marker), b"ready")?;
+    }
 
     progress("done", 100, &format!("{}已就绪", component.label()));
     Ok(format!("{}已安装完成（自检：{}）", component.label(), text))
@@ -673,8 +708,10 @@ async fn install_models(
 
     for (name, size, sha256) in INDRA_MODELS {
         let path = dir.join(name);
-        // 装过或上次中断后留下的完整文件直接复用；内容在落盘时已校验过
-        if path.metadata().map(|m| m.len() == size).unwrap_or(false) {
+        // 大小对得上也要再核一遍哈希：中断、磁盘损坏或被替换的同尺寸文件不能复用
+        if path.metadata().map(|m| m.len() == size).unwrap_or(false)
+            && verify_sha256(&path, sha256).is_ok()
+        {
             done += size;
             continue;
         }
@@ -1261,10 +1298,21 @@ mod tests {
             .map(|entries| entries.flatten().count())
             .unwrap_or(0);
         assert_eq!(leftovers, 0, "临时目录里还留着下载的文件");
-        assert!(
-            !read_manifest(&layout.manifest(component)).is_empty(),
-            "没有记录组件装了哪些文件"
-        );
+        let manifest = read_manifest(&layout.manifest(component));
+        assert!(!manifest.is_empty(), "没有记录组件装了哪些文件");
+        if component == Component::Indra {
+            assert!(
+                message.contains("Hello Moment Self Check"),
+                "自检没有真识别出文字：{message}"
+            );
+            for (name, _, _) in INDRA_MODELS {
+                let relative = format!("{INDRA_MODELS_DIR}/{name}");
+                assert!(
+                    manifest.iter().any(|entry| entry == &relative),
+                    "清单里缺少模型文件 {relative}"
+                );
+            }
+        }
 
         // 按清单移除，确认能干净卸载（目录也要清掉，否则组件会被判定为还装着）
         let (freed, _runtime_removed) = remove_component_into(&root, component).expect("移除失败");
@@ -1297,6 +1345,11 @@ mod tests {
             &["indra_ocr".into()],
         )
         .unwrap();
+
+        // 只有包、没有自检通过后的 .ready 不算装好（失败后 UI 才能重试）
+        assert!(!layout.has(Component::Indra));
+        std::fs::write(layout.site_for(Component::Indra).join(".ready"), b"ready").unwrap();
+        assert!(layout.has(Component::Indra));
 
         let (_, runtime_removed) = remove_component_into(&root, Component::Indra).unwrap();
         assert!(!runtime_removed, "OCR 还装着，运行时不能删");
@@ -1331,6 +1384,7 @@ mod tests {
         );
         assert_eq!(Component::parse("indra").unwrap(), Component::Indra);
         assert_ne!(Component::Indra.id(), Component::Ocr.id());
+        assert_eq!(Component::Indra.packages(), &["indra-ocr==1.2.0"]);
 
         let total: u64 = INDRA_MODELS.iter().map(|(_, size, _)| size).sum();
         assert_eq!(total, 88_777_865);

@@ -38,14 +38,22 @@ def make_image(path):
         3,
         cv2.LINE_AA,
     )
-    cv2.imwrite(path, img)
+    # cv2.imwrite 在 Windows 上打不开中文路径，改用 imencode + Python 写文件
+    ok, buffer = cv2.imencode(".png", img)
+    if not ok:
+        raise RuntimeError("无法编码自检图片")
+    with open(path, "wb") as file:
+        file.write(buffer.tobytes())
     return ("Moment",)
 
 
 def main():
     ocr_text.configure_stdout()
     with tempfile.TemporaryDirectory(prefix="momentocr-indra-") as tmp:
-        image = os.path.join(tmp, "selftest.png")
+        # 故意用中文目录与文件名：Windows 用户目录、截图文件名都可能带中文
+        folder = os.path.join(tmp, "中文目录")
+        os.makedirs(folder)
+        image = os.path.join(folder, "须臾自检.png")
         expected = make_image(image)
         result = ocr_recognize(image)
 

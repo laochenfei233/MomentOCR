@@ -260,12 +260,18 @@ fn get_local_components_status(app: tauri::AppHandle) -> local_engine::Status {
     local_engine::status(&app)
 }
 
+/// 组件安装/移除会写共享运行时；同一时间只允许一个，避免同时解压或改 pth
+static COMPONENT_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[tauri::command]
 async fn install_local_component(
     app: tauri::AppHandle,
     component: String,
     quant: Option<String>,
 ) -> Result<String, String> {
+    let Ok(_guard) = COMPONENT_LOCK.try_lock() else {
+        return Err("另一个组件正在安装或移除，请稍后再试".to_string());
+    };
     // 本地翻译不走 Python 运行时，装配线完全独立
     if component == "translate" {
         return translate_engine::install(&app, quant.as_deref())
@@ -281,6 +287,9 @@ async fn install_local_component(
 
 #[tauri::command]
 fn remove_local_component(app: tauri::AppHandle, component: String) -> Result<String, String> {
+    let Ok(_guard) = COMPONENT_LOCK.try_lock() else {
+        return Err("另一个组件正在安装或移除，请稍后再试".to_string());
+    };
     if component == "translate" {
         return translate_engine::remove(&app).map_err(|e| e.to_string());
     }
