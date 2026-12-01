@@ -5,6 +5,14 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.1] - 2026-12-01
+
+「检查更新」修好了：发现新版本时能正常打开发布页，失败时也会显示真实原因。
+
+### Fixed
+
+- 修复「检查更新」发现新版本时打不开下载页、只提示「检查更新失败」的问题：打开浏览器时参数名用错，命令被系统拒绝。现在会正常打开发布页，失败时也会显示真实原因。
+
 ## [0.4.0] - 2026-12-01
 
 截图与贴图界面按 Snipaste 重做：玻璃工具栏、选区编辑、样式面板与椭圆工具；安装包改为单一内置运行时版本，并新增 Indra 本地 OCR 引擎。
