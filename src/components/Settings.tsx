@@ -140,12 +140,12 @@ function Settings({ shortcutIssues = {}, autostartIssue = null }: {
       const current = await getVersion();
       if (cmpVersion(data.tagName, current) > 0) {
         setUpdateMessage(`发现新版本 v${data.tagName}，已打开发布页`);
-        await invoke<string>('plugin:shell|open', { url: data.url });
+        await invoke<string>('plugin:shell|open', { path: data.url });
       } else {
         setUpdateMessage('已是最新版本');
       }
     } catch (err: any) {
-      setUpdateMessage(err?.message || '检查更新失败');
+      setUpdateMessage(typeof err === 'string' ? err : err?.message || '检查更新失败');
     } finally {
       setUpdateChecking(false);
     }

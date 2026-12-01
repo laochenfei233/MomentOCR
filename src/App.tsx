@@ -296,12 +296,13 @@ function App() {
       const data = await fetchLatestRelease();
       const currentVersion = await getVersion();
       if (cmpVersion(data.tagName, currentVersion) > 0) {
-        await invoke<string>('plugin:shell|open', { url: data.url });
+        await invoke<string>('plugin:shell|open', { path: data.url });
       } else {
         alert('已是最新版本');
       }
     } catch (err: any) {
-      alert(err?.message || '检查更新失败');
+      // Tauri 命令的 rejection 是字符串，没有 .message；两种都要能显示真实原因
+      alert(typeof err === 'string' ? err : err?.message || '检查更新失败');
     }
   };
 
