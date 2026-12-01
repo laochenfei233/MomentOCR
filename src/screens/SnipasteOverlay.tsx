@@ -2,7 +2,7 @@ import { useState, useCallback, useEffect, useRef, useLayoutEffect, useMemo } fr
 import { invoke } from '@tauri-apps/api/core';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { emit, listen } from '@tauri-apps/api/event';
-import { useSnipasteStore, type Point, type Annotation, type AnnotationType } from '../stores/snipasteStore';
+import { useSnipasteStore, type Point, type Annotation, type AnnotationType, type FontFamily } from '../stores/snipasteStore';
 import { drawAnnotation, hitTestAnnotation, getResizeHandles } from '../lib/annotations';
 import { pickColorFromImage, drawMagnifier, drawLoupe } from '../lib/colorPicker';
 import InlineText from '../components/InlineText';
@@ -131,7 +131,10 @@ export default function SnipasteOverlay() {
   const [detectRect, setDetectRect] = useState<GhostRect | null>(null);
   const [cursor, setCursor] = useState<Point | null>(null);
   const [selDrag, setSelDrag] = useState<SelDrag | null>(null);
-  const [editing, setEditing] = useState<{ x: number; y: number; id?: string; value: string } | null>(null);
+  const [editing, setEditing] = useState<{
+    x: number; y: number; id?: string; value: string;
+    fontSize?: number; fontFamily?: FontFamily; bold?: boolean; italic?: boolean;
+  } | null>(null);
   const [toolbarSize, setToolbarSize] = useState({ w: 0, h: 0 });
 
   // 绘图状态
@@ -1003,7 +1006,11 @@ export default function SnipasteOverlay() {
     if (activeTool || editing) return;
     const hit = hitTestAnnotation(annotations, e.clientX, e.clientY);
     if (hit && hit.type === 'text') {
-      setEditing({ x: hit.x, y: hit.y, id: hit.id, value: hit.text ?? '' });
+      // 编辑已有文字时沿用该标注自己的字形，编辑器里所见即所得
+      setEditing({
+        x: hit.x, y: hit.y, id: hit.id, value: hit.text ?? '',
+        fontSize: hit.fontSize, fontFamily: hit.fontFamily, bold: hit.bold, italic: hit.italic,
+      });
     }
   }, [activeTool, annotations, editing]);
 
@@ -1359,10 +1366,10 @@ export default function SnipasteOverlay() {
           x={editing.x}
           y={editing.y}
           color={annotationColor}
-          fontSize={fontSize}
-          fontFamily={fontFamily}
-          bold={bold}
-          italic={italic}
+          fontSize={editing.fontSize ?? fontSize}
+          fontFamily={editing.fontFamily ?? fontFamily}
+          bold={editing.bold ?? bold}
+          italic={editing.italic ?? italic}
           initial={editing.value}
           onCommit={commitEditing}
           onCancel={() => setEditing(null)}

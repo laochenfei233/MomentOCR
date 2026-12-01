@@ -2,7 +2,7 @@ import { useState, useCallback, useEffect, useLayoutEffect, useRef } from 'react
 import { invoke } from '@tauri-apps/api/core';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { listen } from '@tauri-apps/api/event';
-import { useSnipasteStore, type Annotation, type AnnotationType, type Point, type PinData } from '../stores/snipasteStore';
+import { useSnipasteStore, type Annotation, type AnnotationType, type Point, type PinData, type FontFamily } from '../stores/snipasteStore';
 import { drawAnnotation } from '../lib/annotations';
 import { pickColorFromImage, drawLoupe } from '../lib/colorPicker';
 import InlineText from '../components/InlineText';
@@ -51,7 +51,10 @@ export default function PinWindow() {
   const [annotating, setAnnotating] = useState(false);
   const [picking, setPicking] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
-  const [editing, setEditing] = useState<{ x: number; y: number; id?: string; value: string } | null>(null);
+  const [editing, setEditing] = useState<{
+    x: number; y: number; id?: string; value: string;
+    fontSize?: number; fontFamily?: FontFamily; bold?: boolean; italic?: boolean;
+  } | null>(null);
 
   // 贴图本地标注（与 overlay 的全局 store 独立）
   const [annotations, setAnnotations] = useState<Annotation[]>([]);
@@ -620,10 +623,10 @@ export default function PinWindow() {
           x={editing.x}
           y={editing.y}
           color={annotationColor}
-          fontSize={fontSize}
-          fontFamily={fontFamily}
-          bold={bold}
-          italic={italic}
+          fontSize={editing.fontSize ?? fontSize}
+          fontFamily={editing.fontFamily ?? fontFamily}
+          bold={editing.bold ?? bold}
+          italic={editing.italic ?? italic}
           initial={editing.value}
           onCommit={commitEditing}
           onCancel={() => setEditing(null)}
