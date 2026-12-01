@@ -66,8 +66,7 @@ jobs:
           curl -fL --retry 3 -o llama-runtime-archive \
             "https://github.com/ggml-org/llama.cpp/releases/download/b11932/$ASSET"
           # 下载即校验：摘要不符 fail-closed，绝不把被替换的二进制打进安装包
-          # （审计 run-1: release-ci.llama-runtime.unverified-download；
-          #   摘要与 src-tauri/src/translate_engine.rs 的 llama_asset_sha256 一致）
+          # （摘要与 src-tauri/src/translate_engine.rs 的 llama_asset_sha256 一致）
           verify_sha256 "$EXPECTED_SHA256" llama-runtime-archive
           case "$ASSET" in
             # runner 的 bash tar 是 GNU tar，读不了 zip；zip 一律走 python zipfile

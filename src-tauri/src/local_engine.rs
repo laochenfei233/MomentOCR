@@ -49,7 +49,7 @@ const STANDALONE_SOURCES: [&str; 2] = [
     "https://github.com/astral-sh/python-build-standalone/releases/download",
 ];
 /// Windows embeddable 包的 sha256：python.org 官方下载与 huaweicloud 镜像双通道
-/// 下载比对一致（审计 run-1：下载件必须绑定完整性）
+/// 下载比对一致
 #[cfg(windows)]
 const EMBED_SHA256: &str =
     "4acbed6dd1c744b0376e3b1cf57ce906f9dc9e95e68824584c8099a63025a3c3";
@@ -1458,7 +1458,7 @@ mod tests {
         assert!(!root.exists());
     }
 
-    /// PEP 691 用 hashes；读成 digests 会在镜像上静默跳过所有 wheel（审计回归）
+    /// PEP 691 用 hashes；读成 digests 会在镜像上静默跳过所有 wheel
     #[test]
     fn wheel_sha256_reads_current_and_legacy_fields() {
         let current = serde_json::json!({"hashes": {"sha256": "aa"}});

@@ -695,7 +695,7 @@ pub fn detect_window_at(_cx: i32, _cy: i32) -> anyhow::Result<Option<DetectRect>
 pub struct SnipasteManager;
 
 /// 应用受管的临时目录：截图/裁剪/贴图/日志全部收拢于此，
-/// clear_temp_cache 一次清空（审计 run-1 指纹 src-tauri.temp-artifacts.outside-clear_temp_cache-scope）。
+/// clear_temp_cache 一次清空。
 pub fn managed_temp_dir() -> PathBuf {
     std::env::temp_dir().join("moment_ocr")
 }

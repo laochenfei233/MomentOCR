@@ -36,7 +36,7 @@ struct AppState {
     exe_mtime: Option<std::time::SystemTime>,
     /// OCR 允许读取的图片路径（canonicalized）：用户从对话框选择的文件 +
     /// 拖放暂存文件。会话截图走受管临时目录，不进这张表。
-    /// 审计 run-1：WebView 无 fs 能力，OCR 命令是它唯一的任意文件读路径，
+    /// WebView 无 fs 能力，OCR 命令是它唯一的任意文件读路径，
     /// 必须绑定到「用户选过/会话产物」两类来源。
     allowed_image_paths: Mutex<HashSet<PathBuf>>,
 }
@@ -193,8 +193,7 @@ fn select_image_files(app: tauri::AppHandle) -> Result<Vec<String>, String> {
 }
 
 /// 校验 OCR 目标文件：仅允许「受管临时目录内的会话产物」或「用户显式选择/拖放过的文件」。
-/// 挡住 WebView 指定任意路径读取 → base64 外传的 IPC 原语
-/// （审计 run-1 指纹 ocr-image-path-arbitrary-read-outbound-exfil）。
+/// 挡住 WebView 指定任意路径读取 → base64 外传的 IPC 原语。
 fn ensure_image_readable(app: &tauri::AppHandle, image_path: &str) -> Result<(), String> {
     let canon = std::path::PathBuf::from(image_path)
         .canonicalize()
@@ -215,7 +214,6 @@ fn ensure_image_readable(app: &tauri::AppHandle, image_path: &str) -> Result<(),
 #[tauri::command]
 fn save_temp_files(app: tauri::AppHandle, file_names: Vec<String>, file_data: Vec<Vec<u8>>) -> Result<Vec<String>, String> {
     // 服务端生成文件名：调用方名字只用来取扩展名，杜绝 ..\ 与绝对路径拼接
-    // （审计 run-1 指纹 save-temp-files-path-join-traversal-write）
     const ALLOWED_EXT: [&str; 6] = ["png", "jpg", "jpeg", "gif", "webp", "bmp"];
     let temp_dir = snipaste::managed_temp_dir();
     std::fs::create_dir_all(&temp_dir).map_err(|e| e.to_string())?;
@@ -1434,8 +1432,7 @@ async fn snipaste_capture_next(app: tauri::AppHandle) -> Result<String, String> 
 
 #[tauri::command]
 fn snipaste_save_screenshot(data: Vec<u8>) -> Result<String, String> {
-    // 不接受调用方指定路径：落点恒为桌面默认名（审计 run-1 指纹
-    // snipaste-save-screenshot-caller-path-write；前端两处调用原本就传 null）
+    // 不接受调用方指定路径：落点恒为桌面默认名（前端两处调用原本就传 null）
     let save_path = {
         let desktop = dirs::desktop_dir().ok_or("无法获取桌面路径")?;
         desktop.join(format!("screenshot_{}.png", Local::now().format("%Y%m%d_%H%M%S")))
@@ -1571,7 +1568,7 @@ async fn snipaste_create_pin(
 
 /// 贴图相关命令的目标校验：main 可管理任意贴图；pin-* 只能操作自己；
 /// 其他窗口（overlay 等）不允许管理贴图。
-/// （审计 run-1：窗口 label 是调用方自报的字段，不能当作授权依据。）
+/// 窗口 label 是调用方自报的字段，不能当作授权依据。
 fn ensure_pin_target_allowed(caller: &str, label: &str) -> Result<(), String> {
     let main_manages = caller == "main" && label.starts_with("pin-");
     let pin_self = caller.starts_with("pin-") && caller == label;
@@ -1631,8 +1628,7 @@ fn snipaste_close_pin(window: tauri::Window, app: tauri::AppHandle, label: Strin
 }
 
 /// 贴图窗口调整自己的尺寸（注入的 window 就是调用者自身，改不了别的窗口）。
-/// 取代 core:window:allow-set-size 的平铺授权（审计 run-1:
-/// window-plugin-permissions-without-label-scope）。
+/// 取代 core:window:allow-set-size 的平铺授权。
 #[tauri::command]
 fn snipaste_pin_resize(window: tauri::Window, width: u32, height: u32) -> Result<(), String> {
     window

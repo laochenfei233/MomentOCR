@@ -496,8 +496,7 @@ struct ServerHandle {
 static SERVER: Mutex<Option<ServerHandle>> = Mutex::new(None);
 
 /// 每次进程启动随机生成的推理通道 token：spawn 时经 --api-key 交给 llama-server，
-/// 请求侧带上同值。/health 谁都能答 2xx，/v1/* 带 token 才算自己的 server
-/// （审计 run-1 指纹 loopback-llama-server-no-peer-auth）。
+/// 请求侧带上同值。/health 谁都能答 2xx，/v1/* 带 token 才算自己的 server。
 static SERVER_TOKEN: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
 fn server_token() -> &'static str {
