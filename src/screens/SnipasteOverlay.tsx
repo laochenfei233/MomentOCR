@@ -1180,8 +1180,8 @@ export default function SnipasteOverlay() {
   };
   const toolOrder: AnnotationType[] = ['pen', 'line', 'arrow', 'rectangle', 'ellipse', 'highlighter', 'text', 'mosaic', 'blur'];
 
-  // 十字准线只在「可框选」的干净状态出现
-  const showCrosshair = !!imageSrc && !picking && !activeTool && !editing;
+  // 光标坐标 chip 只在「可框选」的干净状态出现（十字准线已按用户要求去掉）
+  const showCoords = !!imageSrc && !picking && !activeTool && !editing;
   const showMagnifier = !!imageSrc && !!cursor && !picking && !editing && !activeTool;
 
   const cursorOnToolbar = !!(cursor && barPos && toolbarSize.w > 0
@@ -1253,16 +1253,8 @@ export default function SnipasteOverlay() {
         />
       )}
 
-      {/* 十字准线 */}
-      {showCrosshair && cursor && (
-        <>
-          <div style={{ position: 'absolute', left: cursor.x, top: 0, width: 1, height: '100%', background: 'rgba(0,0,0,0.45)', boxShadow: '0 0 1px rgba(255,255,255,0.55)', pointerEvents: 'none' }} />
-          <div style={{ position: 'absolute', left: 0, top: cursor.y, width: '100%', height: 1, background: 'rgba(0,0,0,0.45)', boxShadow: '0 0 1px rgba(255,255,255,0.55)', pointerEvents: 'none' }} />
-        </>
-      )}
-
       {/* 光标坐标：落在工具栏上时让位，避免遮挡按钮 */}
-      {showCrosshair && cursor && !cursorOnToolbar && (
+      {showCoords && cursor && !cursorOnToolbar && (
         <div className="sn-tag" style={{
           left: Math.min(cursor.x + 14, window.innerWidth - 92),
           top: Math.min(cursor.y + 16, window.innerHeight - 30),
