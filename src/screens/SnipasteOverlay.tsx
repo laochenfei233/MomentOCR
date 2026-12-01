@@ -422,6 +422,28 @@ export default function SnipasteOverlay() {
     }
   }, [showToast, dpr]);
 
+  // 正在拖的标注草稿：预览必须跟着鼠标走，松手再由 mouseup 落成正式标注
+  const draft: Annotation | null = (() => {
+    if (!isDrawing || !drawStart || !activeTool) return null;
+    const base: Annotation = {
+      id: 'draft',
+      type: activeTool,
+      x: drawStart.x,
+      y: drawStart.y,
+      color: annotationColor,
+      strokeWidth,
+      opacity,
+    };
+    if (activeTool === 'pen' || activeTool === 'highlighter') {
+      return currentPoints.length > 0 ? { ...base, points: currentPoints } : null;
+    }
+    if (!drawEnd) return null;
+    if (activeTool === 'line' || activeTool === 'arrow') {
+      return { ...base, endX: drawEnd.x, endY: drawEnd.y };
+    }
+    return { ...base, width: drawEnd.x - drawStart.x, height: drawEnd.y - drawStart.y };
+  })();
+
   // 选区矩形（CSS）
   const rect = selection ? {
     left: Math.min(selection.startX, selection.endX),
@@ -430,7 +452,16 @@ export default function SnipasteOverlay() {
     height: Math.abs(selection.endY - selection.startY),
   } : null;
 
-  // 绘制画布（标注 + 选中框）
+  // 标注画布尺寸只随视口变化设置一次；绘制时只 clear + 重画。
+  // 之前每次重绘都改 canvas.width/height，等于每帧重新分配一张 4K 位图，拖拽必然发滞。
+  useLayoutEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    canvas.width = window.innerWidth;
+    canvas.height = window.innerHeight;
+  }, [imageSrc]);
+
+  // 绘制画布（已落定的标注 + 正在拖的草稿 + 选中框）
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
@@ -438,14 +469,13 @@ export default function SnipasteOverlay() {
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
 
-    canvas.width = window.innerWidth;
-    canvas.height = window.innerHeight;
     ctx.clearRect(0, 0, canvas.width, canvas.height);
 
     const source = imgRef.current ?? undefined;
     for (const annotation of annotations) {
       drawAnnotation(ctx, annotation, source);
     }
+    if (draft) drawAnnotation(ctx, draft, source);
 
     if (selectedId) {
       const selected = annotations.find(a => a.id === selectedId);
@@ -480,7 +510,7 @@ export default function SnipasteOverlay() {
         ctx.restore();
       }
     }
-  }, [annotations, selectedId]);
+  }, [annotations, draft, selectedId]);
 
   // 常驻放大镜：左下角固定卡片，跟随光标显示像素与颜色
   useEffect(() => {
@@ -494,8 +524,10 @@ export default function SnipasteOverlay() {
     if (!ctx) return;
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, cssW, cssH);
-    drawMagnifier(ctx, imgRef.current, cursor?.x ?? 0, cursor?.y ?? 0, { cssW, cssH, dpr, margin: 0 });
-  }, [cursor, imageSrc, dpr]);
+    // 与 render 里的 showMagnifier 同条件：隐藏时别白画
+    if (!imageSrc || !cursor || picking || editing || activeTool) return;
+    drawMagnifier(ctx, imgRef.current, cursor.x, cursor.y, { cssW, cssH, dpr, margin: 0 });
+  }, [cursor, imageSrc, dpr, picking, editing, activeTool]);
 
   // 工具栏尺寸实测（首次渲染与字号变化时更新落位）
   useLayoutEffect(() => {
@@ -969,6 +1001,7 @@ export default function SnipasteOverlay() {
     for (const annotation of annotations) {
       drawAnnotation(ctx, annotation, source);
     }
+    if (draft) drawAnnotation(ctx, draft, source);
     ctx.setTransform(1, 0, 0, 1, 0, 0);
 
     return tempCanvas.toDataURL('image/png').split(',')[1];
