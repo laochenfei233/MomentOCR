@@ -586,7 +586,22 @@ fn overlay_windows(app: &tauri::AppHandle) -> Vec<tauri::WebviewWindow> {
 /// 上一轮覆盖窗口还在时先关掉（热键连按等场景），否则 build 会因 label 冲突失败
 fn close_stale_overlays(app: &tauri::AppHandle) {
     for w in overlay_windows(app) {
-        let _ = w.close();
+        let _ = w.destroy();
+    }
+}
+
+/// 覆盖层建窗串行锁：窗口 close/destroy 是异步投递的，若紧接着用同一个 label
+/// 重建，Tauri 会报 `a webview with label … already exists`；启动 4s 的预创建
+/// 任务与第一次按热键也会并发建窗。建窗序列（关旧 → 等销毁 → 建新）必须在锁内。
+static OVERLAY_BUILD_LOCK: Lazy<Mutex<()>> = Lazy::new(|| Mutex::new(()));
+
+/// 等旧覆盖层真正销毁（destroy 是异步的），最多 ~1s
+fn wait_overlays_destroyed(app: &tauri::AppHandle) {
+    for _ in 0..100 {
+        if overlay_windows(app).is_empty() {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
     }
 }
 
@@ -609,13 +624,18 @@ fn layout_of(monitors: &[snipaste::MonitorInfo]) -> LayoutFingerprint {
 /// 按键后再建窗就把这 200–400ms 直接加在用户等待上。提前建好、只 hide 不 close，
 /// 按键时就只剩「抓屏 + show」。
 fn prepare_overlay_windows(app: &tauri::AppHandle) -> Result<(), String> {
+    let _guard = OVERLAY_BUILD_LOCK.lock().unwrap();
     if !overlay_windows(app).is_empty() {
         return Ok(());
     }
     let monitors =
         snipaste::enumerate_monitors(app).map_err(|e: anyhow::Error| e.to_string())?;
     for (i, m) in monitors.iter().enumerate() {
-        build_overlay_window(app, i, m)?;
+        if let Err(e) = build_overlay_window(app, i, m) {
+            close_stale_overlays(app);
+            wait_overlays_destroyed(app);
+            return Err(e);
+        }
     }
     *LAID_OUT_LAYOUT.lock().unwrap() = layout_of(&monitors);
     Ok(())
@@ -627,6 +647,7 @@ fn ensure_overlay_windows(
     app: &tauri::AppHandle,
     monitors: &[snipaste::MonitorInfo],
 ) -> Result<bool, String> {
+    let _guard = OVERLAY_BUILD_LOCK.lock().unwrap();
     let layout = layout_of(monitors);
     let reusable = overlay_windows(app).len() == monitors.len()
         && *LAID_OUT_LAYOUT.lock().unwrap() == layout;
@@ -634,8 +655,15 @@ fn ensure_overlay_windows(
         return Ok(true);
     }
     close_stale_overlays(app);
+    // destroy 是异步投递的：不等旧窗口真正消失就 build 同 label 会直接报
+    // “a webview with label … already exists”
+    wait_overlays_destroyed(app);
     for (i, m) in monitors.iter().enumerate() {
-        build_overlay_window(app, i, m)?;
+        if let Err(e) = build_overlay_window(app, i, m) {
+            close_stale_overlays(app);
+            wait_overlays_destroyed(app);
+            return Err(e);
+        }
     }
     *LAID_OUT_LAYOUT.lock().unwrap() = layout;
     Ok(false)
