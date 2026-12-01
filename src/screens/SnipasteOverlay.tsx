@@ -8,7 +8,7 @@ import { pickColorFromImage, drawMagnifier, drawLoupe } from '../lib/colorPicker
 import InlineText from '../components/InlineText';
 import StylePanel from '../components/StylePanel';
 import {
-  IconPen, IconLine, IconArrow, IconRect, IconHighlighter, IconText, IconMosaic, IconBlur,
+  IconPen, IconLine, IconArrow, IconRect, IconEllipse, IconHighlighter, IconText, IconMosaic, IconBlur,
   IconSave, IconCopy, IconPin, IconScanText, IconX, IconUndo, IconRedo, IconStyle,
 } from '../lib/icons';
 
@@ -82,7 +82,7 @@ function base64ToBytes(b64: string): Uint8Array {
 const COLORS = ['#FF3B30', '#FF9500', '#FFCC00', '#34C759', '#007AFF', '#5856D6', '#AF52DE', '#000000', '#FFFFFF'];
 
 const TOOL_KEYS: Record<string, AnnotationType> = {
-  p: 'pen', l: 'line', a: 'arrow', r: 'rectangle',
+  p: 'pen', l: 'line', a: 'arrow', r: 'rectangle', e: 'ellipse',
   h: 'highlighter', t: 'text', m: 'mosaic', b: 'blur',
 };
 
@@ -91,6 +91,7 @@ const TOOL_HINTS: Record<AnnotationType, string> = {
   line: '按住鼠标拖动绘制直线',
   arrow: '按住鼠标拖动绘制箭头',
   rectangle: '按住鼠标拖动绘制矩形',
+  ellipse: '按住鼠标拖动绘制椭圆',
   text: '点击画布添加文字',
   mosaic: '按住鼠标拖动添加马赛克',
   highlighter: '按住鼠标拖动高亮',
@@ -849,6 +850,7 @@ export default function SnipasteOverlay() {
           newAnnotation.endY = drawEnd.y;
           break;
         case 'rectangle':
+        case 'ellipse':
         case 'mosaic':
         case 'blur':
           newAnnotation.width = drawEnd.x - drawStart.x;
@@ -1166,16 +1168,17 @@ export default function SnipasteOverlay() {
     line: <IconLine size={16} />,
     arrow: <IconArrow size={16} />,
     rectangle: <IconRect size={16} />,
+    ellipse: <IconEllipse size={16} />,
     highlighter: <IconHighlighter size={16} />,
     text: <IconText size={16} />,
     mosaic: <IconMosaic size={16} />,
     blur: <IconBlur size={16} />,
   };
   const toolTitle: Record<AnnotationType, string> = {
-    pen: '画笔 (P)', line: '直线 (L)', arrow: '箭头 (A)', rectangle: '矩形 (R)',
+    pen: '画笔 (P)', line: '直线 (L)', arrow: '箭头 (A)', rectangle: '矩形 (R)', ellipse: '椭圆 (E)',
     highlighter: '荧光笔 (H)', text: '文字 (T)', mosaic: '马赛克 (M)', blur: '模糊 (B)',
   };
-  const toolOrder: AnnotationType[] = ['pen', 'line', 'arrow', 'rectangle', 'highlighter', 'text', 'mosaic', 'blur'];
+  const toolOrder: AnnotationType[] = ['pen', 'line', 'arrow', 'rectangle', 'ellipse', 'highlighter', 'text', 'mosaic', 'blur'];
 
   // 十字准线只在「可框选」的干净状态出现
   const showCrosshair = !!imageSrc && !picking && !activeTool && !editing;

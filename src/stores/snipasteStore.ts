@@ -1,6 +1,6 @@
 import { create } from 'zustand';
 
-export type AnnotationType = 'pen' | 'line' | 'arrow' | 'rectangle' | 'text' | 'mosaic' | 'highlighter' | 'blur';
+export type AnnotationType = 'pen' | 'line' | 'arrow' | 'rectangle' | 'ellipse' | 'text' | 'mosaic' | 'highlighter' | 'blur';
 
 /// 文字标注可选字体族（映射见 lib/annotations.ts 的 FONT_STACKS）
 export type FontFamily = 'sans' | 'serif' | 'mono';

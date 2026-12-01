@@ -33,6 +33,9 @@ export function drawAnnotation(
     case 'rectangle':
       drawRectangle(ctx, annotation);
       break;
+    case 'ellipse':
+      drawEllipse(ctx, annotation);
+      break;
     case 'text':
       drawText(ctx, annotation);
       break;
@@ -101,6 +104,17 @@ function drawArrow(ctx: CanvasRenderingContext2D, annotation: Annotation) {
 function drawRectangle(ctx: CanvasRenderingContext2D, annotation: Annotation) {
   if (annotation.width === undefined || annotation.height === undefined) return;
   ctx.strokeRect(annotation.x, annotation.y, annotation.width, annotation.height);
+}
+
+// 椭圆（宽高可拖成负值）
+function drawEllipse(ctx: CanvasRenderingContext2D, annotation: Annotation) {
+  if (annotation.width === undefined || annotation.height === undefined) return;
+  const rx = Math.abs(annotation.width) / 2;
+  const ry = Math.abs(annotation.height) / 2;
+  if (rx < 0.5 || ry < 0.5) return;
+  ctx.beginPath();
+  ctx.ellipse(annotation.x + annotation.width / 2, annotation.y + annotation.height / 2, rx, ry, 0, 0, Math.PI * 2);
+  ctx.stroke();
 }
 
 // 文字锚点是基线（与 canvas fillText 一致）

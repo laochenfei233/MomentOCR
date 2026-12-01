@@ -8,14 +8,14 @@ import { pickColorFromImage, drawLoupe } from '../lib/colorPicker';
 import InlineText from '../components/InlineText';
 import StylePanel from '../components/StylePanel';
 import {
-  IconPen, IconHighlighter, IconText, IconArrow, IconRect,
+  IconPen, IconHighlighter, IconText, IconArrow, IconRect, IconEllipse,
   IconThrough, IconPipette, IconX, IconCopy, IconSave, IconCheck, IconStyle,
 } from '../lib/icons';
 
 /// @tauri-apps/api 的 window 模块没有导出这个类型，按 API 文档的取值本地声明
 type ResizeDirection = 'East' | 'North' | 'NorthEast' | 'NorthWest' | 'South' | 'SouthEast' | 'SouthWest' | 'West';
 
-const PIN_TOOLS: AnnotationType[] = ['pen', 'arrow', 'rectangle', 'text', 'highlighter'];
+const PIN_TOOLS: AnnotationType[] = ['pen', 'arrow', 'rectangle', 'ellipse', 'text', 'highlighter'];
 const COLORS = ['#FF3B30', '#FF9500', '#FFCC00', '#34C759', '#007AFF', '#5856D6', '#AF52DE', '#000000', '#FFFFFF'];
 const OPACITIES = [1, 0.8, 0.6, 0.4];
 
@@ -564,6 +564,7 @@ export default function PinWindow() {
 
   const toolIcon: Partial<Record<AnnotationType, React.ReactNode>> = {
     pen: <IconPen size={15} />, arrow: <IconArrow size={15} />, rectangle: <IconRect size={15} />,
+    ellipse: <IconEllipse size={15} />,
     text: <IconText size={15} />, highlighter: <IconHighlighter size={15} />,
   };
 

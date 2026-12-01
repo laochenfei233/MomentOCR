@@ -46,6 +46,12 @@ export const IconRect = ({ size }: { size?: number }) => (
   </Icon>
 );
 
+export const IconEllipse = ({ size }: { size?: number }) => (
+  <Icon size={size}>
+    <ellipse cx="12" cy="12" rx="9" ry="7" />
+  </Icon>
+);
+
 export const IconHighlighter = ({ size }: { size?: number }) => (
   <Icon size={size}>
     <path d="m9 11-6 6v3h9l3-3" />
