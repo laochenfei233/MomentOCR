@@ -5,6 +5,14 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.0] - 2026-12-01
+
+应用内更新上线：发现新版本后可以直接在应用内下载并安装，装完自动重启，不用再开浏览器下载安装包。
+
+### Added
+
+- 应用内更新：检查到新版本后可在应用内下载并安装，装完自动重启，不再跳浏览器打开下载页。首次升级到这一版仍需手动安装一次，之后的版本都能在应用内完成。
+
 ## [0.4.1] - 2026-12-01
 
 「检查更新」修好了：发现新版本时能正常打开发布页，失败时也会显示真实原因。
