@@ -542,3 +542,44 @@ input:focus-visible, select:focus-visible, textarea:focus-visible {
 }
 
 .sn-pin-root { cursor: grab; }
+
+/* 标注样式面板（线宽/字号/字形） */
+.sn-style {
+  position: absolute;
+  z-index: 25;
+  width: 252px;
+  padding: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.sn-style-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font: 11.5px/1.2 -apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif;
+  color: #3a3a3c;
+}
+.sn-style-row > span:first-child {
+  width: 26px;
+  flex-shrink: 0;
+  color: #6e6e73;
+}
+.sn-style-row input[type='range'] {
+  flex: 1;
+  height: 14px;
+  accent-color: #007AFF;
+  cursor: pointer;
+}
+.sn-style-val {
+  width: 34px;
+  flex-shrink: 0;
+  text-align: right;
+  color: #6e6e73;
+  font-variant-numeric: tabular-nums;
+}
+.sn-style-seg {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}

@@ -1,11 +1,16 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { TEXT_LINE_HEIGHT } from '../lib/annotations';
+import { FONT_STACKS, textLineHeightOf } from '../lib/annotations';
+import type { FontFamily } from '../stores/snipasteStore';
 
 interface InlineTextProps {
   /** 文字锚点（CSS 坐标，与 canvas 的 fillText 基线一致） */
   x: number;
   y: number;
   color: string;
+  fontSize?: number;
+  fontFamily?: FontFamily;
+  bold?: boolean;
+  italic?: boolean;
   initial?: string;
   onCommit: (text: string) => void;
   onCancel: () => void;
@@ -13,7 +18,11 @@ interface InlineTextProps {
 
 /// 画布内联文字输入：Enter 提交、Shift+Enter 换行、Esc 取消、失焦提交。
 /// 截图覆盖层与贴图窗口共用，替代原来的浏览器 prompt()。
-export default function InlineText({ x, y, color, initial = '', onCommit, onCancel }: InlineTextProps) {
+export default function InlineText({
+  x, y, color, fontSize = 16, fontFamily = 'sans', bold = false, italic = false,
+  initial = '', onCommit, onCancel,
+}: InlineTextProps) {
+  const lineHeight = textLineHeightOf({ fontSize });
   const [value, setValue] = useState(initial);
   const ref = useRef<HTMLTextAreaElement>(null);
   const doneRef = useRef(false);
@@ -32,8 +41,8 @@ export default function InlineText({ x, y, color, initial = '', onCommit, onCanc
     el.style.width = '0px';
     el.style.height = '0px';
     el.style.width = `${Math.max(48, el.scrollWidth + 6)}px`;
-    el.style.height = `${Math.max(TEXT_LINE_HEIGHT, el.scrollHeight)}px`;
-  }, [value]);
+    el.style.height = `${Math.max(lineHeight, el.scrollHeight)}px`;
+  }, [value, lineHeight]);
 
   const finish = (fn: (text: string) => void) => {
     if (doneRef.current) return;
@@ -49,10 +58,13 @@ export default function InlineText({ x, y, color, initial = '', onCommit, onCanc
       spellCheck={false}
       style={{
         left: x - 2,
-        top: y - TEXT_LINE_HEIGHT + 2,
+        top: y - lineHeight + 2,
         color,
-        fontSize: 16,
-        lineHeight: `${TEXT_LINE_HEIGHT}px`,
+        fontSize,
+        fontFamily: FONT_STACKS[fontFamily],
+        fontWeight: bold ? 700 : 400,
+        fontStyle: italic ? 'italic' : 'normal',
+        lineHeight: `${lineHeight}px`,
       }}
       onMouseDown={(e) => e.stopPropagation()}
       onPointerDown={(e) => e.stopPropagation()}

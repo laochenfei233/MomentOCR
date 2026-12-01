@@ -2,6 +2,9 @@ import { create } from 'zustand';
 
 export type AnnotationType = 'pen' | 'line' | 'arrow' | 'rectangle' | 'text' | 'mosaic' | 'highlighter' | 'blur';
 
+/// 文字标注可选字体族（映射见 lib/annotations.ts 的 FONT_STACKS）
+export type FontFamily = 'sans' | 'serif' | 'mono';
+
 export interface Point {
   x: number;
   y: number;
@@ -21,6 +24,11 @@ export interface Annotation {
   strokeWidth?: number;
   opacity?: number;  // 透明度 0-1
   points?: Point[];  // 用于画笔和荧光笔的路径点
+  // 文字标注的字形（缺省时按 16px 系统无衬线渲染）
+  fontSize?: number;
+  fontFamily?: FontFamily;
+  bold?: boolean;
+  italic?: boolean;
 }
 
 export interface PinState {
@@ -60,6 +68,10 @@ interface SnipasteState {
   annotationColor: string;
   strokeWidth: number;
   opacity: number;
+  fontSize: number;
+  fontFamily: FontFamily;
+  bold: boolean;
+  italic: boolean;
 
   // 贴图管理
   pins: PinState[];
@@ -75,6 +87,10 @@ interface SnipasteState {
   setAnnotationColor: (color: string) => void;
   setStrokeWidth: (width: number) => void;
   setOpacity: (opacity: number) => void;
+  setFontSize: (size: number) => void;
+  setFontFamily: (family: FontFamily) => void;
+  setBold: (bold: boolean) => void;
+  setItalic: (italic: boolean) => void;
   addAnnotation: (annotation: Annotation) => void;
   updateAnnotation: (id: string, updates: Partial<Annotation>) => void;
   removeAnnotation: (id: string) => void;
@@ -100,6 +116,10 @@ export const useSnipasteStore = create<SnipasteState>((set) => ({
   annotationColor: '#FF3B30',
   strokeWidth: 3,
   opacity: 1,
+  fontSize: 16,
+  fontFamily: 'sans',
+  bold: false,
+  italic: false,
   pins: [],
 
   // Actions
@@ -115,6 +135,10 @@ export const useSnipasteStore = create<SnipasteState>((set) => ({
   setAnnotationColor: (color) => set({ annotationColor: color }),
   setStrokeWidth: (width) => set({ strokeWidth: width }),
   setOpacity: (opacity) => set({ opacity }),
+  setFontSize: (fontSize) => set({ fontSize }),
+  setFontFamily: (fontFamily) => set({ fontFamily }),
+  setBold: (bold) => set({ bold }),
+  setItalic: (italic) => set({ italic }),
   addAnnotation: (annotation) => set((state) => ({
     annotations: [...state.annotations, annotation],
     undoneAnnotations: [],  // 新标注后清空重做历史

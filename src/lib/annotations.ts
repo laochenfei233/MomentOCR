@@ -1,4 +1,4 @@
-import type { Annotation } from '../stores/snipasteStore';
+import type { Annotation, FontFamily } from '../stores/snipasteStore';
 import { getPixelSource } from './colorPicker';
 
 // 从 SnipasteOverlay 提取的共享绘制引擎：截图 overlay 与贴图窗口共用。
@@ -103,16 +103,42 @@ function drawRectangle(ctx: CanvasRenderingContext2D, annotation: Annotation) {
   ctx.strokeRect(annotation.x, annotation.y, annotation.width, annotation.height);
 }
 
-// 文字锚点是基线（与 canvas fillText 一致），字号固定 16px
-export const TEXT_FONT = '16px -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif';
-export const TEXT_LINE_HEIGHT = 20;
+// 文字锚点是基线（与 canvas fillText 一致）
+export const DEFAULT_FONT_SIZE = 16;
+
+export const FONT_STACKS: Record<FontFamily, string> = {
+  sans: '-apple-system, BlinkMacSystemFont, "SF Pro Text", "Microsoft YaHei", "PingFang SC", sans-serif',
+  serif: 'Georgia, "Times New Roman", "Songti SC", SimSun, serif',
+  mono: '"SF Mono", Consolas, "Courier New", monospace',
+};
+
+/// 标注实际使用的 CSS font 简写（内联编辑器与 canvas 共用）
+export function textFontOf(a: Pick<Annotation, 'fontSize' | 'fontFamily' | 'bold' | 'italic'>): string {
+  const style = a.italic ? 'italic ' : '';
+  const weight = a.bold ? 'bold ' : '';
+  return `${style}${weight}${a.fontSize ?? DEFAULT_FONT_SIZE}px ${FONT_STACKS[a.fontFamily ?? 'sans']}`;
+}
+
+export function textLineHeightOf(a: Pick<Annotation, 'fontSize'>): number {
+  return Math.round((a.fontSize ?? DEFAULT_FONT_SIZE) * 1.25);
+}
+
+// 量宽用的离屏 ctx：文字标注的命中框按真实字形宽度算，中文不再按 9px/字 低估
+let measureCtx: CanvasRenderingContext2D | null = null;
+function measureLine(font: string, line: string): number {
+  if (!measureCtx) measureCtx = document.createElement('canvas').getContext('2d');
+  if (!measureCtx) return line.length * 9;
+  measureCtx.font = font;
+  return measureCtx.measureText(line).width;
+}
 
 function drawText(ctx: CanvasRenderingContext2D, annotation: Annotation) {
   if (!annotation.text) return;
-  ctx.font = TEXT_FONT;
+  ctx.font = textFontOf(annotation);
   ctx.textBaseline = 'alphabetic';
+  const lineHeight = textLineHeightOf(annotation);
   annotation.text.split('\n').forEach((line, i) => {
-    ctx.fillText(line, annotation.x, annotation.y + i * TEXT_LINE_HEIGHT);
+    ctx.fillText(line, annotation.x, annotation.y + i * lineHeight);
   });
 }
 
@@ -159,7 +185,8 @@ function drawPixelated(
 function drawHighlighter(ctx: CanvasRenderingContext2D, annotation: Annotation) {
   if (!annotation.points || annotation.points.length < 2) return;
   ctx.save();
-  ctx.lineWidth = 20;
+  // 荧光笔默认是 3 档线宽对应的 20px；调粗细时按比例跟随（6–60）
+  ctx.lineWidth = Math.max(6, Math.min(60, Math.round(20 * (annotation.strokeWidth || 3) / 3)));
   ctx.beginPath();
   ctx.moveTo(annotation.points[0].x, annotation.points[0].y);
   for (let i = 1; i < annotation.points.length; i++) {
@@ -188,8 +215,9 @@ export function hitTestAnnotation(annotations: Annotation[], x: number, y: numbe
       if (x >= minX && x <= maxX && y >= minY && y <= maxY) return a;
     } else if (a.type === 'text') {
       const lines = (a.text ?? '').split('\n');
-      const textWidth = Math.max(5, ...lines.map((l) => l.length)) * 9;
-      const textHeight = lines.length * TEXT_LINE_HEIGHT;
+      const font = textFontOf(a);
+      const textWidth = Math.max(5, ...lines.map((l) => measureLine(font, l)));
+      const textHeight = lines.length * textLineHeightOf(a);
       if (x >= a.x - padding && x <= a.x + textWidth + padding &&
           y >= a.y - textHeight - padding && y <= a.y + padding) return a;
     } else if (a.points && a.points.length > 0) {
@@ -215,3 +243,4 @@ export function getResizeHandles(annotation: Annotation): { id: string; x: numbe
     { id: 'se', x: x + w, y: y + h },
   ];
 }
+

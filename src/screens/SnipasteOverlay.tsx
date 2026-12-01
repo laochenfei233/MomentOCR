@@ -6,9 +6,10 @@ import { useSnipasteStore, type Point, type Annotation, type AnnotationType } fr
 import { drawAnnotation, hitTestAnnotation, getResizeHandles } from '../lib/annotations';
 import { pickColorFromImage, drawMagnifier, drawLoupe } from '../lib/colorPicker';
 import InlineText from '../components/InlineText';
+import StylePanel from '../components/StylePanel';
 import {
   IconPen, IconLine, IconArrow, IconRect, IconHighlighter, IconText, IconMosaic, IconBlur,
-  IconSave, IconCopy, IconPin, IconScanText, IconX, IconUndo, IconRedo,
+  IconSave, IconCopy, IconPin, IconScanText, IconX, IconUndo, IconRedo, IconStyle,
 } from '../lib/icons';
 
 interface Selection {
@@ -79,7 +80,6 @@ function base64ToBytes(b64: string): Uint8Array {
 }
 
 const COLORS = ['#FF3B30', '#FF9500', '#FFCC00', '#34C759', '#007AFF', '#5856D6', '#AF52DE', '#000000', '#FFFFFF'];
-const WIDTHS = [2, 3, 5];
 
 const TOOL_KEYS: Record<string, AnnotationType> = {
   p: 'pen', l: 'line', a: 'arrow', r: 'rectangle',
@@ -125,6 +125,7 @@ export default function SnipasteOverlay() {
   const [isLongScreenshot, setIsLongScreenshot] = useState(false);
   const [isInstant, setIsInstant] = useState(false);
   const [showColorPicker, setShowColorPicker] = useState(false);
+  const [showStylePanel, setShowStylePanel] = useState(false);
   const [picking, setPicking] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
   const [detectRect, setDetectRect] = useState<GhostRect | null>(null);
@@ -161,8 +162,11 @@ export default function SnipasteOverlay() {
     annotationColor,
     setAnnotationColor,
     strokeWidth,
-    setStrokeWidth,
     opacity,
+    fontSize,
+    fontFamily,
+    bold,
+    italic,
   } = useSnipasteStore();
 
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -258,6 +262,7 @@ export default function SnipasteOverlay() {
     setSelDrag(null);
     setPicking(false);
     setShowColorPicker(false);
+    setShowStylePanel(false);
     setIsDrawing(false);
     setDrawStart(null);
     setDrawEnd(null);
@@ -601,6 +606,9 @@ export default function SnipasteOverlay() {
   const handleMouseDown = useCallback((e: React.MouseEvent) => {
     if (e.button !== 0) return;
     if (editing) return; // 内联编辑器自己处理
+    // 点画布即收起样式/调色浮层
+    if (showStylePanel) setShowStylePanel(false);
+    if (showColorPicker) setShowColorPicker(false);
 
     // 取色模式：复制颜色
     if (picking) {
@@ -673,7 +681,7 @@ export default function SnipasteOverlay() {
     // 否则开始新选区（上报 Rust，广播回来渲染）
     setSelectedId(null);
     reportPointer('down', e);
-  }, [activeTool, selectedId, annotations, picking, copyPickedColor, reportPointer, rect, isInstant, gRect, editing]);
+  }, [activeTool, selectedId, annotations, picking, copyPickedColor, reportPointer, rect, isInstant, gRect, editing, showStylePanel, showColorPicker]);
 
   // 选区夹取边界：本轮会话全部显示器的并集（跨屏选区移动时不能按单屏截断）
   const selBounds = useCallback(() => {
@@ -892,17 +900,22 @@ export default function SnipasteOverlay() {
           color: annotationColor,
           strokeWidth,
           opacity,
+          fontSize,
+          fontFamily,
+          bold,
+          italic,
           text,
         });
       }
     }
     setEditing(null);
-  }, [editing, updateAnnotation, addAnnotation, annotationColor, strokeWidth, opacity]);
+  }, [editing, updateAnnotation, addAnnotation, annotationColor, strokeWidth, opacity, fontSize, fontFamily, bold, italic]);
 
   // 逐级退出：取色/调色板 → 工具 → 整个会话。ESC 与右键共用。
   const escapeAction = useCallback(() => {
     if (picking) { setPicking(false); return; }
     if (showColorPicker) { setShowColorPicker(false); return; }
+    if (showStylePanel) { setShowStylePanel(false); return; }
     if (activeTool) {
       setActiveTool(null);
       setIsDrawing(false);
@@ -912,7 +925,7 @@ export default function SnipasteOverlay() {
       return;
     }
     void invoke('snipaste_cancel').catch(() => {});
-  }, [picking, showColorPicker, activeTool, setActiveTool]);
+  }, [picking, showColorPicker, showStylePanel, activeTool, setActiveTool]);
 
   // ESC / 快捷键 / 方向键微调
   useEffect(() => {
@@ -1346,6 +1359,10 @@ export default function SnipasteOverlay() {
           x={editing.x}
           y={editing.y}
           color={annotationColor}
+          fontSize={fontSize}
+          fontFamily={fontFamily}
+          bold={bold}
+          italic={italic}
           initial={editing.value}
           onCommit={commitEditing}
           onCancel={() => setEditing(null)}
@@ -1384,7 +1401,7 @@ export default function SnipasteOverlay() {
               className="sn-swatch"
               title="标注颜色"
               style={{ background: annotationColor }}
-              onClick={() => setShowColorPicker(v => !v)}
+              onClick={() => { setShowColorPicker(v => !v); setShowStylePanel(false); }}
             />
             {showColorPicker && (
               <div
@@ -1404,19 +1421,17 @@ export default function SnipasteOverlay() {
             )}
           </div>
 
-          <div className="sn-widths">
-            {WIDTHS.map((w) => (
-              <button
-                key={w}
-                className="sn-width-dot"
-                data-active={strokeWidth === w}
-                title={`笔宽 ${w}`}
-                onClick={() => setStrokeWidth(w)}
-              >
-                <span style={{ width: 4 + w * 3, height: 4 + w * 3 }} />
-              </button>
-            ))}
-          </div>
+          <button
+            className="sn-btn"
+            data-active={showStylePanel}
+            title="线宽与字体样式"
+            onClick={() => { setShowStylePanel(v => !v); setShowColorPicker(false); }}
+          >
+            <IconStyle size={16} />
+          </button>
+          {showStylePanel && (
+            <StylePanel style={barPos.above || barPos.top < 160 ? { left: 0, top: 'calc(100% + 10px)' } : { left: 0, bottom: 'calc(100% + 10px)' }} />
+          )}
 
           <div className="sn-div" />
 

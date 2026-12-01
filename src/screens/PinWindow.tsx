@@ -6,16 +6,16 @@ import { useSnipasteStore, type Annotation, type AnnotationType, type Point, typ
 import { drawAnnotation } from '../lib/annotations';
 import { pickColorFromImage, drawLoupe } from '../lib/colorPicker';
 import InlineText from '../components/InlineText';
+import StylePanel from '../components/StylePanel';
 import {
   IconPen, IconHighlighter, IconText, IconArrow, IconRect,
-  IconThrough, IconPipette, IconX, IconCopy, IconSave, IconCheck,
+  IconThrough, IconPipette, IconX, IconCopy, IconSave, IconCheck, IconStyle,
 } from '../lib/icons';
 
 /// @tauri-apps/api 的 window 模块没有导出这个类型，按 API 文档的取值本地声明
 type ResizeDirection = 'East' | 'North' | 'NorthEast' | 'NorthWest' | 'South' | 'SouthEast' | 'SouthWest' | 'West';
 
 const PIN_TOOLS: AnnotationType[] = ['pen', 'arrow', 'rectangle', 'text', 'highlighter'];
-const WIDTHS = [2, 3, 5];
 const COLORS = ['#FF3B30', '#FF9500', '#FFCC00', '#34C759', '#007AFF', '#5856D6', '#AF52DE', '#000000', '#FFFFFF'];
 const OPACITIES = [1, 0.8, 0.6, 0.4];
 
@@ -42,6 +42,7 @@ export default function PinWindow() {
   const [flipH, setFlipH] = useState(false);
   const [flipV, setFlipV] = useState(false);
   const [menu, setMenu] = useState<{ x: number; y: number } | null>(null);
+  const [showStylePanel, setShowStylePanel] = useState(false);
   // 菜单比贴图大时窗口会被临时撑开；记录 (扩容宽, 扩容高)（CSS），
   // 图片按一半补偿保持原位，content 尺寸不动，导出也不会被撑大的窗口污染
   const [expansion, setExpansion] = useState({ dw: 0, dh: 0 });
@@ -56,7 +57,10 @@ export default function PinWindow() {
   const [annotations, setAnnotations] = useState<Annotation[]>([]);
   const [isDrawing, setIsDrawing] = useState(false);
   const [draft, setDraft] = useState<Annotation | null>(null);
-  const { activeTool, setActiveTool, annotationColor, setAnnotationColor, strokeWidth, setStrokeWidth } = useSnipasteStore();
+  const {
+    activeTool, setActiveTool, annotationColor, setAnnotationColor,
+    strokeWidth, fontSize, fontFamily, bold, italic,
+  } = useSnipasteStore();
 
   // getCurrentWindow() 每次调用返回新对象：直接放渲染体再进 effect 依赖，
   // 会变成「每次渲染重跑 effect → setState → 再渲染」的无限循环（实测 ~900 次/秒）
@@ -179,11 +183,9 @@ export default function PinWindow() {
   }, [content, dpr]);
 
   // ---- 右键菜单 ----
-  const openMenu = useCallback(async (x: number, y: number) => {
-    // HTML 菜单不能超出窗口：贴图比菜单小时临时把窗口撑开，关闭后恢复。
-    // 撑开期间 content 不变、图片按一半位移补偿，视觉上贴图原地不动。
-    const needW = MENU_W + 12;
-    const needH = 300;
+  // HTML 浮层不能超出窗口：装不下时临时撑开，关闭后恢复。撑开期间 content 不变、
+  // 图片按一半位移补偿，视觉上贴图原地不动。
+  const expandWindowFor = useCallback(async (needW: number, needH: number) => {
     const innerW = window.innerWidth;
     const innerH = window.innerHeight;
     const dw = Math.max(0, needW - innerW);
@@ -201,13 +203,20 @@ export default function PinWindow() {
         height: Math.round((innerH + dh) * dpr),
       }).catch(() => {});
     }
+    return { innerW, innerH, dw, dh };
+  }, [dpr, content]);
+
+  const openMenu = useCallback(async (x: number, y: number) => {
+    const needW = MENU_W + 12;
+    const needH = 300;
+    const { innerW, innerH, dw, dh } = await expandWindowFor(needW, needH);
     const targetW = innerW + dw;
     const targetH = innerH + dh;
     setMenu({
       x: Math.max(6, Math.min(x, targetW - MENU_W - 6)),
       y: Math.max(6, Math.min(y, targetH - needH)),
     });
-  }, [dpr, content]);
+  }, [expandWindowFor]);
 
   const closeMenuAndRestore = useCallback(async () => {
     setMenu(null);
@@ -252,6 +261,10 @@ export default function PinWindow() {
   // 退出标注/取色：先把标注烘进图片，再退出。这样之后的旋转/缩放/复制
   // 都只面对一张成品图，不会再出现「标注没跟着图转」的坐标系问题。
   const exitModes = useCallback(() => {
+    if (showStylePanel) {
+      setShowStylePanel(false);
+      void closeMenuAndRestore();
+    }
     if (annotations.length > 0) {
       void composeImage().then((b64) => {
         if (b64) {
@@ -265,7 +278,7 @@ export default function PinWindow() {
     setDraft(null);
     setIsDrawing(false);
     setEditing(null);
-  }, [annotations, composeImage]);
+  }, [annotations, composeImage, showStylePanel, closeMenuAndRestore]);
 
   const copyImage = useCallback(async () => {
     const b64 = await composeImage();
@@ -290,6 +303,16 @@ export default function PinWindow() {
       showToast(`保存失败：${err}`);
     }
   }, [composeImage, showToast]);
+
+  const toggleStylePanel = useCallback(async () => {
+    if (showStylePanel) {
+      setShowStylePanel(false);
+      await closeMenuAndRestore();
+      return;
+    }
+    await expandWindowFor(264, 270);
+    setShowStylePanel(true);
+  }, [showStylePanel, expandWindowFor, closeMenuAndRestore]);
 
   const toggleTopmost = useCallback(async () => {
     const next = !topmost;
@@ -432,6 +455,12 @@ export default function PinWindow() {
 
   const handleAnnotateDown = useCallback((e: React.MouseEvent) => {
     if (!annotating || !activeTool || e.button !== 0) return;
+    if (showStylePanel) {
+      // 点画布即收起样式面板并还原临时撑开的窗口
+      setShowStylePanel(false);
+      void closeMenuAndRestore();
+      return;
+    }
     const p = canvasPos(e);
     const base: Annotation = {
       id: `pin-${Date.now()}`,
@@ -450,7 +479,7 @@ export default function PinWindow() {
     if (activeTool === 'pen' || activeTool === 'highlighter') base.points = [p];
     setIsDrawing(true);
     setDraft(base);
-  }, [annotating, activeTool, annotationColor, strokeWidth]);
+  }, [annotating, activeTool, annotationColor, strokeWidth, showStylePanel, closeMenuAndRestore]);
 
   const handleAnnotateMove = useCallback((e: React.MouseEvent) => {
     if (!isDrawing || !draft) return;
@@ -512,12 +541,16 @@ export default function PinWindow() {
           y: editing.y,
           color: annotationColor,
           strokeWidth,
+          fontSize,
+          fontFamily,
+          bold,
+          italic,
           text,
         }]);
       }
     }
     setEditing(null);
-  }, [editing, annotationColor, strokeWidth]);
+  }, [editing, annotationColor, strokeWidth, fontSize, fontFamily, bold, italic]);
 
   if (!pin) {
     return <div style={{ width: '100%', height: '100%', background: 'transparent' }} />;
@@ -587,6 +620,10 @@ export default function PinWindow() {
           x={editing.x}
           y={editing.y}
           color={annotationColor}
+          fontSize={fontSize}
+          fontFamily={fontFamily}
+          bold={bold}
+          italic={italic}
           initial={editing.value}
           onCommit={commitEditing}
           onCancel={() => setEditing(null)}
@@ -623,20 +660,17 @@ export default function PinWindow() {
               />
             ))}
           </div>
-          <div className="sn-widths">
-            {WIDTHS.map((w) => (
-              <button
-                key={w}
-                className="sn-width-dot"
-                data-active={strokeWidth === w}
-                title={`笔宽 ${w}`}
-                onClick={() => setStrokeWidth(w)}
-                style={{ width: 22, height: 22 }}
-              >
-                <span style={{ width: 3 + w * 2, height: 3 + w * 2 }} />
-              </button>
-            ))}
-          </div>
+          <button
+            className="sn-btn"
+            data-active={showStylePanel}
+            title="线宽与字体样式"
+            onClick={() => { void toggleStylePanel(); }}
+          >
+            <IconStyle size={15} />
+          </button>
+          {showStylePanel && (
+            <StylePanel style={{ left: 6, top: 'calc(100% + 8px)' }} />
+          )}
           <button
             className="sn-primary"
             style={{ marginLeft: 'auto', height: 26, padding: '0 10px' }}
