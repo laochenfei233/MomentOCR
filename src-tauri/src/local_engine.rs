@@ -600,6 +600,10 @@ pub async fn install_into(
     std::fs::create_dir_all(&layout.root)?;
     std::fs::create_dir_all(&site)?;
     std::fs::create_dir_all(layout.scratch())?;
+    // 重装先摘掉旧的就绪标记：这次自检不过，就不能继续算装好
+    if let Some(marker) = component.ready_marker() {
+        let _ = std::fs::remove_file(site.join(marker));
+    }
 
     let client = reqwest::Client::builder()
         .user_agent("MomentOCR-local-engine")

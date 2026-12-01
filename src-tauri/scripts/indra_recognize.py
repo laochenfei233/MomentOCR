@@ -49,14 +49,6 @@ def ocr_recognize(image_path):
 
         conv = indra_ocr.load(math=False)
         page = conv.ocr(gray)
-        if page.source == "error" and page.note:
-            return {
-                "success": False,
-                "data": "",
-                "error": page.note,
-                "confidence": 0,
-                "language": "auto",
-            }
 
         boxes = []
         confidences = []
