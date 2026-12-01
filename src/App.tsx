@@ -338,9 +338,9 @@ function App() {
         <button className={`tool-btn ${tab === 'snipaste' && !showSettings ? 'active' : ''}`} title="截图贴图" onClick={() => { setTab('snipaste'); setShowSettings(false); handleSnipaste(); }}>
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><rect x="3" y="3" width="18" height="18" rx="2" ry="2"/><circle cx="8.5" cy="8.5" r="1.5"/><polyline points="21 15 16 10 5 21"/></svg>
         </button>
-        <button className={`tool-btn ${tab === 'snipaste' && !showSettings ? 'active' : ''}`} title="长截图" onClick={handleLongScreenshot}>
-          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M21 15v4a2 2 0 01-2 2H5a2 2 0 01-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
-        </button>
+        {/* 长截图暂下线：抓下一帧时覆盖层只隐藏 150ms，用户没机会滚动页面，
+            拼出来的是同一屏。功能代码保留（start_long_screenshot / long 会话），
+            重新设计交互后再放回来。 */}
         <div className="flex-1" />
         <button className="tool-btn" title="翻译" onClick={handleTranslate}>
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M5 8l6 6"/><path d="M4 14l6-6 2-3"/><path d="M2 5h12"/><path d="M7 2v3"/><path d="M22 22l-5-10-5 10"/><path d="M14 18h6"/></svg>
