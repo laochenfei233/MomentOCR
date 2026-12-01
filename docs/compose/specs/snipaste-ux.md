@@ -3,7 +3,7 @@ feature: snipaste-ux
 status: delivered
 updated: 2026-12-01
 branch: feat/snipaste-ux
-commits: 081707d..a8bf479
+commits: 081707d..f16ac1c
 ---
 
 # Snipaste UX 对齐（截图工具栏 + 贴图窗口）
