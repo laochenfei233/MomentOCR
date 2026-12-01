@@ -18,6 +18,7 @@ export interface PluginInfo {
 export const builtinPlugins: PluginInfo[] = [
   { id: 'paddle-ocr', name: 'PaddleOCR', type: 'ocr', description: 'PaddleOCR plugin using Rust FFI bridge for text recognition' },
   { id: 'rapid-ocr', name: 'RapidOCR', type: 'ocr', description: 'RapidOCR 本地识别引擎（ONNX Runtime，轻量快速，无需 GPU）' },
+  { id: 'indra-ocr', name: 'Indra OCR', type: 'ocr', description: 'Indra 本地识别引擎（ONNX Runtime，CPU 专用，支持中英等 80+ 语言）' },
   { id: 'openai-vision', name: 'OpenAI GPT', type: 'ocr', description: 'OpenAI GPT Vision plugin for OCR via API', defaultModel: 'gpt-4o' },
   { id: 'qwen-vision', name: '通义千问VL', type: 'ocr', description: '阿里云通义千问视觉大模型（OpenAI 兼容协议）' },
   { id: 'zhipu-vision', name: '智谱GLM', type: 'ocr', description: '智谱AI GLM 视觉大模型（OpenAI 兼容协议）' },
@@ -64,6 +65,7 @@ export async function runOcr(
 
   if (engineId === 'paddle-ocr') return invoke<string>('ocr_paddleocr', { imagePath });
   if (engineId === 'rapid-ocr') return invoke<string>('ocr_rapidocr', { imagePath });
+  if (engineId === 'indra-ocr') return invoke<string>('ocr_indra', { imagePath });
   if (engineId === 'local-llm') {
     return invoke<string>('ocr_ollama', {
       endpoint: (cfg.endpoint as string) || plugin.defaultBaseUrl,

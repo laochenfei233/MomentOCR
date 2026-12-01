@@ -24,14 +24,27 @@ fn tail(text: &str, limit: usize) -> String {
 /// stdout 只认以 `{` 开头的行：引擎的日志/告警走的是 stderr，但万一混进 stdout
 /// 也不会被当成识别结果。stderr 用独立线程读干净——管道写满会把子进程卡死，
 /// 出错时这段内容还是唯一的线索。
-pub fn run_script(app: &AppHandle, script_name: &str, image_path: &str) -> Result<String> {
-    let env = super::local_engine::prepare(app, super::local_engine::Component::Ocr)?;
+pub fn run_script(
+    app: &AppHandle,
+    component: super::local_engine::Component,
+    script_name: &str,
+    image_path: &str,
+) -> Result<String> {
+    let env = super::local_engine::prepare(app, component)?;
     let script_path = env.scripts_dir.join(script_name);
 
     let mut cmd = Command::new(&env.python);
     cmd.arg(&script_path);
     cmd.arg(image_path);
     cmd.current_dir(&env.scripts_dir);
+    // 脚本把本组件的 site 插到 sys.path 最前，优先用自己那份依赖
+    cmd.env("MOMENTOCR_SITE", &env.site);
+    if component == super::local_engine::Component::Indra {
+        cmd.env(
+            "INDRA_OCR_MODEL_DIR",
+            env.site.join(super::local_engine::INDRA_MODELS_DIR),
+        );
+    }
     // 只用私有 site，不读用户的 site-packages
     cmd.env("PYTHONNOUSERSITE", "1");
     // 结果由 Rust 侧按 UTF-8 逐行解析，固定编码避免被本地代码页改写

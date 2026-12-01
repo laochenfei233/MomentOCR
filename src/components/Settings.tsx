@@ -33,6 +33,8 @@ interface ComponentsStatus {
   runtime_installed: boolean;
   runtime_download_mb: number;
   ocr: ComponentStatus;
+  /** Indra 识别引擎（独立 site，与 RapidOCR 互不影响） */
+  indra: ComponentStatus;
   translate: ComponentStatus;
   /** -local-inference 变体把 llama.cpp 打进了安装包，推理器无需下载 */
   translate_runtime_bundled: boolean;
@@ -147,7 +149,7 @@ function Settings({ shortcutIssues = {}, autostartIssue = null }: {
     }
   };
 
-  const installComponent = async (id: 'ocr' | 'translate', quant?: string) => {
+  const installComponent = async (id: 'ocr' | 'indra' | 'translate', quant?: string) => {
     setEngineBusy(id);
     setEngineMsg((m) => ({ ...m, [id]: null }));
     setEngineProgress({ stage: 'python', percent: 0, detail: '正在准备下载…' });
@@ -163,7 +165,7 @@ function Settings({ shortcutIssues = {}, autostartIssue = null }: {
     }
   };
 
-  const removeComponent = async (id: 'ocr' | 'translate', label: string) => {
+  const removeComponent = async (id: 'ocr' | 'indra' | 'translate', label: string) => {
     if (!window.confirm(`移除${label}？需要时再重新下载。`)) return;
     setEngineBusy(id);
     setEngineMsg((m) => ({ ...m, [id]: null }));
@@ -340,6 +342,23 @@ function Settings({ shortcutIssues = {}, autostartIssue = null }: {
                 <p style={{ fontSize: 11, color: '#FF9500', marginTop: 8, lineHeight: 1.6 }}>
                   ⚠ PaddleOCR 不随应用下载（paddlepaddle 就要 290 MB 以上），本地识别请用 RapidOCR
                 </p>
+              )}
+              {activeOcrPlugin === 'indra-ocr' && (
+                <LocalComponentPanel
+                  id="indra"
+                  title="Indra 识别引擎"
+                  description="Datalab Indra（ONNX Runtime，CPU 本地识别，支持中英等 80+ 语言）。模型权重使用修改版 OpenRAIL-M 许可：个人与研究免费，商用需自行确认许可。"
+                  status={components?.indra ?? null}
+                  bundled={false}
+                  runtimeInstalled={components?.runtime_installed ?? false}
+                  runtimeDownloadMb={components?.runtime_download_mb ?? 12}
+                  busy={engineBusy === 'indra'}
+                  progress={engineBusy === 'indra' ? engineProgress : null}
+                  msg={engineMsg.indra ?? null}
+                  onInstall={() => installComponent('indra')}
+                  onRemove={() => removeComponent('indra', 'Indra 识别引擎')}
+                  onRefresh={refreshComponents}
+                />
               )}
               {activeOcrPlugin === 'openai-vision' && (
                 <PluginApiKeyConfig pluginId="openai-vision" listProvider="openai" defaultBaseUrl="https://api.openai.com/v1" fields={[
@@ -820,7 +839,7 @@ function PluginApiKeyConfig({ pluginId, fields, listProvider, defaultBaseUrl, en
 }
 
 function LocalComponentPanel({ id, title, description, status, bundled, runtimeInstalled, runtimeDownloadMb, busy, progress, msg, onInstall, onRemove, onRefresh }: {
-  id: 'ocr' | 'screenshot';
+  id: 'ocr' | 'indra' | 'screenshot';
   title: string;
   description: string;
   status: ComponentStatus | null;

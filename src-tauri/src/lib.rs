@@ -244,7 +244,12 @@ fn save_temp_files(app: tauri::AppHandle, file_names: Vec<String>, file_data: Ve
 async fn ocr_paddleocr(app: tauri::AppHandle, image_path: String) -> Result<String, String> {
     ensure_image_readable(&app, &image_path)?;
     let r = tokio::task::spawn_blocking(move || {
-        recognizer::run_script(&app, "paddleocr_recognize.py", &image_path)
+        recognizer::run_script(
+            &app,
+            local_engine::Component::Ocr,
+            "paddleocr_recognize.py",
+            &image_path,
+        )
     }).await;
     match r { Ok(Ok(t)) => Ok(t), Ok(Err(e)) => Err(e.to_string()), Err(e) => Err(e.to_string()) }
 }
@@ -255,12 +260,18 @@ fn get_local_components_status(app: tauri::AppHandle) -> local_engine::Status {
     local_engine::status(&app)
 }
 
+/// 组件安装/移除会写共享运行时；同一时间只允许一个，避免同时解压或改 pth
+static COMPONENT_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[tauri::command]
 async fn install_local_component(
     app: tauri::AppHandle,
     component: String,
     quant: Option<String>,
 ) -> Result<String, String> {
+    let Ok(_guard) = COMPONENT_LOCK.try_lock() else {
+        return Err("另一个组件正在安装或移除，请稍后再试".to_string());
+    };
     // 本地翻译不走 Python 运行时，装配线完全独立
     if component == "translate" {
         return translate_engine::install(&app, quant.as_deref())
@@ -276,6 +287,9 @@ async fn install_local_component(
 
 #[tauri::command]
 fn remove_local_component(app: tauri::AppHandle, component: String) -> Result<String, String> {
+    let Ok(_guard) = COMPONENT_LOCK.try_lock() else {
+        return Err("另一个组件正在安装或移除，请稍后再试".to_string());
+    };
     if component == "translate" {
         return translate_engine::remove(&app).map_err(|e| e.to_string());
     }
@@ -301,7 +315,26 @@ fn remove_local_component(app: tauri::AppHandle, component: String) -> Result<St
 async fn ocr_rapidocr(app: tauri::AppHandle, image_path: String) -> Result<String, String> {
     ensure_image_readable(&app, &image_path)?;
     let r = tokio::task::spawn_blocking(move || {
-        recognizer::run_script(&app, "rapidocr_recognize.py", &image_path)
+        recognizer::run_script(
+            &app,
+            local_engine::Component::Ocr,
+            "rapidocr_recognize.py",
+            &image_path,
+        )
+    }).await;
+    match r { Ok(Ok(t)) => Ok(t), Ok(Err(e)) => Err(e.to_string()), Err(e) => Err(e.to_string()) }
+}
+
+#[tauri::command]
+async fn ocr_indra(app: tauri::AppHandle, image_path: String) -> Result<String, String> {
+    ensure_image_readable(&app, &image_path)?;
+    let r = tokio::task::spawn_blocking(move || {
+        recognizer::run_script(
+            &app,
+            local_engine::Component::Indra,
+            "indra_recognize.py",
+            &image_path,
+        )
     }).await;
     match r { Ok(Ok(t)) => Ok(t), Ok(Err(e)) => Err(e.to_string()), Err(e) => Err(e.to_string()) }
 }
@@ -1562,7 +1595,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             select_image_files, save_temp_files,
-            ocr_paddleocr, ocr_rapidocr, get_local_components_status, install_local_component, remove_local_component,
+            ocr_paddleocr, ocr_rapidocr, ocr_indra, get_local_components_status, install_local_component, remove_local_component,
             ocr_openai, ocr_ollama, translate_google, translate_custom, translate_claude, translate_hymt,
             ocr_custom_vision, ocr_claude, list_models, set_autostart, get_autostart, clear_temp_cache,
             register_shortcuts, set_tray_behavior, set_dock_hidden,
