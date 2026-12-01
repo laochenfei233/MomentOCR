@@ -6,6 +6,7 @@ commands.allow = [
   "snipaste_get_pin_image",
   "snipaste_pin_close",
   "snipaste_pin_resize",
+  "snipaste_pin_resize_centered",
   "snipaste_pin_set_always_on_top",
   "snipaste_pin_start_drag",
   "snipaste_save_screenshot",

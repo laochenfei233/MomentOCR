@@ -498,13 +498,6 @@ input:focus-visible, select:focus-visible, textarea:focus-visible {
   box-shadow: 0 1px 2px rgba(0, 0, 0, 0.28);
   pointer-events: none;
 }
-.sn-handle::after {
-  /* 角/边手柄的命中区比视觉大一圈，避免 1px 精准瞄准 */
-  content: '';
-  position: absolute;
-  inset: -6px;
-}
-
 /* 覆盖层小标签（尺寸/坐标/提示） */
 .sn-tag {
   position: absolute;
@@ -548,6 +541,4 @@ input:focus-visible, select:focus-visible, textarea:focus-visible {
   font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif;
 }
 
-/* 贴图右键菜单触发区不需要文字选择 */
 .sn-pin-root { cursor: grab; }
-.sn-pin-root[data-dragging="true"] { cursor: grabbing; }

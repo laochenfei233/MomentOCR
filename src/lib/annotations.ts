@@ -169,25 +169,6 @@ function drawHighlighter(ctx: CanvasRenderingContext2D, annotation: Annotation) 
   ctx.restore();
 }
 
-// 模糊（像素化；注意 getImageData 不受变换影响，需设备像素坐标）
-export function drawBlur(ctx: CanvasRenderingContext2D, annotation: Annotation) {
-  if (annotation.width === undefined || annotation.height === undefined) return;
-  const w = Math.max(1, Math.round(annotation.width));
-  const h = Math.max(1, Math.round(annotation.height));
-  const imageData = ctx.getImageData(Math.round(annotation.x), Math.round(annotation.y), w, h);
-  const pixelSize = 8;
-  for (let y = 0; y < h; y += pixelSize) {
-    for (let x = 0; x < w; x += pixelSize) {
-      const i = (y * w + x) * 4;
-      const r = imageData.data[i];
-      const g = imageData.data[i + 1];
-      const b = imageData.data[i + 2];
-      ctx.fillStyle = `rgb(${r},${g},${b})`;
-      ctx.fillRect(annotation.x + x, annotation.y + y, pixelSize, pixelSize);
-    }
-  }
-}
-
 // 检查点是否在标注内（从后向前，后绘制的在上面）
 export function hitTestAnnotation(annotations: Annotation[], x: number, y: number): Annotation | null {
   for (let i = annotations.length - 1; i >= 0; i--) {

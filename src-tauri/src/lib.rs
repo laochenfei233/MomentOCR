@@ -715,6 +715,25 @@ fn set_main_window_cloaked(app: &tauri::AppHandle, cloaked: bool) {
     }
 }
 
+/// 让贴图内容（而不是窗口外框）与选区矩形对齐。
+/// 无装饰可缩放窗口在 Windows 上有隐形边框，且系统最小窗口宽度可能把窗口撑得
+/// 比内容大；图片在窗口里居中，因此按「实际 client 尺寸 - 内容尺寸」的一半回退原点。
+#[cfg(windows)]
+fn align_pin_content(win: &tauri::WebviewWindow, px: f64, py: f64, pw: u32, ph: u32) {
+    use tauri::{PhysicalPosition, Position};
+    let (Ok(outer), Ok(inner), Ok(size)) = (win.outer_position(), win.inner_position(), win.inner_size()) else {
+        return;
+    };
+    let dx = (px.round() as i32 - (size.width as i32 - pw as i32) / 2) - inner.x;
+    let dy = (py.round() as i32 - (size.height as i32 - ph as i32) / 2) - inner.y;
+    if dx != 0 || dy != 0 {
+        let _ = win.set_position(Position::Physical(PhysicalPosition::new(
+            outer.x + dx,
+            outer.y + dy,
+        )));
+    }
+}
+
 /// 无装饰窗口落位 + 定尺寸。顺序按平台反着来：
 /// - macOS：AppKit 的 setContentSize 以左下角为锚点，先定位再放大，窗口会向上长到屏幕外；
 /// - Windows：先定位会触发 WM_DPICHANGED 让系统按目标屏 DPI 缩放窗口，尺寸必须最后落。
@@ -1154,8 +1173,12 @@ fn finish_instant_ocr(app: &tauri::AppHandle, rect: (f64, f64, f64, f64)) -> Res
     Ok(())
 }
 
+// async：命令体里的抓屏与「必要时建覆盖层窗口」都是阻塞调用。
+// 同步命令跑在主线程，从主线程调 WebviewWindowBuilder::build() 会自锁死
+// （启动后 4s 的预创建任务还没建完时，第一下热键正好撞上——表现是应用假死）。
+// 放异步运行时执行，建窗请求交给空闲的主线程处理。
 #[tauri::command]
-fn start_snipaste(app: tauri::AppHandle, mode: Option<String>) -> Result<(), String> {
+async fn start_snipaste(app: tauri::AppHandle, mode: Option<String>) -> Result<(), String> {
     let mode = match mode.as_deref() {
         Some("instant") => SnipasteMode::Instant,
         Some("long") => SnipasteMode::Long,
@@ -1170,9 +1193,9 @@ fn start_snipaste(app: tauri::AppHandle, mode: Option<String>) -> Result<(), Str
     Ok(())
 }
 
-/// 兼容既有前端入口：长截图独立命令
+/// 兼容既有前端入口：长截图独立命令（同 start_snipaste，必须 async）
 #[tauri::command]
-fn start_long_screenshot(app: tauri::AppHandle) -> Result<(), String> {
+async fn start_long_screenshot(app: tauri::AppHandle) -> Result<(), String> {
     if let Err(e) = start_overlay_session(&app, SnipasteMode::Long) {
         let _ = app.emit("snipaste-error", e.clone());
         return Err(e);
@@ -1441,7 +1464,9 @@ async fn snipaste_create_pin(
         .decorations(false)
         // 透明窗口：贴图降低不透明度/旋转留角时能透出桌面（否则露出窗口底色）
         .transparent(true)
-        // resizable(false) 与无装饰组合下 tao/WebView2 的 set_size 会原生崩溃，保持默认可改尺寸
+        // resizable(false) 与无装饰组合下 tao/WebView2 的 set_size 会原生崩溃，保持默认可改尺寸；
+        // 只兜一个下限，避免拖边缘把贴图缩成几个像素
+        .min_inner_size(40.0, 40.0)
         .always_on_top(true)
         // 保留系统投影：无装饰窗口没有标题栏，投影是「浮在桌面上」最直接的视觉线索
         .shadow(true)
@@ -1455,22 +1480,24 @@ async fn snipaste_create_pin(
         let _ = win.close();
         return Err(e.to_string());
     }
-    // 无装饰但可缩放的窗口在 Windows 上带一圈隐形边框：outer 比 client 大
-    // （实测左边框 11px）。按 client 原点反推一次，贴图内容才和选区像素对齐。
-    if let (Ok(outer), Ok(inner)) = (win.outer_position(), win.inner_position()) {
-        let dx = inner.x - outer.x;
-        let dy = inner.y - outer.y;
-        if dx != 0 || dy != 0 {
-            let _ = win.set_position(tauri::Position::Physical(tauri::PhysicalPosition::new(
-                px as i32 - dx,
-                py as i32 - dy,
-            )));
-        }
-    }
     if let Err(e) = win.show() {
         eprintln!("[create_pin] show failed: {e}");
         let _ = win.close();
         return Err(e.to_string());
+    }
+    // 贴图内容对齐：无装饰可缩放窗口在 Windows 上有隐形边框（client 比 outer 内缩），
+    // 系统最小窗口宽度还会把窗口撑得比内容大（150% 下 100 物理宽会变成 177）。
+    // 图片在窗口里居中，所以目标 client 原点 = 选区原点 - (实际窗口 - 内容) / 2。
+    #[cfg(windows)]
+    {
+        align_pin_content(&win, px, py, pw, ph);
+        // 最小尺寸/DPI 的最终生效发生在 show 之后的一两帧里，再补一次对齐
+        let delayed = win.clone();
+        let (tx, ty, tw, th) = (px, py, pw, ph);
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+            align_pin_content(&delayed, tx, ty, tw, th);
+        });
     }
     // show 之后再压一次 topmost：混合 DPI 多屏下创建阶段的置顶标志偶尔会被
     // 系统按目标屏重建窗口样式时丢掉（用户报「贴图不置顶」的直接兜底）
@@ -1522,6 +1549,8 @@ fn snipaste_set_pin_visible(
             // hide/show 周期后 Windows 不保留原位置，按状态表恢复
             use tauri::{PhysicalPosition, Position};
             let _ = win.set_position(Position::Physical(PhysicalPosition::new(pin.x as i32, pin.y as i32)));
+            // 恢复显示时重压一次置顶，别依赖系统一定保留 WS_EX_TOPMOST
+            let _ = win.set_always_on_top(true);
         } else {
             win.hide().map_err(|e| e.to_string())?;
         }
@@ -1559,6 +1588,26 @@ fn snipaste_pin_close(window: tauri::Window) -> Result<(), String> {
 #[tauri::command]
 fn snipaste_pin_start_drag(window: tauri::Window) -> Result<(), String> {
     window.start_dragging().map_err(|e| e.to_string())
+}
+
+/// 贴图以中心为锚缩放：窗口尺寸变多少，位置就挪一半，视觉上中心不动
+#[tauri::command]
+fn snipaste_pin_resize_centered(
+    window: tauri::WebviewWindow,
+    width: u32,
+    height: u32,
+) -> Result<(), String> {
+    use tauri::{PhysicalPosition, PhysicalSize, Position, Size};
+    let pos = window.outer_position().map_err(|e| e.to_string())?;
+    let size = window.inner_size().map_err(|e| e.to_string())?;
+    let dx = (width as i32 - size.width as i32) / 2;
+    let dy = (height as i32 - size.height as i32) / 2;
+    window
+        .set_size(Size::Physical(PhysicalSize::new(width.max(40), height.max(40))))
+        .map_err(|e| e.to_string())?;
+    window
+        .set_position(Position::Physical(PhysicalPosition::new(pos.x - dx, pos.y - dy)))
+        .map_err(|e| e.to_string())
 }
 
 /// 贴图置顶开关（仅自身）。右键菜单可临时取消置顶，再打开时重新压到最上层。
@@ -1648,7 +1697,7 @@ pub fn run() {
             snipaste_copy_to_clipboard, snipaste_get_screenshot_base64,
             snipaste_create_pin, snipaste_finish, snipaste_finish_pin, snipaste_get_pin_image,
             snipaste_list_pins, snipaste_set_pin_visible, snipaste_close_pin,
-            snipaste_pin_resize, snipaste_pin_close, snipaste_pin_start_drag,
+            snipaste_pin_resize, snipaste_pin_resize_centered, snipaste_pin_close, snipaste_pin_start_drag,
             snipaste_pin_set_always_on_top,
             snipaste_toggle_mouse_through, snipaste_detect_window, snipaste_history_step,
             snipaste_get_monitor_display_base64, snipaste_get_monitors, snipaste_select_event,

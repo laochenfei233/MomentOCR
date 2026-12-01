@@ -42,6 +42,9 @@ export default function PinWindow() {
   const [flipH, setFlipH] = useState(false);
   const [flipV, setFlipV] = useState(false);
   const [menu, setMenu] = useState<{ x: number; y: number } | null>(null);
+  // 菜单比贴图大时窗口会被临时撑开；记录 (扩容宽, 扩容高)（CSS），
+  // 图片按一半补偿保持原位，content 尺寸不动，导出也不会被撑大的窗口污染
+  const [expansion, setExpansion] = useState({ dw: 0, dh: 0 });
   const [topmost, setTopmost] = useState(true);
   const [through, setThrough] = useState(false);
   const [annotating, setAnnotating] = useState(false);
@@ -65,7 +68,11 @@ export default function PinWindow() {
   const annotatingRef = useRef(false);
   const pickingRef = useRef(false);
   const turnsRef = useRef(0);
-  const expandedRef = useRef<{ w: number; h: number } | null>(null);
+  const expandedRef = useRef<{ w: number; h: number; content: { w: number; h: number } } | null>(null);
+  const expansionRef = useRef({ dw: 0, dh: 0 });
+  // 菜单缩回窗口时 resize 事件会把 content 改成窗口尺寸（小贴图被系统最小宽度撑过，
+  // 两者并不相等）；这一小段时间内忽略 resize 回调，content 用撑开前保存的值还原。
+  const restoreGuardUntilRef = useRef(0);
   annotatingRef.current = annotating;
   pickingRef.current = picking;
   turnsRef.current = quarterTurns;
@@ -97,6 +104,10 @@ export default function PinWindow() {
   useEffect(() => {
     let un: (() => void) | undefined;
     void win.onResized(({ payload }) => {
+      // 菜单撑开的临时尺寸不是用户意图，不能拿它改 content（否则图片会被拉伸、
+      // 复制/另存为会导出撑大后的图）
+      if (expansionRef.current.dw !== 0 || expansionRef.current.dh !== 0) return;
+      if (Date.now() < restoreGuardUntilRef.current) return;
       const odd = turnsRef.current % 2 === 1;
       const next = odd
         ? { w: payload.height, h: payload.width }
@@ -144,43 +155,59 @@ export default function PinWindow() {
     }
   }, [quarterTurns, content]);
 
-  // 滚轮缩放：直接改窗口尺寸（Snipaste 是贴图整体缩放，不是画布里缩放内容）
+  // 滚轮缩放：改窗口尺寸并保持中心不动（Snipaste 是整张贴图缩放，不缩画布内容）
   const zoom = useCallback(async (factor: number) => {
-    const w = Math.max(40, Math.min(8000, Math.round(window.innerWidth * factor * dpr)));
-    const h = Math.max(40, Math.min(8000, Math.round(window.innerHeight * factor * dpr)));
+    // 系统有最小窗口尺寸（约 120 逻辑宽），比它更小的请求会被 Windows 直接抬到下限，
+    // 前端先夹住，避免缩小时图片被系统反手撑大
+    const w = Math.max(Math.round(120 * dpr), Math.min(8000, Math.round(content.w * factor)));
+    const h = Math.max(Math.round(40 * dpr), Math.min(8000, Math.round(content.h * factor)));
     try {
-      await invoke('snipaste_pin_resize', { width: w, height: h });
+      await invoke('snipaste_pin_resize_centered', { width: w, height: h });
     } catch (err) {
       console.error('zoom failed:', err);
     }
-  }, [dpr]);
+  }, [content, dpr]);
 
   // ---- 右键菜单 ----
   const openMenu = useCallback(async (x: number, y: number) => {
-    // 菜单固定 208 宽、约 300 高；贴图比菜单还小时临时把窗口撑开，
-    // 关掉菜单再恢复原尺寸（HTML 菜单不能超出窗口，Snipaste 的原生弹窗才行）
+    // HTML 菜单不能超出窗口：贴图比菜单小时临时把窗口撑开，关闭后恢复。
+    // 撑开期间 content 不变、图片按一半位移补偿，视觉上贴图原地不动。
     const needW = MENU_W + 12;
-    const needH = 320;
+    const needH = 300;
     const innerW = window.innerWidth;
     const innerH = window.innerHeight;
-    if (innerW < needW || innerH < needH) {
-      expandedRef.current = { w: Math.round(innerW * dpr), h: Math.round(innerH * dpr) };
+    const dw = Math.max(0, needW - innerW);
+    const dh = Math.max(0, needH - innerH);
+    if (dw > 0 || dh > 0) {
+      expandedRef.current = {
+        w: Math.round(innerW * dpr),
+        h: Math.round(innerH * dpr),
+        content: { ...content },
+      };
+      expansionRef.current = { dw, dh };
+      setExpansion({ dw, dh });
       await invoke('snipaste_pin_resize', {
-        width: Math.max(Math.round(needW * dpr), Math.round(innerW * dpr)),
-        height: Math.max(Math.round(needH * dpr), Math.round(innerH * dpr)),
+        width: Math.round((innerW + dw) * dpr),
+        height: Math.round((innerH + dh) * dpr),
       }).catch(() => {});
     }
+    const targetW = innerW + dw;
+    const targetH = innerH + dh;
     setMenu({
-      x: Math.max(6, Math.min(x, window.innerWidth - MENU_W - 6)),
-      y: Math.max(6, Math.min(y, window.innerHeight - needH)),
+      x: Math.max(6, Math.min(x, targetW - MENU_W - 6)),
+      y: Math.max(6, Math.min(y, targetH - needH)),
     });
-  }, [dpr]);
+  }, [dpr, content]);
 
   const closeMenuAndRestore = useCallback(async () => {
     setMenu(null);
     const prev = expandedRef.current;
     expandedRef.current = null;
+    expansionRef.current = { dw: 0, dh: 0 };
+    setExpansion({ dw: 0, dh: 0 });
     if (prev) {
+      restoreGuardUntilRef.current = Date.now() + 400;
+      setContent(prev.content);
       await invoke('snipaste_pin_resize', { width: prev.w, height: prev.h }).catch(() => {});
     }
   }, []);
@@ -286,7 +313,7 @@ export default function PinWindow() {
         }
         return;
       }
-      if (e.altKey) return; // Alt 系列由取色监听 / 全局 Alt+P 处理
+      if (e.altKey) return; // Alt 组合键交给全局 Alt+P，窗口内不响应
       if (annotating && e.key === ' ') {
         e.preventDefault();
         exitModes();
@@ -500,7 +527,7 @@ export default function PinWindow() {
           top: '50%',
           width: imgW,
           height: imgH,
-          transform: `translate(-50%, -50%) rotate(${quarterTurns * 90}deg) scaleX(${flipH ? -1 : 1}) scaleY(${flipV ? -1 : 1})`,
+          transform: `translate(-50%, -50%) translate(${-expansion.dw / 2}px, ${-expansion.dh / 2}px) rotate(${quarterTurns * 90}deg) scaleX(${flipH ? -1 : 1}) scaleY(${flipV ? -1 : 1})`,
           transformOrigin: 'center',
           opacity,
           pointerEvents: 'none',
@@ -619,10 +646,10 @@ export default function PinWindow() {
             <IconCopy size={14} /> 复制图片
           </button>
           <button className="sn-menu-item" onClick={() => { void closeMenuAndRestore(); void saveImage(); }}>
-            <IconSave size={14} /> 另存为…
+            <IconSave size={14} /> 保存到桌面
           </button>
           <div className="sn-menu-sep" />
-          <button className="sn-menu-item" onClick={() => { void toggleTopmost(); }}>
+          <button className="sn-menu-item" data-checked={topmost} onClick={() => { void toggleTopmost(); }}>
             <span className="sn-menu-check">{topmost && <IconCheck size={13} />}</span> 始终置顶
           </button>
           <div className="sn-menu-item" style={{ cursor: 'default' }}>

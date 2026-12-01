@@ -1,6 +1,6 @@
 ---
 feature: snipaste-ux
-status: in-progress
+status: delivered
 updated: 2026-12-01
 branch: feat/snipaste-ux
 ---
@@ -11,9 +11,9 @@ branch: feat/snipaste-ux
 
 **What was built** — 截图覆盖层与贴图窗口按 Snipaste 交互重做：玻璃工具栏（自动避让边缘）、选区拖动/八向缩放/方向键微调、十字准线+坐标+常驻放大镜、内联文字、工具热键与撤销重做、真实采样画面的马赛克/模糊；贴图窗口加细描边与系统投影、透明窗口、右键菜单（复制/另存为/置顶/透明度/标注/取色/穿透/关闭）、原生边缘缩放、滚轮缩放、双击关闭，贴图后覆盖层立即收起。
 
-**Verification** — npm run build / tsc 通过；cargo test 24 passed 3 ignored；cargo clippy 无警告；真机 CDP+SendInput 冒烟：工具栏贴左边界时 left=8（不再出屏）、选区拖动 200→350 物理像素、SE 手柄缩放 1200×800→1350×899、方向键 +1px、文字内联输入提交后画布 557 像素、撤销 557→0 / 重做 0→581、马赛克采样出 41 种颜色、贴图 client 原点对齐选区（400,300）、WS_EX_TOPMOST 创建/显示/隐藏后均为真、置顶开关翻转、透明度 0.6 透出桌面、Alt+P 撤穿透徽标且拖动恢复、SE 边原生缩放 +80×60、双击关闭、贴图后主窗口保持隐藏。
+**Verification** — npm run build / tsc 通过；cargo test 24 passed 3 ignored；cargo clippy 无警告；真机 CDP+SendInput 冒烟：工具栏贴左边界时 left=8（不再出屏）、选区拖动 200→350 物理像素、SE 手柄缩放 1200×800→1350×899、方向键 +1px、文字内联输入提交后画布 557 像素、撤销 557→0、重做 0→557、马赛克采样出 41 种颜色、贴图 client 原点对齐选区（400,300）、WS_EX_TOPMOST 创建/显示/隐藏后均为真、置顶开关翻转、透明度 0.6 透出桌面、Alt+P 撤穿透徽标且拖动恢复、SE 边原生缩放 +80×60、双击关闭、贴图后主窗口保持隐藏；评审后补测：贴边移动不缩尺寸、W 边缩放固定右边界、Shift+← 缩小、小贴图菜单撑开后图片不位移且导图为原始尺寸、滚轮缩放中心不动、置顶勾选可见。
 
-**Journey log** — ①贴图窗口 `getCurrentWindow()` 每次渲染返回新对象又进了 effect 依赖，形成 ~900 次/秒的无限渲染循环（旧版即有），改为 ref 稳定引用并让 resize 去重；②单独按 Alt 会切进取色模式，导致 Alt+P 解除穿透的第一次 Alt keydown 把贴图卡在取色态拖不动，改为仅在「无组合键的 Alt 松开」时切换，最终直接从贴图移除 Alt 快捷入口；③无装饰可缩放窗口有 11px 隐形边框，贴图按 outer 落位会整体偏移，改为按 client 原点反推；④文字工具 mousedown 后浏览器默认取焦会把刚挂载的 textarea 立刻 blur，需 preventDefault。
+**Journey log** — ①贴图窗口 `getCurrentWindow()` 每次渲染返回新对象又进了 effect 依赖，形成 ~900 次/秒的无限渲染循环（旧版即有），改为 ref 稳定引用并让 resize 去重；②单独按 Alt 会切进取色模式，导致 Alt+P 解除穿透的第一次 Alt keydown 把贴图卡在取色态拖不动，改为仅在「无组合键的 Alt 松开」时切换，最终直接从贴图移除 Alt 快捷入口；③无装饰可缩放窗口有 11px 隐形边框，贴图按 outer 落位会整体偏移，改为按 client 原点反推；④文字工具 mousedown 后浏览器默认取焦会把刚挂载的 textarea 立刻 blur，需 preventDefault；⑤`start_snipaste` 原本是同步命令（主线程），与启动 4s 后的覆盖层预创建撞车时会从主线程调 `build()` 自锁死（表现为启动后第一次按热键假死），改 async 后由空闲的主线程处理建窗；⑥小贴图受系统最小窗口宽度限制（150% 下 100 物理宽 → 177），显示后按 client 与内容的差值二次对齐，内容才和选区重合；菜单撑开窗口期间冻结 content、图片按一半位移补偿，导出保持原尺寸。
 
 ## [S1] Problem
 
@@ -63,9 +63,9 @@ branch: feat/snipaste-ux
 - Rust 建窗：保持 `decorations(false)`、`always_on_top(true)`、`skip_taskbar(true)`，**开启原生投影**（去掉 `.shadow(false)`）；`show()` 后再 `set_always_on_top(true)` 兜底。
 - 外观：图片铺满窗口，`box-shadow: inset 0 0 0 1px rgba(0,0,0,.14)` 发丝描边；不显示任何常驻控件。
 - 拖动：左键按住图片任意位置移动（保留现有 `start_dragging`）。
-- 缩放：窗口八边 6px 命中区 + 对应光标；拖动时按对边锚定同时改位置与尺寸（最小 40×40 物理）。轮滚按 ±8% 缩放窗口（以窗口中心为锚），Ctrl+轮滚改不透明度（保留）。
+- 缩放：窗口八边 6px 命中区 + 对应光标；拖动走原生 resize（对边锚定），窗口设 40×40 逻辑下限。轮滚按 ±8% 缩放窗口并**以窗口中心为锚**（`snipaste_pin_resize_centered`），Ctrl+轮滚改不透明度（保留）。
 - 双击图片关闭贴图（由「隐藏」改为真的关闭，对齐 Snipaste）。
-- 右键菜单（玻璃浮层，夹在窗口内）：复制图片 / 另存为 / 置顶（勾选）/ 不透明度 100·80·60·40% / 标注 / 取色 / 鼠标穿透 / 关闭。
+- 右键菜单（玻璃浮层，夹在窗口内）：复制图片 / 保存到桌面（应用无文件对话框，与其它保存入口一致）/ 置顶（勾选可见）/ 不透明度 100·80·60·40% / 标注 / 取色 / 鼠标穿透 / 关闭。菜单比贴图大时临时撑开窗口，图片按一半位移补偿原地不动、content 尺寸不变，导出不受影响。
 - 开启鼠标穿透时左上角显示「穿透中 · Alt+P 恢复」小徽标（窗口仍渲染，只是收不到输入）。
 - 移除原 hover 工具栏（操作全部进右键菜单 + 键盘）。
 - 贴图窗口内标注沿用共享绘制引擎，文字同样改用内联编辑器。
@@ -83,7 +83,7 @@ branch: feat/snipaste-ux
 
 ### S2.9 Rust 命令与 ACL
 
-- 新增自目标命令：`snipaste_pin_set_always_on_top(window, enabled)`、`snipaste_pin_bounds(window)`、`snipaste_pin_set_bounds(window, x, y, w, h)`、`snipaste_finish_pin(app)`。
+- 新增自目标命令：`snipaste_pin_set_always_on_top(window, enabled)`、`snipaste_pin_resize_centered(window, w, h)`、`snipaste_finish_pin(app)`；显示恢复时重压 topmost。
 - `pin-commands` 增加：上述命令 + `snipaste_copy_to_clipboard`、`snipaste_save_screenshot`。
 - 贴图命令仍只允许操作自身（沿用 `ensure_pin_target_allowed` 的窗口自验证）。
 
@@ -101,15 +101,16 @@ branch: feat/snipaste-ux
 - [x] T5: 贴图窗口重构：右键菜单 / 缩放 / 双击关闭 / 穿透徽标 / 描边 (depends: T1, T2, T3)
 - [x] T6: 贴图后收起覆盖层（前端接入 snipaste_finish_pin）(depends: T1, T4)
 - [x] T7: 验证（tsc+vite、cargo test/clippy、CDP 真机冒烟）与 changelog 片段 (depends: T4, T5, T6)
+- [x] T8: 评审修复（选区夹取/菜单撑开/勾选/放大镜 RGB/取色放大镜/中心锚定缩放/最小尺寸/Windows-only 落位补偿）(depends: T7)
 
 ## [S4] Acceptance
 
-- [ ] 任意选区（含贴左/贴边）工具栏完整可见，不越界；无原生 select/range、无重复「识别」、无 `prompt()`。
-- [ ] 框选后可用鼠标移动/八向缩放选区，方向键可微调，尺寸标签实时更新。
-- [ ] 空闲与框选时可见十字准线、光标坐标、常驻放大镜（HEX/RGB）。
-- [ ] P/L/A/R/T/H/M/B 切换工具；Ctrl+Z/Ctrl+Shift+Z 撤销重做可用。
-- [ ] 文字标注在画布内联输入，Enter 提交、Esc 取消。
-- [ ] 贴图窗口：可拖动、可八边缩放、双击关闭；右键菜单包含复制/另存为/置顶/透明度/标注/取色/穿透/关闭。
-- [ ] 贴图窗口 `WS_EX_TOPMOST` 在创建、显示、隐藏后恢复三种情况下均为真（Win32 实测）。
-- [ ] 贴图成功后覆盖层立即收起，贴图单独浮在桌面。
-- [ ] `npm run build`、`cargo test`、`cargo clippy` 全绿；CDP 真机冒烟覆盖选区操作与贴图菜单。
+- [x] 任意选区（含贴左/贴边）工具栏完整可见，不越界；无原生 select/range、无重复「识别」、无 `prompt()`。
+- [x] 框选后可用鼠标移动/八向缩放选区（贴边只夹被拖的那条边、移动不缩尺寸），方向键移动 1px / Shift+方向键改尺寸，尺寸标签实时更新。
+- [x] 空闲与框选时可见十字准线、光标坐标（落在工具栏上时让位）、常驻放大镜（HEX 一行 + RGB 一行）；取色模式有跟手放大镜。
+- [x] P/L/A/R/T/H/M/B 切换工具；Ctrl+Z/Ctrl+Shift+Z 撤销重做可用；有选区时 C 仍可进入取色。
+- [x] 文字标注在画布内联输入，Enter 提交、Esc 取消。
+- [x] 贴图窗口：可拖动、可八边缩放、双击关闭；右键菜单包含复制/保存到桌面/置顶/透明度/标注/取色/穿透/关闭，置顶勾选可见。
+- [x] 贴图窗口 `WS_EX_TOPMOST` 在创建、显示、隐藏后恢复三种情况下均为真（Win32 实测）。
+- [x] 贴图成功后覆盖层立即收起，贴图单独浮在桌面。
+- [x] `npm run build`、`cargo test`、`cargo clippy` 全绿；CDP 真机冒烟覆盖选区操作与贴图菜单。

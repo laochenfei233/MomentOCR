@@ -27,7 +27,6 @@ export function getPixelSource(img: HTMLImageElement): { canvas: HTMLCanvasEleme
   return entry;
 }
 
-const getSource = getPixelSource;
 
 export function toHex(r: number, g: number, b: number): string {
   const h = (v: number) => v.toString(16).padStart(2, '0');
@@ -41,7 +40,7 @@ export function pickColorFromImage(
   cssY: number,
   dpr: number
 ): ColorInfo | null {
-  const { data } = getSource(img);
+  const { data } = getPixelSource(img);
   const px = Math.round(cssX * dpr);
   const py = Math.round(cssY * dpr);
   if (px < 0 || py < 0 || px >= data.width || py >= data.height) return null;
@@ -63,7 +62,7 @@ export function drawLoupe(
   const dpr = opts.dpr;
   const half = Math.floor(grid / 2);
 
-  const { data } = getSource(img);
+  const { data } = getPixelSource(img);
   const srcX = Math.round(cssX * dpr);
   const srcY = Math.round(cssY * dpr);
   const at = (sx: number, sy: number): [number, number, number] | null => {
@@ -133,7 +132,7 @@ export function drawMagnifier(
   const grid = 12;
   const zoom = 10;
   const boxW = grid * zoom;
-  const boxH = boxW + 26;
+  const boxH = boxW + 40;
   const cardW = boxW + pad * 2;
   const cardH = boxH + pad * 2;
   const bx = margin;
@@ -157,7 +156,7 @@ export function drawMagnifier(
     return;
   }
 
-  const { data } = getSource(img);
+  const { data } = getPixelSource(img);
   const half = Math.floor(grid / 2);
   const srcX = Math.round(cssX * opts.dpr);
   const srcY = Math.round(cssY * opts.dpr);
@@ -180,9 +179,9 @@ export function drawMagnifier(
   ctx.lineWidth = 1;
   ctx.strokeRect(gx + half * zoom + 0.5, gy + half * zoom + 0.5, zoom - 1, zoom - 1);
 
-  // 信息条
+  // 信息条：第一行色块 + HEX，第二行 RGB
   const info = pickColorFromImage(img, cssX, cssY, opts.dpr);
-  const infoY = gy + boxW + 13;
+  const infoY = gy + boxW + 12;
   if (info) {
     ctx.fillStyle = info.hex;
     ctx.fillRect(gx, infoY - 6, 12, 12);
@@ -192,6 +191,8 @@ export function drawMagnifier(
     ctx.font = '10px "SF Mono", Consolas, monospace';
     ctx.textBaseline = 'middle';
     ctx.fillText(info.hex, gx + 18, infoY);
+    ctx.fillStyle = 'rgba(255,255,255,0.75)';
+    ctx.fillText(`RGB ${info.r}, ${info.g}, ${info.b}`, gx, infoY + 16);
   }
   ctx.restore();
 }

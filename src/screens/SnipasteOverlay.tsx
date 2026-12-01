@@ -4,7 +4,7 @@ import { getCurrentWindow } from '@tauri-apps/api/window';
 import { emit, listen } from '@tauri-apps/api/event';
 import { useSnipasteStore, type Point, type Annotation, type AnnotationType } from '../stores/snipasteStore';
 import { drawAnnotation, hitTestAnnotation, getResizeHandles } from '../lib/annotations';
-import { pickColorFromImage, drawMagnifier } from '../lib/colorPicker';
+import { pickColorFromImage, drawMagnifier, drawLoupe } from '../lib/colorPicker';
 import InlineText from '../components/InlineText';
 import {
   IconPen, IconLine, IconArrow, IconRect, IconHighlighter, IconText, IconMosaic, IconBlur,
@@ -66,7 +66,6 @@ function initMonitor() {
     y: Number(params.get('my') ?? 0),
     scale: Number(params.get('mscale') ?? 0) || 1,
     fromUrl: params.get('mx') !== null,
-    mode: params.get('mode') ?? 'toolbar',
   };
 }
 
@@ -169,6 +168,7 @@ export default function SnipasteOverlay() {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const imgRef = useRef<HTMLImageElement>(null);
   const magnifierRef = useRef<HTMLCanvasElement>(null);
+  const loupeRef = useRef<HTMLCanvasElement>(null);
   const toolbarRef = useRef<HTMLDivElement>(null);
   const monitorRef = useRef(initMonitor());
   const monitorsRef = useRef<{ x: number; y: number; width: number; height: number }[]>([]);
@@ -258,6 +258,12 @@ export default function SnipasteOverlay() {
     setSelDrag(null);
     setPicking(false);
     setShowColorPicker(false);
+    setIsDrawing(false);
+    setDrawStart(null);
+    setDrawEnd(null);
+    setCurrentPoints([]);
+    setIsMoving(false);
+    setIsResizing(false);
     // 工具与颜色是上一轮的编辑意图，新会话从干净状态开始；
     // 否则上一轮选中的「文字」会让本轮第一次拖选变成点开输入框
     setActiveTool(null);
@@ -382,6 +388,20 @@ export default function SnipasteOverlay() {
     }
   }, [toGlobal, dpr]);
 
+  // 取色模式跟手放大镜：在独立画布上绘制，避免和标注层互相清屏
+  const drawLoupeAt = useCallback((cssX: number, cssY: number) => {
+    const canvas = loupeRef.current;
+    const img = imgRef.current;
+    if (!canvas || !img) return;
+    canvas.width = canvas.clientWidth * dpr;
+    canvas.height = canvas.clientHeight * dpr;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, canvas.clientWidth, canvas.clientHeight);
+    drawLoupe(ctx, img, cssX, cssY, { dpr, cssW: canvas.clientWidth, cssH: canvas.clientHeight });
+  }, [dpr]);
+
   const copyPickedColor = useCallback(async (cssX: number, cssY: number) => {
     const img = imgRef.current;
     if (!img) return;
@@ -460,7 +480,7 @@ export default function SnipasteOverlay() {
     const canvas = magnifierRef.current;
     if (!canvas) return;
     const cssW = 136;
-    const cssH = 162;
+    const cssH = 176;
     canvas.width = cssW * dpr;
     canvas.height = cssH * dpr;
     const ctx = canvas.getContext('2d');
@@ -593,35 +613,54 @@ export default function SnipasteOverlay() {
     reportPointer('down', e);
   }, [activeTool, selectedId, annotations, picking, copyPickedColor, reportPointer, rect, isInstant, gRect, editing]);
 
-  // 选区拖动/缩放的几何计算（全局物理坐标，夹在本屏内）
+  // 选区拖动/缩放的几何计算（全局物理坐标）。
+  // 夹取边界用「本轮会话全部显示器的并集」：跨屏选区移动时不能按单屏截断。
   const applySelDrag = useCallback((base: SelDrag['base'], mode: SelHandle, dx: number, dy: number, force: boolean) => {
+    const ms = monitorsRef.current;
+    let left = monitorRef.current.x;
+    let top = monitorRef.current.y;
+    let right = left + window.innerWidth * dpr;
+    let bottom = top + window.innerHeight * dpr;
+    if (ms.length > 0) {
+      left = Math.min(...ms.map((m) => m.x));
+      top = Math.min(...ms.map((m) => m.y));
+      right = Math.max(...ms.map((m) => m.x + m.width));
+      bottom = Math.max(...ms.map((m) => m.y + m.height));
+    }
     let { x, y, w, h } = base;
     if (mode === 'move') {
-      x += dx;
-      y += dy;
+      // 移动只夹位置，不改尺寸（否则贴边拖会把选区越拖越小）
+      x = Math.max(left, Math.min(x + dx, right - w));
+      y = Math.max(top, Math.min(y + dy, bottom - h));
     } else {
-      if (mode.includes('w')) { x += dx; w -= dx; }
-      if (mode.includes('e')) { w += dx; }
-      if (mode.includes('n')) { y += dy; h -= dy; }
-      if (mode.includes('s')) { h += dy; }
-      if (w < 0) { x += w; w = -w; }
-      if (h < 0) { y += h; h = -h; }
+      // 缩放：固定对边，只夹被拖的那条边
+      const fixedRight = base.x + base.w;
+      const fixedBottom = base.y + base.h;
+      if (mode.includes('w')) {
+        x = Math.max(left, Math.min(base.x + dx, fixedRight - 10));
+        w = fixedRight - x;
+      }
+      if (mode.includes('e')) {
+        w = Math.max(10, Math.min(base.w + dx, right - x));
+      }
+      if (mode.includes('n')) {
+        y = Math.max(top, Math.min(base.y + dy, fixedBottom - 10));
+        h = fixedBottom - y;
+      }
+      if (mode.includes('s')) {
+        h = Math.max(10, Math.min(base.h + dy, bottom - y));
+      }
     }
-    const bx = monitorRef.current.x;
-    const by = monitorRef.current.y;
-    const bw = window.innerWidth * dpr;
-    const bh = window.innerHeight * dpr;
-    x = Math.max(bx, Math.min(x, bx + bw - 10));
-    y = Math.max(by, Math.min(y, by + bh - 10));
-    w = Math.max(10, Math.min(w, bx + bw - x));
-    h = Math.max(10, Math.min(h, by + bh - y));
     adoptRect(x, y, w, h, force);
   }, [dpr, adoptRect]);
 
   const handleMouseMove = useCallback((e: React.MouseEvent) => {
     setCursor({ x: e.clientX, y: e.clientY });
 
-    if (picking) return;
+    if (picking) {
+      drawLoupeAt(e.clientX, e.clientY);
+      return;
+    }
 
     // 选区拖动/缩放
     if (selDrag) {
@@ -695,7 +734,7 @@ export default function SnipasteOverlay() {
     // 会落到光标所在的那块屏，不需要全局鼠标钩子）
     if (!isDragging) return;
     reportPointer('move', e);
-  }, [isResizing, selectedId, resizeStart, resizeHandle, annotations, isDrawing, drawStart, activeTool, isDragging, picking, detectWindowAt, selection, reportPointer, selDrag, toGlobal, applySelDrag]);
+  }, [isResizing, selectedId, resizeStart, resizeHandle, annotations, isDrawing, drawStart, activeTool, isDragging, picking, detectWindowAt, selection, reportPointer, selDrag, toGlobal, applySelDrag, drawLoupeAt]);
 
   const handleMouseUp = useCallback((e: React.MouseEvent) => {
     // 选区拖动/缩放收尾：最终矩形强制提交一次，保证广播落地
@@ -820,7 +859,7 @@ export default function SnipasteOverlay() {
       }
 
       if (e.key === 'c' || e.key === 'C') {
-        if (!mod && !activeTool && !selection) {
+        if (!mod && !activeTool) {
           setPicking(v => !v);
           setDetectRect(null);
         }
@@ -854,8 +893,10 @@ export default function SnipasteOverlay() {
         const dy = e.key === 'ArrowUp' ? -step : e.key === 'ArrowDown' ? step : 0;
         const base = { x: gRect.x, y: gRect.y, w: gRect.width, h: gRect.height };
         if (e.shiftKey) {
-          const mode: SelHandle = dy < 0 ? 'n' : dy > 0 ? 's' : dx < 0 ? 'w' : 'e';
-          applySelDrag(base, mode, dx, dy, true);
+          // 固定左上角改尺寸：右键/下键放大，左键/上键缩小
+          const w = Math.max(10, base.w + dx);
+          const h = Math.max(10, base.h + dy);
+          adoptRect(base.x, base.y, w, h, true);
         } else {
           applySelDrag(base, 'move', dx, dy, true);
         }
@@ -874,7 +915,7 @@ export default function SnipasteOverlay() {
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [activeTool, undoAnnotation, redoAnnotation, selectedId, picking, stepHistory, selection, rect, gRect, isInstant, applySelDrag, removeAnnotation, setActiveTool, escapeAction]);
+  }, [activeTool, undoAnnotation, redoAnnotation, selectedId, picking, stepHistory, selection, rect, gRect, isInstant, applySelDrag, adoptRect, removeAnnotation, setActiveTool, escapeAction]);
 
   // 双击已有文字标注 → 内联编辑
   const handleDoubleClick = useCallback((e: React.MouseEvent) => {
@@ -1049,7 +1090,11 @@ export default function SnipasteOverlay() {
 
   // 十字准线只在「可框选」的干净状态出现
   const showCrosshair = !!imageSrc && !picking && !activeTool && !editing;
-  const showMagnifier = !!imageSrc && !!cursor && !picking && !editing;
+  const showMagnifier = !!imageSrc && !!cursor && !picking && !editing && !activeTool;
+
+  const cursorOnToolbar = !!(cursor && barPos && toolbarSize.w > 0
+    && cursor.x >= barPos.left - 6 && cursor.x <= barPos.left + toolbarSize.w + 6
+    && cursor.y >= barPos.top - 6 && cursor.y <= barPos.top + toolbarSize.h + 6);
 
   const gx = cursor ? Math.round(monitorRef.current.x + cursor.x * dpr) : 0;
   const gy = cursor ? Math.round(monitorRef.current.y + cursor.y * dpr) : 0;
@@ -1068,7 +1113,11 @@ export default function SnipasteOverlay() {
       onMouseDown={handleMouseDown}
       onMouseMove={handleMouseMove}
       onMouseUp={handleMouseUp}
-      onMouseLeave={() => setCursor(null)}
+      onMouseLeave={() => {
+        setCursor(null);
+        const c = loupeRef.current?.getContext('2d');
+        c?.clearRect(0, 0, 10000, 10000);
+      }}
       onDoubleClick={handleDoubleClick}
       onContextMenu={(e) => { e.preventDefault(); escapeAction(); }}
     >
@@ -1104,6 +1153,14 @@ export default function SnipasteOverlay() {
         style={{ position: 'absolute', top: 0, left: 0, width: '100%', height: '100%', pointerEvents: 'none' }}
       />
 
+      {/* 取色跟手放大镜层 */}
+      {picking && (
+        <canvas
+          ref={loupeRef}
+          style={{ position: 'absolute', top: 0, left: 0, width: '100%', height: '100%', pointerEvents: 'none' }}
+        />
+      )}
+
       {/* 十字准线 */}
       {showCrosshair && cursor && (
         <>
@@ -1112,8 +1169,8 @@ export default function SnipasteOverlay() {
         </>
       )}
 
-      {/* 光标坐标：有选区后交给尺寸标签，避免和工具栏/标签重叠 */}
-      {showCrosshair && cursor && !rect && (
+      {/* 光标坐标：落在工具栏上时让位，避免遮挡按钮 */}
+      {showCrosshair && cursor && !cursorOnToolbar && (
         <div className="sn-tag" style={{
           left: Math.min(cursor.x + 14, window.innerWidth - 92),
           top: Math.min(cursor.y + 16, window.innerHeight - 30),
@@ -1174,7 +1231,7 @@ export default function SnipasteOverlay() {
       <canvas
         ref={magnifierRef}
         style={{
-          position: 'absolute', left: 16, bottom: 16, width: 136, height: 162,
+          position: 'absolute', left: 16, bottom: 16, width: 136, height: 176,
           pointerEvents: 'none', display: showMagnifier ? 'block' : 'none',
         }}
       />
@@ -1263,7 +1320,7 @@ export default function SnipasteOverlay() {
             {showColorPicker && (
               <div
                 className="sn-pop sn-glass"
-                style={barPos.above ? { left: 0, top: 'calc(100% + 10px)' } : { left: 0, bottom: 'calc(100% + 10px)' }}
+                style={barPos.above || barPos.top < 90 ? { left: 0, top: 'calc(100% + 10px)' } : { left: 0, bottom: 'calc(100% + 10px)' }}
                 onMouseDown={(e) => e.stopPropagation()}
               >
                 {COLORS.map((color) => (
