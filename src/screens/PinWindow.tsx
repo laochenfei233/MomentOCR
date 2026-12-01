@@ -1,4 +1,4 @@
-import { useState, useCallback, useEffect, useRef } from 'react';
+import { useState, useCallback, useEffect, useLayoutEffect, useRef } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { listen } from '@tauri-apps/api/event';
@@ -396,8 +396,6 @@ export default function PinWindow() {
   const redrawPinCanvas = useCallback(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
-    canvas.width = canvas.clientWidth * dpr;
-    canvas.height = canvas.clientHeight * dpr;
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
@@ -406,6 +404,25 @@ export default function PinWindow() {
     for (const a of annotations) drawAnnotation(ctx, a, source);
     if (draft) drawAnnotation(ctx, draft, source);
   }, [annotations, draft, dpr]);
+
+  // 画布尺寸只在进入标注模式时设一次：每次 mousemove 重设 canvas.width 会重新分配整张位图，
+  // 大贴图上画笔会明显发滞。标注期间窗口尺寸固定（进入前已 resetTransform）。
+  useLayoutEffect(() => {
+    if (!annotating) return;
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    canvas.width = canvas.clientWidth * dpr;
+    canvas.height = canvas.clientHeight * dpr;
+  }, [annotating, dpr]);
+
+  // 取色层同理：只在进入取色时分配一次
+  useLayoutEffect(() => {
+    if (!picking) return;
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    canvas.width = canvas.clientWidth * dpr;
+    canvas.height = canvas.clientHeight * dpr;
+  }, [picking, dpr]);
 
   useEffect(() => {
     if (annotating) redrawPinCanvas();
@@ -460,8 +477,6 @@ export default function PinWindow() {
     const canvas = canvasRef.current;
     const img = imgRef.current;
     if (!canvas || !img) return;
-    canvas.width = canvas.clientWidth * dpr;
-    canvas.height = canvas.clientHeight * dpr;
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
