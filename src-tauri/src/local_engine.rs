@@ -97,29 +97,49 @@ pub const PROGRESS_EVENT: &str = "local-engine-progress";
 const PYTHON_OVERRIDE_ENV: &str = "MOMENTOCR_PYTHON";
 
 /// 可独立安装的本地组件
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Component {
-    /// 本地识别引擎
+    /// 本地识别引擎（RapidOCR）
     Ocr,
+    /// Indra 识别引擎：依赖 numpy / onnxruntime / opencv 等，与 RapidOCR 的依赖
+    /// 在顶层包名上重叠；共用一个 site 会让两个组件的卸载互相牵连，因此独立 site。
+    Indra,
 }
+
+/// 所有可安装组件，供状态汇总与「还有没有别的东西要留着」判断
+pub const COMPONENTS: [Component; 2] = [Component::Ocr, Component::Indra];
+
+/// Indra 模型在组件 site 下的子目录
+pub const INDRA_MODELS_DIR: &str = "indra_models";
 
 impl Component {
     pub fn id(self) -> &'static str {
         match self {
             Component::Ocr => "ocr",
+            Component::Indra => "indra",
         }
     }
 
     pub fn label(self) -> &'static str {
         match self {
             Component::Ocr => "本地识别引擎",
+            Component::Indra => "Indra 识别引擎",
         }
     }
 
     pub fn parse(id: &str) -> Result<Self> {
         match id {
             "ocr" => Ok(Component::Ocr),
+            "indra" => Ok(Component::Indra),
             other => anyhow::bail!("未知的本地组件：{other}"),
+        }
+    }
+
+    /// 组件自己的 site 目录名（相对运行时根目录）
+    fn site_dir(self) -> &'static str {
+        match self {
+            Component::Ocr => "site",
+            Component::Indra => "site-indra",
         }
     }
 
@@ -128,6 +148,7 @@ impl Component {
         match self {
             // onnxruntime 不在 rapidocr 的依赖里，必须显式装
             Component::Ocr => &["rapidocr", "onnxruntime"],
+            Component::Indra => &["indra-ocr"],
         }
     }
 
@@ -135,6 +156,7 @@ impl Component {
     fn marker(self) -> &'static str {
         match self {
             Component::Ocr => "rapidocr",
+            Component::Indra => "indra_ocr",
         }
     }
 
@@ -142,6 +164,7 @@ impl Component {
     fn selftest(self) -> &'static str {
         match self {
             Component::Ocr => "ocr_selftest.py",
+            Component::Indra => "indra_selftest.py",
         }
     }
 
@@ -149,6 +172,8 @@ impl Component {
     pub fn download_mb(self) -> u64 {
         match self {
             Component::Ocr => 112,
+            // 模型 85 MB + Windows wheel 约 85 MB
+            Component::Indra => 170,
         }
     }
 
@@ -156,6 +181,7 @@ impl Component {
     pub fn disk_mb(self) -> u64 {
         match self {
             Component::Ocr => 271,
+            Component::Indra => 400,
         }
     }
 }
@@ -184,6 +210,8 @@ pub struct Status {
     pub runtime_installed: bool,
     pub runtime_download_mb: u64,
     pub ocr: ComponentStatus,
+    /// Indra 本地识别引擎（独立 site，见 Component::Indra）
+    pub indra: ComponentStatus,
     /// 本地翻译模型（HY-MT），不依赖 Python 运行时，见 translate_engine
     pub translate: ComponentStatus,
     /// -local-inference 变体把 llama.cpp 打进了安装包，推理器无需下载
@@ -216,9 +244,15 @@ impl Layout {
         self.runtime().join(if cfg!(windows) { "python.exe" } else { "bin/python3" })
     }
 
-    /// 第三方包安装目标（pip --target）
+    /// 第三方包安装目标（pip --target）。RapidOCR 用共享 site，Indra 用独立 site。
     pub fn site(&self) -> PathBuf {
         self.root.join("site")
+    }
+
+    /// 某个组件的包安装目录。Indra 与 RapidOCR 的依赖（cv2 / numpy / onnxruntime）
+    /// 可能重叠，分开 site 才能各删各的。
+    pub fn site_for(&self, component: Component) -> PathBuf {
+        self.root.join(component.site_dir())
     }
 
     /// 组件文件清单存放处
@@ -259,7 +293,7 @@ impl Layout {
 
     /// 某个组件装好了吗
     pub fn has(&self, component: Component) -> bool {
-        self.installed() && self.site().join(component.marker()).exists()
+        self.installed() && self.site_for(component).join(component.marker()).exists()
     }
 
     /// 运行时总占用
@@ -297,6 +331,8 @@ fn emit(app: &AppHandle, stage: &str, percent: u8, detail: &str) {
 pub struct PythonEnv {
     pub python: PathBuf,
     pub scripts_dir: PathBuf,
+    /// 该组件的 site 目录；脚本会把它插到 sys.path 最前
+    pub site: PathBuf,
 }
 
 /// 该用哪个解释器跑某个组件的脚本。
@@ -311,6 +347,10 @@ pub fn prepare(app: &AppHandle, component: Component) -> Result<PythonEnv> {
             return Ok(PythonEnv {
                 python: PathBuf::from(overridden),
                 scripts_dir,
+                // 覆盖解释器时 site 可能不存在；脚本只在目录存在时才加进 sys.path
+                site: Layout::resolve(app)
+                    .map(|layout| layout.site_for(component))
+                    .unwrap_or_default(),
             });
         }
     }
@@ -326,12 +366,14 @@ pub fn prepare(app: &AppHandle, component: Component) -> Result<PythonEnv> {
     Ok(PythonEnv {
         python: layout.python(),
         scripts_dir,
+        site: layout.site_for(component),
     })
 }
 
 pub fn status(app: &AppHandle) -> Status {
     let layout = Layout::resolve(app).ok();
-    let versions = read_versions(app, &["rapidocr"]);
+    // key 必须与 Component::marker() 一致（ocr_engine_info.py 原样回传包名）
+    let versions = read_versions(app, &["rapidocr", "indra_ocr"]);
 
     let component_status = |component: Component| {
         let installed = layout.as_ref().map(|l| l.has(component)).unwrap_or(false);
@@ -346,7 +388,7 @@ pub fn status(app: &AppHandle) -> Status {
             quant: String::new(),
             disk_bytes: layout
                 .as_ref()
-                .map(|l| manifest_bytes(&l.manifest(component)))
+                .map(|l| manifest_bytes(l, component))
                 .unwrap_or(0),
             download_mb: component.download_mb(),
             disk_mb: component.disk_mb(),
@@ -357,6 +399,7 @@ pub fn status(app: &AppHandle) -> Status {
         runtime_installed: layout.as_ref().map(|l| l.installed()).unwrap_or(false),
         runtime_download_mb: RUNTIME_DOWNLOAD_MB,
         ocr: component_status(Component::Ocr),
+        indra: component_status(Component::Indra),
         translate: crate::translate_engine::status(app),
         translate_runtime_bundled: crate::translate_engine::runtime_bundled(app),
         runtime_bytes: layout.as_ref().map(|l| l.size()).unwrap_or(0),
@@ -377,21 +420,29 @@ fn remove_component_into(root: &Path, component: Component) -> Result<(u64, bool
     let files = read_manifest(&manifest);
 
     let mut freed = 0u64;
-    for relative in &files {
-        let path = layout.site().join(relative);
-        if let Ok(meta) = path.metadata() {
-            freed += meta.len();
+    let site = layout.site_for(component);
+    if site != layout.site() {
+        // 独占 site（Indra）：整目录都是它的，连 selftest 产生的 __pycache__ 一起清掉
+        freed += dir_size(&site);
+        let _ = std::fs::remove_dir_all(&site);
+    } else {
+        // 共享 site（RapidOCR）：只按清单删，别碰运行时装的 pip / setuptools
+        for relative in &files {
+            let path = site.join(relative);
+            if let Ok(meta) = path.metadata() {
+                freed += meta.len();
+            }
+            if path.is_dir() {
+                let _ = std::fs::remove_dir_all(&path);
+            } else {
+                let _ = std::fs::remove_file(&path);
+            }
         }
-        if path.is_dir() {
-            let _ = std::fs::remove_dir_all(&path);
-        } else {
-            let _ = std::fs::remove_file(&path);
-        }
+        prune_empty_dirs(&site);
     }
     let _ = std::fs::remove_file(&manifest);
-    prune_empty_dirs(&layout.site());
 
-    let others = [Component::Ocr]
+    let others = COMPONENTS
         .into_iter()
         .any(|other| other != component && layout.manifest(other).exists());
     let runtime_removed = if others {
@@ -424,12 +475,9 @@ fn read_manifest(path: &Path) -> Vec<String> {
         .unwrap_or_default()
 }
 
-fn manifest_bytes(path: &Path) -> u64 {
-    let parent = path.parent().and_then(|p| p.parent());
-    let Some(site) = parent.map(|p| p.join("site")) else {
-        return 0;
-    };
-    read_manifest(path)
+fn manifest_bytes(layout: &Layout, component: Component) -> u64 {
+    let site = layout.site_for(component);
+    read_manifest(&layout.manifest(component))
         .iter()
         .filter_map(|relative| site.join(relative).metadata().ok())
         .map(|meta| meta.len())
@@ -450,11 +498,12 @@ fn pth_name() -> String {
     format!("python{}._pth", version_minor().replace('.', ""))
 }
 
-/// `._pth` 的内容：stdlib、自带目录、私有 site、应用脚本目录，最后开启 site 处理
+/// `._pth` 的内容：stdlib、自带目录、两个组件的 site、应用脚本目录，最后开启 site 处理。
+/// 脚本会把自己的 site 插到 sys.path 最前，因此这里的顺序只影响 pip 等通用入口。
 #[cfg(windows)]
 fn pth_content(_layout: &Layout, scripts_dir: &Path) -> String {
     format!(
-        "python{}.zip\n.\n..\\site\n{}\nimport site\n",
+        "python{}.zip\n.\n..\\site\n..\\site-indra\n{}\nimport site\n",
         version_minor().replace('.', ""),
         scripts_dir.display()
     )
@@ -463,7 +512,12 @@ fn pth_content(_layout: &Layout, scripts_dir: &Path) -> String {
 /// unix 的 `.pth` 只认「一行一个路径」，直接写绝对路径，不需要 `import site`
 #[cfg(not(windows))]
 fn pth_content(layout: &Layout, scripts_dir: &Path) -> String {
-    format!("{}\n{}\n", layout.site().display(), scripts_dir.display())
+    format!(
+        "{}\n{}\n{}\n",
+        layout.site().display(),
+        layout.site_for(Component::Indra).display(),
+        scripts_dir.display()
+    )
 }
 
 /// 落盘路径配置。unix 上这个文件在运行时自带的 site-packages 里，得先确保父目录在。
@@ -515,8 +569,9 @@ pub async fn install_into(
     let layout = Layout {
         root: root.to_path_buf(),
     };
+    let site = layout.site_for(component);
     std::fs::create_dir_all(&layout.root)?;
-    std::fs::create_dir_all(layout.site())?;
+    std::fs::create_dir_all(&site)?;
     std::fs::create_dir_all(layout.scratch())?;
 
     let client = reqwest::Client::builder()
@@ -534,20 +589,131 @@ pub async fn install_into(
         20,
         &format!("正在安装{}（依赖较多，请稍等）…", component.label()),
     );
-    let before = list_files(&layout.site());
+    let before = list_files(&site);
     install_packages(&layout, component, progress)?;
-    let added = list_files(&layout.site())
-        .difference(&before)
-        .cloned()
-        .collect::<Vec<_>>();
-    write_manifest(&layout.manifest(component), &added)?;
+    // Indra 的 site 是独占的（没有共享的引导工具链），整目录记账，重试时
+    // 上次已下好的模型也能算进清单；OCR 的 site 与运行时共用，只记新增文件。
+    let manifest_files = |site: &Path| -> Vec<String> {
+        if component == Component::Indra {
+            list_files(site).into_iter().collect()
+        } else {
+            list_files(site).difference(&before).cloned().collect()
+        }
+    };
+    // 先把依赖记进清单：模型下载/自检中途失败时，重试仍知道哪些文件是装过的
+    write_manifest(&layout.manifest(component), &manifest_files(&site))?;
+
+    // Indra 的模型和包分开下载：先装依赖，再按文件校验拉模型
+    if component == Component::Indra {
+        install_models(&layout, &client, progress).await?;
+        write_manifest(&layout.manifest(component), &manifest_files(&site))?;
+    }
 
     // 6) 自检
+    // 运行时可能是别的组件早先装的，路径配置里还没有新组件的 site，先对齐
+    ensure_pth(&layout, scripts_dir);
     progress("selftest", 95, "正在自检…");
-    let text = selftest(&layout.python(), &scripts_dir.join(component.selftest()))?;
+    let envs = [
+        ("MOMENTOCR_SITE", site.display().to_string()),
+        (
+            "INDRA_OCR_MODEL_DIR",
+            site.join(INDRA_MODELS_DIR).display().to_string(),
+        ),
+    ];
+    let text = selftest(&layout.python(), &scripts_dir.join(component.selftest()), &envs)?;
 
     progress("done", 100, &format!("{}已就绪", component.label()));
     Ok(format!("{}已安装完成（自检：{}）", component.label(), text))
+}
+
+/// Indra 模型文件：(文件名, 字节数, sha256)。
+///
+/// 对应 `indra-ocr` 1.2.0 的 HF tag `v1.2.0`；不含 math 模型（`load(math=False)`
+/// 不需要，省约 47 MB）。哈希取自同一次发布，下载后逐文件校验。
+const INDRA_MODELS: [(&str, u64, &str); 20] = [
+    ("det.onnx", 389948, "f2bd4cba23e9c328cf7ec824634e423e191a2c6aacbbf35c62bd79dd70f62f59"),
+    ("rec.onnx", 5040846, "f70335cbbe4162130a414d6c360857f05b6380d4f9af5d8980685508be7bb0f7"),
+    ("order.onnx", 3025760, "39e88629bca761896834379e33e65ffbf5a4b92bb937d60a73797cf8d23a7fc0"),
+    ("orient.onnx", 371802, "20eaf670f55a7cf9facfe1bdd6c7b8e40be75bbf4d48a3df43f66aa3bbd874fd"),
+    ("script.onnx", 191630, "b6ce4e926e19c243faaf37bd46880398bf2cb4ae56a29e1177a3b017c1280e36"),
+    ("rotcls.onnx", 58060, "bcc035ac8b60696b1464e6c10d9eaa3e51a8f725617849dd3e1be00fd96c5bcd"),
+    ("hw.onnx", 191005, "a93343c37e5566669252b718145bc6419b359a3bc44c4e22121a12a6d76fec4a"),
+    ("rec_hw.onnx", 5073807, "727feec5fa3f0258e74194e55a6904b9d588a0943e79496b09db24602c9c489b"),
+    ("rec_cjk.onnx", 10174686, "e4703a817d413713089a078acbb2ba022dc20e6d688abfa1e2ff3a3bcb904f61"),
+    ("rec_rtl.onnx", 4811378, "4e03410c5c8bc403597073b6f33c5f8e3bdcaa51094702ec36e6dfd7b599d267"),
+    ("rec_world.onnx", 5626675, "050392e23392bee3bd40509689319f204372947d145d10ce4dd3026cf091d544"),
+    ("tsr_refine.onnx", 472688, "742c4f35c44935f723e24ec0d41361b0ac7d8de72372c0812a9730356db34f8e"),
+    ("tsr_rel.onnx", 5632014, "013cc764c34978cf762c59e1c774f643112b8afd7a3409a1ae840da0ff8f59fc"),
+    ("tsr_split.onnx", 1521197, "1df1e71a0da41251d3da15f1e61b9426ab9b83454674e8a5f43ac1461d309454"),
+    ("lm.npz", 15375436, "c5846a4fd7b56419a75d9555a8372fcacf922e88b7b5bf514658f16614f8b6de"),
+    ("lm_cjk.npz", 18955160, "6d64f13f4f90f4e529bd63340c6df76238d007feaef2abb903d8cd28d92bc2f3"),
+    ("lm_world.npz", 11641215, "34df5e74a2fcbb9cf5e7f360a559375ffa2e04d2d2943a42308c177bcb444d5d"),
+    ("meta.json", 212035, "8c28c6f0aeb81fa23b39ba4e5a89279a19755719fde5b948e0c8dacd71700115"),
+    ("math_span.json", 6116, "6b9e00d9c590e62cca0ca13e3bcf7be4438744af14df08ba93e74e2353856d62"),
+    ("table_verify.json", 6407, "3aa1e21044109c17d46842f8306b68c4919e506840fa3a76ba071ca2c850edd9"),
+];
+
+/// 模型下载源按优先级排：hf-mirror（不可变 tag）→ ModelScope（国内直连）→ 官方。
+const INDRA_MODEL_SOURCES: [&str; 3] = [
+    "https://hf-mirror.com/datalab-to/indra-ocr/resolve/v1.2.0",
+    "https://modelscope.cn/models/datalab-to/indra-ocr/resolve/master",
+    "https://huggingface.co/datalab-to/indra-ocr/resolve/v1.2.0",
+];
+
+/// 下载 Indra 的模型目录。每拉一个文件都按固定 sha256 校验，不符就删掉换下一个源。
+async fn install_models(
+    layout: &Layout,
+    client: &reqwest::Client,
+    progress: &(dyn Fn(&str, u8, &str) + Sync),
+) -> Result<()> {
+    let dir = layout.site_for(Component::Indra).join(INDRA_MODELS_DIR);
+    std::fs::create_dir_all(&dir)?;
+    let total: u64 = INDRA_MODELS.iter().map(|(_, size, _)| size).sum();
+    let mut done = 0u64;
+
+    for (name, size, sha256) in INDRA_MODELS {
+        let path = dir.join(name);
+        // 装过或上次中断后留下的完整文件直接复用；内容在落盘时已校验过
+        if path.metadata().map(|m| m.len() == size).unwrap_or(false) {
+            done += size;
+            continue;
+        }
+        let mut last_error = None;
+        let mut downloaded = false;
+        for base in INDRA_MODEL_SOURCES {
+            let url = format!("{base}/{name}");
+            match download(client, &url, &path, sha256, |current, _| {
+                let percent = 55 + ((done + current) * 38 / total.max(1)).min(38) as u8;
+                progress(
+                    "models",
+                    percent.min(93),
+                    &format!(
+                        "正在下载 Indra 模型… {:.1} / {:.1} MB（{name}）",
+                        (done + current) as f64 / 1_048_576.0,
+                        total as f64 / 1_048_576.0
+                    ),
+                );
+            })
+            .await
+            {
+                Ok(()) => {
+                    downloaded = true;
+                    break;
+                }
+                Err(err) => last_error = Some(err),
+            }
+        }
+        if !downloaded {
+            anyhow::bail!(
+                "下载 Indra 模型 {name} 失败：{}",
+                last_error
+                    .map(|err| err.to_string())
+                    .unwrap_or_else(|| "所有下载源都不可用".to_string())
+            );
+        }
+        done += size;
+    }
+    Ok(())
 }
 
 /// 私有运行时的下载源，按优先级排；调用方逐个试。每条都带预期 sha256。
@@ -705,6 +871,16 @@ fn list_files(site: &Path) -> HashSet<String> {
     out
 }
 
+/// 从 PEP 691 simple 索引条目取 sha256。
+///
+/// 现行规范字段是 `hashes`；旧版 PyPI JSON API 用 `digests`，兼容两者。
+/// 只认 `hashes` 会在镜像上静默跳过所有条目，导致引导工具链装不上。
+fn wheel_sha256(file: &serde_json::Value) -> Option<&str> {
+    file["hashes"]["sha256"]
+        .as_str()
+        .or_else(|| file["digests"]["sha256"].as_str())
+}
+
 /// 从 PyPI 镜像的 PEP 691 接口取最新一个纯 Python wheel：
 /// (文件名, 绝对地址, 索引自带的 sha256)。下载后按该摘要校验，
 /// 把「字节 ↔ 索引元数据」绑死，封住下载路径上的替换。
@@ -745,7 +921,7 @@ async fn fetch_latest_wheel(
         for file in files {
             let Some(name) = file["filename"].as_str() else { continue };
             let Some(version) = pure_wheel_version(name, package) else { continue };
-            let Some(sha256) = file["digests"]["sha256"].as_str() else {
+            let Some(sha256) = wheel_sha256(file) else {
                 // 没带摘要的条目不可信，直接跳过
                 continue;
             };
@@ -804,7 +980,7 @@ fn install_packages(
             .arg("pip")
             .arg("install")
             .arg("--target")
-            .arg(layout.site())
+            .arg(layout.site_for(component))
             .arg("--upgrade")
             // antlr4-python3-runtime 只有源码包，构建隔离环境里没有 setuptools 会失败
             .arg("--no-build-isolation")
@@ -843,11 +1019,12 @@ fn install_packages(
 }
 
 /// 跑一段随应用分发的脚本，取回它打印的最后一行 JSON
-fn run_json(python: &Path, script: &Path) -> Result<serde_json::Value> {
+fn run_json(python: &Path, script: &Path, envs: &[(&str, String)]) -> Result<serde_json::Value> {
     let mut command = std::process::Command::new(python);
     command
         .arg(script)
         .env("PYTHONNOUSERSITE", "1")
+        .envs(envs.iter().map(|(key, value)| (*key, value.as_str())))
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
     hide_console(&mut command);
@@ -865,8 +1042,8 @@ fn run_json(python: &Path, script: &Path) -> Result<serde_json::Value> {
 }
 
 /// 装了也得能用：用私有解释器真跑一次，出结果才算成功
-fn selftest(python: &Path, script: &Path) -> Result<String> {
-    let json = run_json(python, script)?;
+fn selftest(python: &Path, script: &Path, envs: &[(&str, String)]) -> Result<String> {
+    let json = run_json(python, script, envs)?;
     if json["success"].as_bool().unwrap_or(false) {
         Ok(json["data"].as_str().unwrap_or_default().to_string())
     } else {
@@ -1094,6 +1271,76 @@ mod tests {
         println!("按清单释放 {:.1} MB", freed as f64 / 1_048_576.0);
         assert!(freed > 0, "没有释放任何空间");
         assert!(!layout.has(component), "移除后组件标志物还在");
+    }
+
+    /// 移除一个组件不能碰另一个组件的文件，也不能在还有组件时删运行时
+    #[test]
+    fn removing_one_component_keeps_the_other_site() {
+        let root = std::env::temp_dir().join("momentocr-remove-isolation-test");
+        let _ = std::fs::remove_dir_all(&root);
+        let layout = Layout { root: root.clone() };
+        if let Some(parent) = layout.python().parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(layout.python(), b"stub").unwrap();
+        std::fs::create_dir_all(layout.site()).unwrap();
+        std::fs::create_dir_all(layout.site_for(Component::Indra)).unwrap();
+        std::fs::write(layout.site().join("rapidocr"), b"ocr").unwrap();
+        std::fs::write(
+            layout.site_for(Component::Indra).join("indra_ocr"),
+            b"indra",
+        )
+        .unwrap();
+        write_manifest(&layout.manifest(Component::Ocr), &["rapidocr".into()]).unwrap();
+        write_manifest(
+            &layout.manifest(Component::Indra),
+            &["indra_ocr".into()],
+        )
+        .unwrap();
+
+        let (_, runtime_removed) = remove_component_into(&root, Component::Indra).unwrap();
+        assert!(!runtime_removed, "OCR 还装着，运行时不能删");
+        assert!(layout.has(Component::Ocr), "OCR 的标志物被误删");
+        assert!(!layout.site_for(Component::Indra).exists(), "Indra 的 site 没清掉");
+
+        let (_, runtime_removed) = remove_component_into(&root, Component::Ocr).unwrap();
+        assert!(runtime_removed, "两个组件都移除后运行时应一并清理");
+        assert!(!root.exists());
+    }
+
+    /// PEP 691 用 hashes；读成 digests 会在镜像上静默跳过所有 wheel（审计回归）
+    #[test]
+    fn wheel_sha256_reads_current_and_legacy_fields() {
+        let current = serde_json::json!({"hashes": {"sha256": "aa"}});
+        assert_eq!(wheel_sha256(&current), Some("aa"));
+        let legacy = serde_json::json!({"digests": {"sha256": "bb"}});
+        assert_eq!(wheel_sha256(&legacy), Some("bb"));
+        assert_eq!(wheel_sha256(&serde_json::json!({"filename": "x"})), None);
+    }
+
+    /// Indra 与 RapidOCR 必须各用各的 site（依赖顶层包重叠），模型表要总额、哈希齐全
+    #[test]
+    fn indra_has_its_own_site_and_pinned_models() {
+        let layout = Layout {
+            root: PathBuf::from("root"),
+        };
+        assert_eq!(layout.site_for(Component::Ocr), layout.root.join("site"));
+        assert_eq!(
+            layout.site_for(Component::Indra),
+            layout.root.join("site-indra")
+        );
+        assert_eq!(Component::parse("indra").unwrap(), Component::Indra);
+        assert_ne!(Component::Indra.id(), Component::Ocr.id());
+
+        let total: u64 = INDRA_MODELS.iter().map(|(_, size, _)| size).sum();
+        assert_eq!(total, 88_777_865);
+        let mut names = std::collections::HashSet::new();
+        for (name, size, sha256) in INDRA_MODELS {
+            assert!(names.insert(name), "模型文件名重复：{name}");
+            assert!(!name.contains('/'), "模型路径只能是文件名：{name}");
+            assert!(size > 0);
+            assert_eq!(sha256.len(), 64, "{name}");
+        }
     }
 
     /// 目标三元组与归档地址：写错就是整条装配线跑不通，而且只有到真机才暴露

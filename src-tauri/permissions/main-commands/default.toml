@@ -10,6 +10,7 @@ commands.allow = [
   "list_models",
   "ocr_claude",
   "ocr_custom_vision",
+  "ocr_indra",
   "ocr_ollama",
   "ocr_openai",
   "ocr_paddleocr",

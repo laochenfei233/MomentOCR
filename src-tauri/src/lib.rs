@@ -244,7 +244,12 @@ fn save_temp_files(app: tauri::AppHandle, file_names: Vec<String>, file_data: Ve
 async fn ocr_paddleocr(app: tauri::AppHandle, image_path: String) -> Result<String, String> {
     ensure_image_readable(&app, &image_path)?;
     let r = tokio::task::spawn_blocking(move || {
-        recognizer::run_script(&app, "paddleocr_recognize.py", &image_path)
+        recognizer::run_script(
+            &app,
+            local_engine::Component::Ocr,
+            "paddleocr_recognize.py",
+            &image_path,
+        )
     }).await;
     match r { Ok(Ok(t)) => Ok(t), Ok(Err(e)) => Err(e.to_string()), Err(e) => Err(e.to_string()) }
 }
@@ -301,7 +306,26 @@ fn remove_local_component(app: tauri::AppHandle, component: String) -> Result<St
 async fn ocr_rapidocr(app: tauri::AppHandle, image_path: String) -> Result<String, String> {
     ensure_image_readable(&app, &image_path)?;
     let r = tokio::task::spawn_blocking(move || {
-        recognizer::run_script(&app, "rapidocr_recognize.py", &image_path)
+        recognizer::run_script(
+            &app,
+            local_engine::Component::Ocr,
+            "rapidocr_recognize.py",
+            &image_path,
+        )
+    }).await;
+    match r { Ok(Ok(t)) => Ok(t), Ok(Err(e)) => Err(e.to_string()), Err(e) => Err(e.to_string()) }
+}
+
+#[tauri::command]
+async fn ocr_indra(app: tauri::AppHandle, image_path: String) -> Result<String, String> {
+    ensure_image_readable(&app, &image_path)?;
+    let r = tokio::task::spawn_blocking(move || {
+        recognizer::run_script(
+            &app,
+            local_engine::Component::Indra,
+            "indra_recognize.py",
+            &image_path,
+        )
     }).await;
     match r { Ok(Ok(t)) => Ok(t), Ok(Err(e)) => Err(e.to_string()), Err(e) => Err(e.to_string()) }
 }
@@ -1562,7 +1586,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             select_image_files, save_temp_files,
-            ocr_paddleocr, ocr_rapidocr, get_local_components_status, install_local_component, remove_local_component,
+            ocr_paddleocr, ocr_rapidocr, ocr_indra, get_local_components_status, install_local_component, remove_local_component,
             ocr_openai, ocr_ollama, translate_google, translate_custom, translate_claude, translate_hymt,
             ocr_custom_vision, ocr_claude, list_models, set_autostart, get_autostart, clear_temp_cache,
             register_shortcuts, set_tray_behavior, set_dock_hidden,
