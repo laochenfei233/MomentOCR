@@ -149,7 +149,7 @@ const SERVER_BIN: &str = if cfg!(windows) { "llama-server.exe" } else { "llama-s
 const RUNTIME_DOWNLOAD_MB: u64 = 24;
 const RUNTIME_DISK_MB: u64 = 60;
 
-/// `-local-inference` 变体把 llama.cpp 打进了安装包资源；tauri 按资源在
+/// 正式安装包把 llama.cpp 打进了安装包资源；tauri 按资源在
 /// src-tauri 下的相对路径原样安装，所以装好的布局是 `<资源目录>/resources/llama-runtime`
 const BUNDLED_RELATIVES: [&str; 2] = ["resources/llama-runtime", "llama-runtime"];
 
@@ -244,7 +244,7 @@ fn emit(app: &AppHandle, stage: &str, percent: u8, detail: &str) {
     );
 }
 
-/// -local-inference 变体是否内置了推理器（Status 展示与下载估算用）
+/// 安装包是否内置了推理器（0.4.0 起正式包恒为 true；Status 展示与下载估算用）
 pub fn runtime_bundled(app: &AppHandle) -> bool {
     bundled_runtime(app.path().resource_dir().ok().as_deref()).is_some()
 }
@@ -284,7 +284,7 @@ pub async fn install(app: &AppHandle, quant: Option<&str>) -> Result<String> {
 }
 
 /// 装配逻辑本体：不依赖 Tauri，便于直接测试（见文件末尾的联网集成测试）。
-/// `resource_hint` 是安装包资源目录，供探测内置推理器（-local-inference 变体）。
+/// `resource_hint` 是安装包资源目录，供探测内置推理器。
 pub async fn install_into(
     root: &Path,
     resource_hint: Option<&Path>,
