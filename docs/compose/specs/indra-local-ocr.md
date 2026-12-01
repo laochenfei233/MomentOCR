@@ -1,15 +1,45 @@
 ---
 feature: indra-local-ocr
-status: in-progress
+status: delivered
 updated: 2026-12-01
 branch: feat/indra-local-ocr
-commits:
+commits: 1721f31..6d92473
 worktree: .worktrees/indra-local-ocr
 ---
 
 # Indra 本地识别引擎（应用内一键安装）
 
 ## Report
+
+**What was built** — OCR 引擎列表新增「Indra OCR」：设置页一键下载安装 Datalab Indra
+1.2.0（ONNX Runtime CPU OCR），20 个模型文件（84.7 MB）与依赖装在应用私有的
+`site-indra`，共享 embeddable Python 运行时。下载走 hf-mirror → ModelScope → 官方
+三级源，逐文件校验固定 sha256；自检真实识别一张图并写 `.ready` 后才算装好，失败可
+直接重试并复用已下载文件。识别脚本用 Python 读图片字节 + `cv2.imdecode`（中文用户名 /
+文件名可用），文本框交给现有 `ocr_text.merge_boxes` 保持段落与表格排版。卸载 Indra
+整目录删除，与 RapidOCR 的依赖和文件互不影响；组件安装 / 移除全局互斥。另修复了本地
+组件首次安装必失败的 PEP 691 `hashes` 字段回归。
+
+**Verification** — `cargo test --lib` 23 passed / 3 ignored；`cargo check --lib` PASS；
+`npm run build` PASS；联网端到端安装 61.75 s（自检 "Hello Moment Self Check"，卸载
+释放 388.7 MB）；中文安装根（TMP/TEMP 指向中文目录）再跑一遍 59.67 s 通过；中文目录 +
+中文文件名识别手动验证返回正确文本。PRE-EXISTING：`changelogger check` 在基线提交
+`02379e0` 缺片段（与本功能无关）。
+
+**Known limitations** — Indra 会把生僻字「臾」误识成「史」（模型字符表限制）；表格
+排版沿用现有 `merge_boxes` 启发式，复杂表格的表头可能并进段落；math 模型未安装
+（省 47 MB），公式不做 LaTeX；macOS / Linux 未真机验证。
+
+**Journey log**
+- 端到端测试先撞上既有安装回归：PyPI simple 索引已是 PEP 691 `hashes`，代码读的是
+  `digests`，所有 wheel 被静默跳过；改字段并加回归测试。
+- RapidOCR 与 Indra 的依赖在 cv2 / numpy / onnxruntime 上重叠，共用 site 会让卸载
+  互相误删；改为独立 `site-indra` + 整目录卸载，共享运行时只共享解释器。
+- 评审发现 Indra 内部用 OpenCV 窄字符文件 API，中文路径打不开；改为 Python 读字节 +
+  `imdecode`，自检固定用中文目录 / 文件名，并在中文安装根做了端到端复验。
+- 下载 / 自检失败曾会被界面误判为「已安装」且只能移除；加 `.ready` 就绪标记，只有
+  自检通过才算装好，失败可直接重试。
+- 模型复用改为重新核 sha256；下载加超时，组件安装 / 移除加全局锁，避免共享运行时竞态。
 
 ## [S1] Problem
 
@@ -40,7 +70,8 @@ Indra 的卸载直接整目录删除（连 selftest 产生的 `__pycache__` 一�
 ### S2.2 安装
 
 1. 运行时已装则跳过；首次安装仍下载 embeddable Python（约 12 MB）。
-2. `pip install --target <root>/site-indra indra-ocr`（走现有清华 / 阿里 / 官方源）。
+2. `pip install --target <root>/site-indra indra-ocr==1.2.0`（走现有清华 / 阿里 / 官方源；
+   版本与下面的 v1.2.0 模型表绑定）。
    依赖含 numpy、opencv-python-headless、onnxruntime、pypdfium2、huggingface_hub，
    Windows 下约 85 MB wheel。
 3. 下载模型 20 个文件（`det/rec/order/orient/script/rotcls/hw/rec_*`、`lm*.npz`、
@@ -115,20 +146,20 @@ Indra 的卸载直接整目录删除（连 selftest 产生的 `__pycache__` 一�
 
 ## Tasks
 
-- [ ] T1: `local_engine`——`Component::Indra`、按组件 site、模型下载与清单/移除改造 (depends: none)
-- [ ] T2: `recognizer` / 脚本——`run_script` 组件参数、`indra_recognize.py`、`indra_selftest.py` (depends: T1)
-- [ ] T3: `lib.rs` / 状态——`ocr_indra` 命令、`Status.indra`、命令注册 (depends: T2)
-- [ ] T4: 前端——插件条目、分发、安装面板、状态类型 (depends: T3)
-- [ ] T5: 验证（cargo test / cargo check / npm build / 真实安装自检）+ changelog 片段 + spec 定稿 (depends: T4)
+- [x] T1: `local_engine`——`Component::Indra`、按组件 site、模型下载与清单/移除改造 (depends: none)
+- [x] T2: `recognizer` / 脚本——`run_script` 组件参数、`indra_recognize.py`、`indra_selftest.py` (depends: T1)
+- [x] T3: `lib.rs` / 状态——`ocr_indra` 命令、`Status.indra`、命令注册 (depends: T2)
+- [x] T4: 前端——插件条目、分发、安装面板、状态类型 (depends: T3)
+- [x] T5: 验证（cargo test / cargo check / npm build / 真实安装自检）+ changelog 片段 + spec 定稿 (depends: T4)
 
 ## [S4] Acceptance
 
-- [ ] 未安装 Indra 时选它识别：返回「尚未安装，请下载安装」类提示，不 panic、不误报成功
-- [ ] 安装：进度事件依次经过 python/packages/models/selftest；自检真实识别出 "Moment"；清单记录全部模型与依赖文件
-- [ ] 模型文件 sha256 不符时删除并换源；所有源都失败时报错而不是静默通过
-- [ ] 下载或自检失败时状态仍为「未安装」，可直接重试并复用已下载文件
-- [ ] 中文用户名 / 中文截图路径下安装自检与识别都能正常工作
-- [ ] 安装后识别中英混排截图返回文本，结果按现有段落/表格规则排版
-- [ ] 移除 Indra 后 site-indra 与模型全部删除、磁盘释放；RapidOCR 仍可正常识别（反之亦然）
-- [ ] 两个组件都移除后共享运行时一并清理
-- [ ] `cargo test --lib`、`cargo check`、`npm run build` 全部通过；联网端到端安装测试通过
+- [x] 未安装 Indra 时选它识别：返回「尚未安装，请下载安装」类提示，不 panic、不误报成功
+- [x] 安装：进度事件依次经过 python/packages/models/selftest；自检真实识别出 "Moment"；清单记录全部模型与依赖文件
+- [x] 模型文件 sha256 不符时删除并换源；所有源都失败时报错而不是静默通过
+- [x] 下载或自检失败时状态仍为「未安装」，可直接重试并复用已下载文件
+- [x] 中文用户名 / 中文截图路径下安装自检与识别都能正常工作
+- [x] 安装后识别中英混排截图返回文本，结果按现有段落/表格规则排版
+- [x] 移除 Indra 后 site-indra 与模型全部删除、磁盘释放；RapidOCR 仍可正常识别（反之亦然）
+- [x] 两个组件都移除后共享运行时一并清理
+- [x] `cargo test --lib`、`cargo check`、`npm run build` 全部通过；联网端到端安装测试通过
