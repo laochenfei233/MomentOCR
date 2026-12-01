@@ -288,12 +288,22 @@ export default function SnipasteOverlay() {
 
     // 先直接查一次；还没编码好就等 frame-ready 事件，避免固定轮询间隔带来的额外等待
     if (await tryFetch()) return;
+    let timer: number | undefined;
     const un = await listen<number>('snipaste-frame-ready', async (e) => {
       if (e.payload !== myIndex) return;
-      if (await tryFetch()) un();
+      if (await tryFetch()) {
+        if (timer !== undefined) clearInterval(timer);
+        un();
+      }
     });
-    // 兜底：编码异常时别让监听泄漏
-    setTimeout(() => { un(); }, 6000);
+    // 事件可能在本窗口注册监听之前就发完了（复用窗口时编码很快）：注册后补查一次，
+    // 再以 300ms 轮询兜底。之前事件一丢，第二次截图就会一直停在「正在截取屏幕…」。
+    if (await tryFetch()) { un(); return; }
+    timer = window.setInterval(async () => {
+      if (await tryFetch()) { clearInterval(timer); un(); }
+    }, 300);
+    // 兜底：编码异常时别让监听/轮询泄漏
+    setTimeout(() => { if (timer !== undefined) clearInterval(timer); un(); }, 8000);
   }, [clearAnnotations, setActiveTool]);
 
   useEffect(() => {
@@ -316,6 +326,19 @@ export default function SnipasteOverlay() {
       un.then((f) => f()).catch(() => {});
     };
   }, [applySessionMode, loadDisplayImage]);
+
+  // 覆盖层被隐藏时立刻清掉上一轮的冻结帧：窗口复用且 session-reset 事件被
+  // 隐藏页节流时，第二次截图会先闪一下旧画面再换成新帧，看起来像「要重新取图」。
+  useEffect(() => {
+    const onVisibility = () => {
+      if (document.visibilityState === 'hidden') {
+        setImageSrc('');
+        setFramesReady(false);
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => document.removeEventListener('visibilitychange', onVisibility);
+  }, []);
 
   // 订阅 Rust 广播的选区状态
   useEffect(() => {

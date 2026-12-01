@@ -432,7 +432,29 @@ fn register_shortcuts(app: tauri::AppHandle, shortcuts: HashMap<String, String>)
                 let action_owned = action.clone();
                 let handle = app_handle.clone();
                 let registered = app_handle.global_shortcut().on_shortcut(shortcut, move |_app, _shortcut, event| {
-                    if event.state == ShortcutState::Pressed {
+                    if event.state != ShortcutState::Pressed {
+                        return;
+                    }
+                    // 截图类动作直接在原生侧起会话：主窗口在贴图/收尾后可能是隐藏的，
+                    // 隐藏的 WebView2 页面会被 Chromium 节流，事件再经前端 invoke 会明显变慢
+                    // 甚至像「第二次按热键没反应，要先打开主窗口」。抓屏与建窗都在工作线程做。
+                    let mode = match action_owned.as_str() {
+                        "screenshot" => Some(SnipasteMode::Instant),
+                        "snipaste" => Some(SnipasteMode::Toolbar),
+                        "long-screenshot" => Some(SnipasteMode::Long),
+                        _ => None,
+                    };
+                    if let Some(mode) = mode {
+                        let handle = handle.clone();
+                        tauri::async_runtime::spawn_blocking(move || {
+                            if let Err(e) = start_overlay_session(&handle, mode) {
+                                // 连按热键的「已在进行中」不用弹错误横幅
+                                if !e.contains("已在进行中") {
+                                    let _ = handle.emit("snipaste-error", e);
+                                }
+                            }
+                        });
+                    } else {
                         let _ = handle.emit("global-shortcut-triggered", serde_json::json!({ "action": action_owned }));
                     }
                 });
