@@ -71,8 +71,9 @@ export default function PinWindow() {
   const expandedRef = useRef<{ w: number; h: number; content: { w: number; h: number } } | null>(null);
   const expansionRef = useRef({ dw: 0, dh: 0 });
   // 菜单缩回窗口时 resize 事件会把 content 改成窗口尺寸（小贴图被系统最小宽度撑过，
-  // 两者并不相等）；这一小段时间内忽略 resize 回调，content 用撑开前保存的值还原。
-  const restoreGuardUntilRef = useRef(0);
+  // 两者并不相等）。记下「缩回后应得的 content」，只忽略那一次回调；
+  // 若用户在这期间自己拖边缘（尺寸对不上），照常更新 content。
+  const restoreExpectRef = useRef<{ w: number; h: number } | null>(null);
   annotatingRef.current = annotating;
   pickingRef.current = picking;
   turnsRef.current = quarterTurns;
@@ -107,11 +108,15 @@ export default function PinWindow() {
       // 菜单撑开的临时尺寸不是用户意图，不能拿它改 content（否则图片会被拉伸、
       // 复制/另存为会导出撑大后的图）
       if (expansionRef.current.dw !== 0 || expansionRef.current.dh !== 0) return;
-      if (Date.now() < restoreGuardUntilRef.current) return;
       const odd = turnsRef.current % 2 === 1;
       const next = odd
         ? { w: payload.height, h: payload.width }
         : { w: payload.width, h: payload.height };
+      const expect = restoreExpectRef.current;
+      if (expect) {
+        restoreExpectRef.current = null;
+        if (Math.abs(next.w - expect.w) <= 1 && Math.abs(next.h - expect.h) <= 1) return;
+      }
       // 尺寸没变就别 setState：resize 事件在拖拽/DPI 变化时会连发
       setContent((prev) => (prev.w === next.w && prev.h === next.h ? prev : next));
     }).then((f) => { un = f; }).catch(() => {});
@@ -157,10 +162,15 @@ export default function PinWindow() {
 
   // 滚轮缩放：改窗口尺寸并保持中心不动（Snipaste 是整张贴图缩放，不缩画布内容）
   const zoom = useCallback(async (factor: number) => {
-    // 系统有最小窗口尺寸（约 120 逻辑宽），比它更小的请求会被 Windows 直接抬到下限，
-    // 前端先夹住，避免缩小时图片被系统反手撑大
-    const w = Math.max(Math.round(120 * dpr), Math.min(8000, Math.round(content.w * factor)));
-    const h = Math.max(Math.round(40 * dpr), Math.min(8000, Math.round(content.h * factor)));
+    // 系统有最小窗口尺寸（约 120 逻辑宽），比它更小的请求会被 Windows 直接抬到下限。
+    // 已经缩到下限时直接不动，免得用户继续缩、图片反而被抬大。
+    const minW = Math.round(120 * dpr);
+    const minH = Math.round(40 * dpr);
+    const targetW = Math.round(content.w * factor);
+    const targetH = Math.round(content.h * factor);
+    if (factor < 1 && (targetW < minW || targetH < minH)) return;
+    const w = Math.max(minW, Math.min(8000, targetW));
+    const h = Math.max(minH, Math.min(8000, targetH));
     try {
       await invoke('snipaste_pin_resize_centered', { width: w, height: h });
     } catch (err) {
@@ -206,7 +216,9 @@ export default function PinWindow() {
     expansionRef.current = { dw: 0, dh: 0 };
     setExpansion({ dw: 0, dh: 0 });
     if (prev) {
-      restoreGuardUntilRef.current = Date.now() + 400;
+      restoreExpectRef.current = prev.content;
+      // 兜底：万一系统没发 resize 事件，别让这个标记一直吞掉后续回调
+      setTimeout(() => { restoreExpectRef.current = null; }, 1200);
       setContent(prev.content);
       await invoke('snipaste_pin_resize', { width: prev.w, height: prev.h }).catch(() => {});
     }

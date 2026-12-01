@@ -718,6 +718,9 @@ fn set_main_window_cloaked(app: &tauri::AppHandle, cloaked: bool) {
 /// 让贴图内容（而不是窗口外框）与选区矩形对齐。
 /// 无装饰可缩放窗口在 Windows 上有隐形边框，且系统最小窗口宽度可能把窗口撑得
 /// 比内容大；图片在窗口里居中，因此按「实际 client 尺寸 - 内容尺寸」的一半回退原点。
+///
+/// 不变量：前端必须让 content 停在贴图原始尺寸（图片在 client 里居中）。
+/// 若以后在创建时让 content 跟随 client 尺寸，这里的半差值补偿会整体偏掉。
 #[cfg(windows)]
 fn align_pin_content(win: &tauri::WebviewWindow, px: f64, py: f64, pw: u32, ph: u32) {
     use tauri::{PhysicalPosition, Position};
@@ -1081,9 +1084,10 @@ fn start_overlay_session_inner(app: &tauri::AppHandle, mode: SnipasteMode) -> Re
         return Err(e);
     }
 
-    // 3) 抓屏 + show 同步做（调用线程就是主线程）：
-    //    DXGI 抓屏约 40ms，show 约 20ms；走 async 命令再 run_on_main_thread 派发
-    //    会多排 80–100ms 的队，直接同步反而快。
+    // 3) 抓屏 + show：整个 start_overlay_session 跑在异步运行时的工作线程上
+    //    （start_snipaste 是 async 命令，托盘入口本来就 spawn）。
+    //    这样「必要时建覆盖层窗口」的 build() 会把请求交给空闲的主线程处理；
+    //    以前同步命令跑在主线程，从主线程调 build() 会与预创建任务互相等死。
     //    必须先抓屏再 show，否则会把覆盖层自己拍进冻结画面。
     let Some(frames) = capture_session_frames(app, mode, t0) else {
         teardown_session(app);
@@ -1491,11 +1495,19 @@ async fn snipaste_create_pin(
     #[cfg(windows)]
     {
         align_pin_content(&win, px, py, pw, ph);
-        // 最小尺寸/DPI 的最终生效发生在 show 之后的一两帧里，再补一次对齐
+        // 最小尺寸/DPI 的最终生效发生在 show 之后的一两帧里，再补一次对齐；
+        // 但若用户已经动手（尺寸没变、位置自己变了），就别把他拖到的地方拽回去。
         let delayed = win.clone();
         let (tx, ty, tw, th) = (px, py, pw, ph);
+        let after_outer = win.outer_position().ok();
+        let after_size = win.inner_size().ok();
         tauri::async_runtime::spawn(async move {
             tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+            let size_same = delayed.inner_size().ok() == after_size;
+            let pos_same = delayed.outer_position().ok() == after_outer;
+            if size_same && !pos_same {
+                return;
+            }
             align_pin_content(&delayed, tx, ty, tw, th);
         });
     }
@@ -1598,12 +1610,14 @@ fn snipaste_pin_resize_centered(
     height: u32,
 ) -> Result<(), String> {
     use tauri::{PhysicalPosition, PhysicalSize, Position, Size};
+    let width = width.max(40);
+    let height = height.max(40);
     let pos = window.outer_position().map_err(|e| e.to_string())?;
     let size = window.inner_size().map_err(|e| e.to_string())?;
     let dx = (width as i32 - size.width as i32) / 2;
     let dy = (height as i32 - size.height as i32) / 2;
     window
-        .set_size(Size::Physical(PhysicalSize::new(width.max(40), height.max(40))))
+        .set_size(Size::Physical(PhysicalSize::new(width, height)))
         .map_err(|e| e.to_string())?;
     window
         .set_position(Position::Physical(PhysicalPosition::new(pos.x - dx, pos.y - dy)))

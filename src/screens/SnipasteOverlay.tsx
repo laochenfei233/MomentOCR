@@ -393,14 +393,21 @@ export default function SnipasteOverlay() {
     const canvas = loupeRef.current;
     const img = imgRef.current;
     if (!canvas || !img) return;
-    canvas.width = canvas.clientWidth * dpr;
-    canvas.height = canvas.clientHeight * dpr;
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, canvas.clientWidth, canvas.clientHeight);
     drawLoupe(ctx, img, cssX, cssY, { dpr, cssW: canvas.clientWidth, cssH: canvas.clientHeight });
   }, [dpr]);
+
+  // 取色层画布尺寸只随 picking 变化：4K 全屏画布每次 mousemove 重新分配太贵
+  useLayoutEffect(() => {
+    if (!picking) return;
+    const canvas = loupeRef.current;
+    if (!canvas) return;
+    canvas.width = canvas.clientWidth * dpr;
+    canvas.height = canvas.clientHeight * dpr;
+  }, [picking, dpr]);
 
   const copyPickedColor = useCallback(async (cssX: number, cssY: number) => {
     const img = imgRef.current;
@@ -613,9 +620,8 @@ export default function SnipasteOverlay() {
     reportPointer('down', e);
   }, [activeTool, selectedId, annotations, picking, copyPickedColor, reportPointer, rect, isInstant, gRect, editing]);
 
-  // 选区拖动/缩放的几何计算（全局物理坐标）。
-  // 夹取边界用「本轮会话全部显示器的并集」：跨屏选区移动时不能按单屏截断。
-  const applySelDrag = useCallback((base: SelDrag['base'], mode: SelHandle, dx: number, dy: number, force: boolean) => {
+  // 选区夹取边界：本轮会话全部显示器的并集（跨屏选区移动时不能按单屏截断）
+  const selBounds = useCallback(() => {
     const ms = monitorsRef.current;
     let left = monitorRef.current.x;
     let top = monitorRef.current.y;
@@ -627,6 +633,12 @@ export default function SnipasteOverlay() {
       right = Math.max(...ms.map((m) => m.x + m.width));
       bottom = Math.max(...ms.map((m) => m.y + m.height));
     }
+    return { left, top, right, bottom };
+  }, [dpr]);
+
+  // 选区拖动/缩放的几何计算（全局物理坐标）
+  const applySelDrag = useCallback((base: SelDrag['base'], mode: SelHandle, dx: number, dy: number, force: boolean) => {
+    const { left, top, right, bottom } = selBounds();
     let { x, y, w, h } = base;
     if (mode === 'move') {
       // 移动只夹位置，不改尺寸（否则贴边拖会把选区越拖越小）
@@ -652,7 +664,7 @@ export default function SnipasteOverlay() {
       }
     }
     adoptRect(x, y, w, h, force);
-  }, [dpr, adoptRect]);
+  }, [selBounds, adoptRect]);
 
   const handleMouseMove = useCallback((e: React.MouseEvent) => {
     setCursor({ x: e.clientX, y: e.clientY });
@@ -893,9 +905,10 @@ export default function SnipasteOverlay() {
         const dy = e.key === 'ArrowUp' ? -step : e.key === 'ArrowDown' ? step : 0;
         const base = { x: gRect.x, y: gRect.y, w: gRect.width, h: gRect.height };
         if (e.shiftKey) {
-          // 固定左上角改尺寸：右键/下键放大，左键/上键缩小
-          const w = Math.max(10, base.w + dx);
-          const h = Math.max(10, base.h + dy);
+          // 固定左上角改尺寸：右键/下键放大，左键/上键缩小；同样夹在显示器并集内
+          const b = selBounds();
+          const w = Math.max(10, Math.min(base.w + dx, b.right - base.x));
+          const h = Math.max(10, Math.min(base.h + dy, b.bottom - base.y));
           adoptRect(base.x, base.y, w, h, true);
         } else {
           applySelDrag(base, 'move', dx, dy, true);
@@ -915,7 +928,7 @@ export default function SnipasteOverlay() {
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [activeTool, undoAnnotation, redoAnnotation, selectedId, picking, stepHistory, selection, rect, gRect, isInstant, applySelDrag, adoptRect, removeAnnotation, setActiveTool, escapeAction]);
+  }, [activeTool, undoAnnotation, redoAnnotation, selectedId, picking, stepHistory, selection, rect, gRect, isInstant, applySelDrag, adoptRect, selBounds, removeAnnotation, setActiveTool, escapeAction]);
 
   // 双击已有文字标注 → 内联编辑
   const handleDoubleClick = useCallback((e: React.MouseEvent) => {
