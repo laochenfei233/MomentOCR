@@ -1,7 +1,9 @@
 {
   "identifier": "main",
   "description": "主窗口：完整命令面与窗口操作（唯一可信的顶层 UI）",
-  "windows": ["main"],
+  "windows": [
+    "main"
+  ],
   "permissions": [
     "core:default",
     "core:window:allow-hide",
@@ -18,6 +20,9 @@
     "core:event:allow-emit",
     "core:event:allow-listen",
     "shell:allow-open",
-    "main-commands"
+    "main-commands",
+    "updater:default",
+    "process:allow-restart",
+    "process:allow-exit"
   ]
 }

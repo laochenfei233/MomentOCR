@@ -55,6 +55,15 @@
       "wix": {
         "language": "zh-CN"
       }
+    },
+    "createUpdaterArtifacts": true
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEQ1NTUwODQ4Qzg5Q0NFNkYKUldSdnpweklTQWhWMWZjYm5GSnBRVCsxcVBDK0RDYitBUm53VkN1TENzK0h1d1JNVVZmZkt5SGYK",
+      "endpoints": [
+        "https://github.com/laochenfei233/MomentOCR/releases/latest/download/latest.json"
+      ]
     }
   }
 }

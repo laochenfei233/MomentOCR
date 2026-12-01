@@ -1,18 +1,18 @@
 import { useState, useEffect, useRef } from 'react';
 import ScreenshotTool from './components/ScreenshotTool';
 import PinPanel from './components/PinPanel';
+import UpdateBanner from './components/UpdateBanner';
+import { useUpdateStore } from './stores/updateStore';
 import FileUploader from './components/FileUploader';
 import OcrResult from './components/OcrResult';
 import Settings from './components/Settings';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
-import { getVersion } from '@tauri-apps/api/app';
 import { useOcrStore } from './stores/ocrStore';
 import { useSettingsStore } from './stores/settingsStore';
 import { builtinPlugins, findPlugin, runOcr } from './plugins';
 import { GOOGLE_TARGET_CODES } from './utils/languages';
 import { validateShortcut, SHORTCUT_ACTION_LABELS, type ShortcutRegistration } from './utils/shortcut';
-import { fetchLatestRelease, cmpVersion } from './utils/updateCheck';
 
 type Tab = 'screenshot' | 'file' | 'settings' | 'snipaste';
 
@@ -290,20 +290,10 @@ function App() {
     }
   };
 
-  const handleCheckUpdate = async () => {
+  const handleCheckUpdate = () => {
     setShowMenu(false);
-    try {
-      const data = await fetchLatestRelease();
-      const currentVersion = await getVersion();
-      if (cmpVersion(data.tagName, currentVersion) > 0) {
-        await invoke<string>('plugin:shell|open', { path: data.url });
-      } else {
-        alert('已是最新版本');
-      }
-    } catch (err: any) {
-      // Tauri 命令的 rejection 是字符串，没有 .message；两种都要能显示真实原因
-      alert(typeof err === 'string' ? err : err?.message || '检查更新失败');
-    }
+    // 应用内更新：结果显示在顶部 UpdateBanner，下载/安装/重启都在应用内完成
+    void useUpdateStore.getState().checkForUpdate();
   };
 
   const handleRestoreHistory = (id: string) => {
@@ -320,6 +310,7 @@ function App() {
           <span className="text-sm font-medium" style={{ color: '#1c1c1e' }}>设置</span>
           <div style={{ width: 60 }} />
         </header>
+      <UpdateBanner />
         <main style={{ flex: 1, overflow: 'hidden' }}><Settings shortcutIssues={shortcutIssues} autostartIssue={autostartIssue} /></main>
       </div>
     );

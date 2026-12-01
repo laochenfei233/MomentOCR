@@ -4,10 +4,10 @@ import { listen } from '@tauri-apps/api/event';
 import { getVersion } from '@tauri-apps/api/app';
 import { useSettingsStore } from '../stores/settingsStore';
 import { useOcrStore } from '../stores/ocrStore';
+import { describeUpdateState, useUpdateStore } from '../stores/updateStore';
 import { builtinPlugins } from '../plugins';
 import { Logo } from './Logo';
 import { DEFAULT_SHORTCUTS, formatShortcut, isMacPlatform, isModifierKeyEvent, shortcutFromKeyboardEvent, validateShortcut } from '../utils/shortcut';
-import { fetchLatestRelease, cmpVersion } from '../utils/updateCheck';
 import { TRANSLATE_TARGETS } from '../utils/languages';
 type SettingsTab = 'general' | 'config' | 'screenshot' | 'api' | 'shortcuts' | 'update' | 'about';
 
@@ -72,9 +72,10 @@ function Settings({ shortcutIssues = {}, autostartIssue = null }: {
   const [engineMsg, setEngineMsg] = useState<Record<string, string | null>>({});
   const [clearCacheMsg, setClearCacheMsg] = useState<string | null>(null);
   const [clearCacheOk, setClearCacheOk] = useState(false);
-  const [updateChecking, setUpdateChecking] = useState(false);
-  const [updateMessage, setUpdateMessage] = useState('');
   const [appVersion, setAppVersion] = useState('…');
+  const updateState = useUpdateStore();
+  const updateBusy = updateState.phase === 'checking' || updateState.phase === 'downloading' || updateState.phase === 'installing';
+  const updateText = describeUpdateState(updateState);
   const [autoStartError, setAutoStartError] = useState<string | null>(null);
   const store = useSettingsStore();
   const { clearHistory } = useOcrStore();
@@ -131,25 +132,6 @@ function Settings({ shortcutIssues = {}, autostartIssue = null }: {
     getVersion().then(setAppVersion).catch(() => setAppVersion(''));
   }, []);
 
-  // 设置页与主窗口菜单共用同一套检查逻辑，结果就地显示而不是 alert
-  const handleCheckUpdate = async () => {
-    setUpdateChecking(true);
-    setUpdateMessage('');
-    try {
-      const data = await fetchLatestRelease();
-      const current = await getVersion();
-      if (cmpVersion(data.tagName, current) > 0) {
-        setUpdateMessage(`发现新版本 v${data.tagName}，已打开发布页`);
-        await invoke<string>('plugin:shell|open', { path: data.url });
-      } else {
-        setUpdateMessage('已是最新版本');
-      }
-    } catch (err: any) {
-      setUpdateMessage(typeof err === 'string' ? err : err?.message || '检查更新失败');
-    } finally {
-      setUpdateChecking(false);
-    }
-  };
 
   const installComponent = async (id: 'ocr' | 'indra' | 'translate', quant?: string) => {
     setEngineBusy(id);
@@ -556,11 +538,17 @@ function Settings({ shortcutIssues = {}, autostartIssue = null }: {
           <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
             <SettingsCard title="版本更新">
               <p style={{ fontSize: 13, color: '#1c1c1e', marginBottom: 8 }}>当前版本: {appVersion}</p>
-              <button onClick={handleCheckUpdate} disabled={updateChecking}
-                style={{ padding: '8px 16px', background: '#007AFF', color: 'white', border: 'none', borderRadius: 12, fontSize: 13, fontWeight: 600, cursor: 'pointer' }}>
-                {updateChecking ? '检查中...' : '检查更新'}
+              <button onClick={() => void updateState.checkForUpdate()} disabled={updateBusy}
+                style={{ padding: '8px 16px', background: updateBusy ? '#AEAEB2' : '#007AFF', color: 'white', border: 'none', borderRadius: 12, fontSize: 13, fontWeight: 600, cursor: updateBusy ? 'default' : 'pointer' }}>
+                {updateState.phase === 'checking' ? '检查中...' : '检查更新'}
               </button>
-              {updateMessage && <p style={{ fontSize: 12, color: '#8E8E93', marginTop: 8 }}>{updateMessage}</p>}
+              {updateText && <p style={{ fontSize: 12, color: updateState.phase === 'error' ? '#B3261E' : '#8E8E93', marginTop: 8 }}>{updateText}</p>}
+              {updateState.phase === 'available' && (
+                <button onClick={() => void updateState.installUpdate()}
+                  style={{ marginLeft: 8, padding: '8px 16px', background: '#34C759', color: 'white', border: 'none', borderRadius: 12, fontSize: 13, fontWeight: 600, cursor: 'pointer' }}>
+                  下载并安装
+                </button>
+              )}
             </SettingsCard>
           </div>
         )}

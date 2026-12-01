@@ -173,6 +173,9 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           # runner 上可能没有 libfuse2，让 linuxdeploy 自解压运行而不是挂载
           APPIMAGE_EXTRACT_AND_RUN: 1
+          # 应用内更新：给安装包生成 .sig（私钥在仓库 secrets 里）
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         with:
           # 只有推 tag 才生成（草稿）release；手动触发仅构建并上传运行页产物，
           # 避免测试运行反复产生草稿，装包直接从 Actions 运行页下载即可。
@@ -207,9 +210,19 @@ jobs:
           if [ -d "$BUNDLE" ]; then
             find "$BUNDLE" -maxdepth 2 -type f \
               \( -name '*.exe' -o -name '*.msi' -o -name '*.dmg' \
-                 -o -name '*.AppImage' -o -name '*.deb' -o -name '*.rpm' \) \
+                 -o -name '*.AppImage' -o -name '*.deb' -o -name '*.rpm' \
+                 -o -name '*.sig' -o -name '*.app.tar.gz' -o -name '*.app.tar.gz.sig' \) \
               -exec cp {} dist-installers/ \;
           fi
+          # 两个 macOS 目标都产出同名 MomentOCR.app.tar.gz：按 Rust target 重命名，
+          # 否则 merge-multiple 时互相覆盖，latest.json 也无法区分架构
+          VERSION="${GITHUB_REF_NAME#v}"
+          for suffix in app.tar.gz app.tar.gz.sig; do
+            f="dist-installers/MomentOCR.${suffix}"
+            if [ -f "$f" ]; then
+              mv "$f" "dist-installers/MomentOCR-${VERSION}-${{ matrix.target }}.${suffix}"
+            fi
+          done
           count=$(find dist-installers -type f | wc -l)
           echo "收集到 $count 个安装包"
           ls -lh dist-installers
@@ -274,6 +287,45 @@ jobs:
           fi
           gh release upload "$TAG" dist-installers/* --clobber
 
+      - name: Generate latest.json for in-app updates
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG="$GITHUB_REF_NAME"
+          VERSION="${TAG#v}"
+          BASE="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}"
+          sig() { cat "dist-installers/$1.sig" | tr -d '\n'; }
+          cat > latest.json <<EOF
+          {
+            "version": "${VERSION}",
+            "notes": "见发布说明：${BASE}",
+            "pub_date": "$(date -u +%Y-%m-%dT%H:%M:%SZ)",
+            "platforms": {
+              "windows-x86_64": {
+                "signature": "$(sig "MomentOCR_${VERSION}_x64-setup.exe")",
+                "url": "${BASE}/MomentOCR_${VERSION}_x64-setup.exe"
+              },
+              "darwin-x86_64": {
+                "signature": "$(sig "MomentOCR-${VERSION}-x86_64-apple-darwin.app.tar.gz")",
+                "url": "${BASE}/MomentOCR-${VERSION}-x86_64-apple-darwin.app.tar.gz"
+              },
+              "darwin-aarch64": {
+                "signature": "$(sig "MomentOCR-${VERSION}-aarch64-apple-darwin.app.tar.gz")",
+                "url": "${BASE}/MomentOCR-${VERSION}-aarch64-apple-darwin.app.tar.gz"
+              },
+              "linux-x86_64": {
+                "signature": "$(sig "MomentOCR_${VERSION}_amd64.AppImage")",
+                "url": "${BASE}/MomentOCR_${VERSION}_amd64.AppImage"
+              }
+            }
+          }
+          EOF
+          python3 -c "import json; json.load(open('latest.json'))"
+          gh release upload "$TAG" latest.json --clobber
+          echo "latest.json uploaded"
+
       - name: Rewrite release notes from changelog
         shell: bash
         env:
@@ -285,4 +337,9 @@ jobs:
             python3 .changelog/changelogger.py notes "$VERSION"
             cat .github/release-notes-footer.md
           } > release-body.md
-          gh release edit "v$VERSION" --notes-file release-body.md
+          IS_DRAFT=$(gh release view "v$VERSION" --json isDraft --jq .isDraft)
+          if [ "$IS_DRAFT" = "true" ]; then
+            gh release edit "v$VERSION" --draft --notes-file release-body.md
+          else
+            gh release edit "v$VERSION" --notes-file release-body.md
+          fi
