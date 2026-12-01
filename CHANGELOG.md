@@ -15,7 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [0.4.0] - 2026-12-01
 
-截图与贴图界面按 Snipaste 重做：玻璃工具栏、选区编辑、样式面板与椭圆工具；安装包改为单一内置运行时版本，并新增 Indra 本地 OCR 引擎。
+截图与贴图界面整体重做：玻璃工具栏、选区编辑、样式面板与椭圆工具；安装包改为单一内置运行时版本，并新增 Indra 本地 OCR 引擎。
 
 ### Added
 
@@ -24,7 +24,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - 从 0.4.0 起只发一个安装包：llama.cpp 推理器与 Python 运行时都内置在安装包里，不再提供标准版 / -local-inference 两种选择。首次启用本地翻译不用再下载约 24 MB 推理器，本地识别组件首次安装也不用再下载约 12 MB 运行时；安装包体积相应变大。
-- 截图与贴图界面整体重做，交互向 Snipaste 靠齐：
+- 截图与贴图界面整体重做：
 
   - 截图工具栏换成浅色玻璃悬浮条，并自动避开屏幕边缘（之前选区靠左时整条会被裁到屏幕外）；颜色与线宽收进图标化的样式面板，删掉了重复的「识别」按钮。
   - 框选后还能拖动选区、拖八个手柄改大小，方向键逐像素微调；光标处有实时坐标，左下角常驻放大镜显示像素颜色（HEX 与 RGB）；取色模式有跟手放大镜。
