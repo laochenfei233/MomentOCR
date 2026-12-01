@@ -2,7 +2,7 @@
 type: changed
 breaking: false
 audience: user
-commits:
+commits: f4f2817
 ---
 截图与贴图界面整体重做，交互向 Snipaste 靠齐：
 

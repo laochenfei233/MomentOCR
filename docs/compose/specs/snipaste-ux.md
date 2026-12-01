@@ -9,6 +9,12 @@ branch: feat/snipaste-ux
 
 ## Report
 
+**What was built** — 截图覆盖层与贴图窗口按 Snipaste 交互重做：玻璃工具栏（自动避让边缘）、选区拖动/八向缩放/方向键微调、十字准线+坐标+常驻放大镜、内联文字、工具热键与撤销重做、真实采样画面的马赛克/模糊；贴图窗口加细描边与系统投影、透明窗口、右键菜单（复制/另存为/置顶/透明度/标注/取色/穿透/关闭）、原生边缘缩放、滚轮缩放、双击关闭，贴图后覆盖层立即收起。
+
+**Verification** — npm run build / tsc 通过；cargo test 24 passed 3 ignored；cargo clippy 无警告；真机 CDP+SendInput 冒烟：工具栏贴左边界时 left=8（不再出屏）、选区拖动 200→350 物理像素、SE 手柄缩放 1200×800→1350×899、方向键 +1px、文字内联输入提交后画布 557 像素、撤销 557→0 / 重做 0→581、马赛克采样出 41 种颜色、贴图 client 原点对齐选区（400,300）、WS_EX_TOPMOST 创建/显示/隐藏后均为真、置顶开关翻转、透明度 0.6 透出桌面、Alt+P 撤穿透徽标且拖动恢复、SE 边原生缩放 +80×60、双击关闭、贴图后主窗口保持隐藏。
+
+**Journey log** — ①贴图窗口 `getCurrentWindow()` 每次渲染返回新对象又进了 effect 依赖，形成 ~900 次/秒的无限渲染循环（旧版即有），改为 ref 稳定引用并让 resize 去重；②单独按 Alt 会切进取色模式，导致 Alt+P 解除穿透的第一次 Alt keydown 把贴图卡在取色态拖不动，改为仅在「无组合键的 Alt 松开」时切换，最终直接从贴图移除 Alt 快捷入口；③无装饰可缩放窗口有 11px 隐形边框，贴图按 outer 落位会整体偏移，改为按 client 原点反推；④文字工具 mousedown 后浏览器默认取焦会把刚挂载的 textarea 立刻 blur，需 preventDefault。
+
 ## [S1] Problem
 
 1. **贴图窗口没有「浮在桌面上的一张图」的观感与操作**：无边框无阴影；创建时若截图覆盖层还开着，贴图与选区完全重合，看起来像没反应；双击是隐藏而不是关闭；没有鼠标缩放、没有右键菜单；开启鼠标穿透后只能靠 Alt+P 恢复（热键被占时等于失联）。
@@ -88,13 +94,13 @@ branch: feat/snipaste-ux
 
 ## Tasks
 
-- [ ] T1: Rust 贴图命令与 ACL（S2.9、S2.6 的 shadow/topmost 兜底、S2.7）(depends: none)
-- [ ] T2: index.css 增加玻璃/工具/菜单/handle 基础样式 (depends: none)
-- [ ] T3: 共享绘制引擎修复马赛克/模糊 + 内联文字组件 (depends: none)
-- [ ] T4: 截图覆盖层：工具栏重构 + 选区移动缩放 + 十字线/尺寸/放大镜 + 热键/撤销 (depends: T2, T3)
-- [ ] T5: 贴图窗口重构：右键菜单 / 缩放 / 双击关闭 / 穿透徽标 / 描边 (depends: T1, T2, T3)
-- [ ] T6: 贴图后收起覆盖层（前端接入 snipaste_finish_pin）(depends: T1, T4)
-- [ ] T7: 验证（tsc+vite、cargo test/clippy、CDP 真机冒烟）与 changelog 片段 (depends: T4, T5, T6)
+- [x] T1: Rust 贴图命令与 ACL（S2.9、S2.6 的 shadow/topmost 兜底、S2.7）(depends: none)
+- [x] T2: index.css 增加玻璃/工具/菜单/handle 基础样式 (depends: none)
+- [x] T3: 共享绘制引擎修复马赛克/模糊 + 内联文字组件 (depends: none)
+- [x] T4: 截图覆盖层：工具栏重构 + 选区移动缩放 + 十字线/尺寸/放大镜 + 热键/撤销 (depends: T2, T3)
+- [x] T5: 贴图窗口重构：右键菜单 / 缩放 / 双击关闭 / 穿透徽标 / 描边 (depends: T1, T2, T3)
+- [x] T6: 贴图后收起覆盖层（前端接入 snipaste_finish_pin）(depends: T1, T4)
+- [x] T7: 验证（tsc+vite、cargo test/clippy、CDP 真机冒烟）与 changelog 片段 (depends: T4, T5, T6)
 
 ## [S4] Acceptance
 
