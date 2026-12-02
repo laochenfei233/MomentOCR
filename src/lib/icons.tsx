@@ -212,3 +212,27 @@ export const IconStyle = ({ size }: { size?: number }) => (
     <line x1="17" y1="16" x2="23" y2="16" />
   </Icon>
 );
+
+// 长截图（滚动拼接）：顶部取景框 + 向下敞口延展侧轨 + 居中双向下箭头
+export const IconLongScreenshot = ({ size }: { size?: number }) => (
+  <Icon size={size}>
+    <path d="M5 10V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v5" />
+    <line x1="5" y1="14" x2="5" y2="17" />
+    <line x1="19" y1="14" x2="19" y2="17" />
+    <polyline points="9 11 12 14 15 11" />
+    <polyline points="9 17 12 20 15 17" />
+  </Icon>
+);
+
+export const IconPlay = ({ size }: { size?: number }) => (
+  <Icon size={size}>
+    <polygon points="6 4 20 12 6 20 6 4" />
+  </Icon>
+);
+
+export const IconPause = ({ size }: { size?: number }) => (
+  <Icon size={size}>
+    <rect x="6" y="4" width="4" height="16" rx="1" />
+    <rect x="14" y="4" width="4" height="16" rx="1" />
+  </Icon>
+);

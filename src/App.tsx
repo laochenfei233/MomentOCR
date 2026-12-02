@@ -82,15 +82,12 @@ function App() {
         case 'snipaste':
           handleSnipaste();
           break;
-        case 'long-screenshot':
-          handleLongScreenshot();
-          break;
       }
     });
     return () => { unlisten.then((fn) => fn()); };
   }, []);
 
-  // snipaste overlay 的 OCR / 长截图结果：路径 → 走主识别管线（结果进 OcrResult 与历史）
+  // snipaste overlay / 长截图预览窗的 OCR 结果：路径 → 走主识别管线（结果进 OcrResult 与历史）
   useEffect(() => {
     const runSnipasteOcr = async (imagePath: string) => {
       const { setProcessing, setResult, addToHistory } = useOcrStore.getState();
@@ -114,8 +111,7 @@ function App() {
     // 识别结果的家在「截图识别」标签页：识别一触发就切过去
     const goHome = () => { setTab('screenshot'); setShowSettings(false); };
     const u1 = listen<{ path: string }>('snipaste-ocr', (e) => { goHome(); runSnipasteOcr(e.payload.path); });
-    const u2 = listen<{ path: string }>('snipaste-stitched', (e) => { goHome(); runSnipasteOcr(e.payload.path); });
-    return () => { u1.then((fn) => fn()); u2.then((fn) => fn()); };
+    return () => { u1.then((fn) => fn()); };
   }, []);
 
   // 开机自启：系统里的启动项会被卸载/重装清掉（覆盖安装时 NSIS 会删除 Run 键），
@@ -247,14 +243,6 @@ function App() {
     }
   };
 
-  const handleLongScreenshot = async () => {
-    try {
-      await invoke('start_long_screenshot');
-    } catch (err) {
-      console.error('Long screenshot failed:', err);
-    }
-  };
-
   // 供快捷键调用最新版本的 handler
   translateRef.current = handleTranslate;
   copyRef.current = handleCopy;
@@ -330,9 +318,6 @@ function App() {
         <button className={`tool-btn ${tab === 'snipaste' && !showSettings ? 'active' : ''}`} title="截图贴图" onClick={() => { setTab('snipaste'); setShowSettings(false); handleSnipaste(); }}>
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><rect x="3" y="3" width="18" height="18" rx="2" ry="2"/><circle cx="8.5" cy="8.5" r="1.5"/><polyline points="21 15 16 10 5 21"/></svg>
         </button>
-        {/* 长截图暂下线：抓下一帧时覆盖层只隐藏 150ms，用户没机会滚动页面，
-            拼出来的是同一屏。功能代码保留（start_long_screenshot / long 会话），
-            重新设计交互后再放回来。 */}
         <div className="flex-1" />
         <button className="tool-btn" title="翻译" onClick={handleTranslate}>
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M5 8l6 6"/><path d="M4 14l6-6 2-3"/><path d="M2 5h12"/><path d="M7 2v3"/><path d="M22 22l-5-10-5 10"/><path d="M14 18h6"/></svg>
