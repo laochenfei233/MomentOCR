@@ -55,6 +55,8 @@ objc2 = "0.6"
 windows = { version = "0.58", features = [
     "Win32_Foundation",
     "Win32_UI_WindowsAndMessaging",
+    # SendInput 滚轮（长截图自动滚动）
+    "Win32_UI_Input_KeyboardAndMouse",
     "Win32_Graphics_Dwm",
     # DXGI Desktop Duplication 抓屏（比 GDI BitBlt 快一个数量级）
     "Win32_Graphics_Direct3D",

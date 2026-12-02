@@ -4,6 +4,7 @@ mod dxgi_capture;
 mod local_engine;
 mod overlay;
 mod recognizer;
+mod scroll_capture;
 mod scroll_stitch;
 mod translate_engine;
 mod snipaste;
@@ -440,7 +441,6 @@ fn register_shortcuts(app: tauri::AppHandle, shortcuts: HashMap<String, String>)
                     let mode = match action_owned.as_str() {
                         "screenshot" => Some(SnipasteMode::Instant),
                         "snipaste" => Some(SnipasteMode::Toolbar),
-                        "long-screenshot" => Some(SnipasteMode::Long),
                         _ => None,
                     };
                     if let Some(mode) = mode {
@@ -527,7 +527,7 @@ static SESSION_SEQ: AtomicU64 = AtomicU64::new(0);
 /// 会话互斥：抓屏 + 建窗要几百毫秒，期间第二次热键不能并发再起一轮
 static SESSION_LOCK: AtomicBool = AtomicBool::new(false);
 
-/// 当前会话模式（0=无 1=instant 2=toolbar 3=long）。前端挂载时查它对齐状态：
+/// 当前会话模式（0=无 1=instant 2=toolbar）。前端挂载时查它对齐状态：
 /// 预创建窗口可能错过 session-reset 事件。
 static SESSION_MODE: AtomicU8 = AtomicU8::new(0);
 
@@ -535,7 +535,6 @@ fn mode_code(mode: SnipasteMode) -> u8 {
     match mode {
         SnipasteMode::Instant => 1,
         SnipasteMode::Toolbar => 2,
-        SnipasteMode::Long => 3,
     }
 }
 
@@ -545,7 +544,6 @@ fn snipaste_session_snapshot() -> serde_json::Value {
     let mode = match SESSION_MODE.load(Ordering::SeqCst) {
         1 => Some("instant"),
         2 => Some("toolbar"),
-        3 => Some("long"),
         _ => None,
     };
     serde_json::json!({ "active": snipaste::session_active(), "mode": mode })
@@ -557,8 +555,6 @@ enum SnipasteMode {
     Instant,
     /// 工具栏模式（标注/保存/贴图/识别）
     Toolbar,
-    /// 长截图（锁光标屏续拍）
-    Long,
 }
 
 impl SnipasteMode {
@@ -566,7 +562,6 @@ impl SnipasteMode {
         match self {
             SnipasteMode::Instant => "instant",
             SnipasteMode::Toolbar => "toolbar",
-            SnipasteMode::Long => "long",
         }
     }
 }
@@ -1006,22 +1001,14 @@ fn geom_log(msg: &str) {
     let _ = writeln!(f, "{msg}");
 }
 
-/// 抓本次会话的帧（长截图锁光标屏，其余全部屏）。Windows 上走 DXGI，约 40ms。
+/// 抓本次会话的帧（全部屏支持跨屏拖选）。Windows 上走 DXGI，约 40ms。
 fn capture_session_frames(
     app: &tauri::AppHandle,
-    mode: SnipasteMode,
     t0: std::time::Instant,
 ) -> Option<Vec<snipaste::Frame>> {
-    let frames = if mode == SnipasteMode::Long {
-        match snipaste::capture_session_monitor(app) {
-            Ok(frame) => vec![frame],
-            Err(_) => return None,
-        }
-    } else {
-        match snipaste::capture_all_monitors(app) {
-            Ok(frames) => frames,
-            Err(_) => return None,
-        }
+    let frames = match snipaste::capture_all_monitors(app) {
+        Ok(frames) => frames,
+        Err(_) => return None,
     };
     timing_log(t0, "capture done");
     geom_log(&format!(
@@ -1032,6 +1019,10 @@ fn capture_session_frames(
 }
 
 fn start_overlay_session_inner(app: &tauri::AppHandle, mode: SnipasteMode) -> Result<(), String> {
+    // 长截图进行中时拒绝并发截图会话（辅助窗会被覆盖层盖住、状态互踩）
+    if scroll_capture::session_active() {
+        return Err("长截图进行中，请先完成或取消".to_string());
+    }
     let t0 = std::time::Instant::now();
     snipaste::clear_session();
     snipaste::touch_activity();
@@ -1046,28 +1037,11 @@ fn start_overlay_session_inner(app: &tauri::AppHandle, mode: SnipasteMode) -> Re
         return Err("screen capture permission not granted".to_string());
     }
 
-    let cursor = app.cursor_position().map_err(|e| e.to_string())?;
+    let cursor = app.cursor_position().map_err(|e: tauri::Error| e.to_string())?;
 
     // 1) 先只枚举显示器几何（几毫秒）：建窗与抓屏因此可以并行，
     //    窗口不必等抓屏/编码，抓屏也不必等建窗。
-    let infos: Vec<snipaste::MonitorInfo> = if mode == SnipasteMode::Long {
-        // 长截图锁光标所在屏
-        snipaste::SnipasteManager::clear_long_screenshot_paths();
-        let all = snipaste::enumerate_monitors(app).map_err(|e: anyhow::Error| e.to_string())?;
-        let target = all
-            .iter()
-            .find(|m| {
-                cursor.x >= m.x as f64
-                    && cursor.x < (m.x + m.width as i32) as f64
-                    && cursor.y >= m.y as f64
-                    && cursor.y < (m.y + m.height as i32) as f64
-            })
-            .or_else(|| all.first())
-            .cloned()
-            .ok_or_else(|| "找不到可用屏幕".to_string())?;
-        snipaste::set_session_monitor(target.x, target.y, target.width, target.height, target.scale);
-        vec![target]
-    } else {
+    let infos: Vec<snipaste::MonitorInfo> = {
         snipaste::enumerate_monitors(app).map_err(|e: anyhow::Error| e.to_string())?
     };
 
@@ -1138,7 +1112,7 @@ fn start_overlay_session_inner(app: &tauri::AppHandle, mode: SnipasteMode) -> Re
     //    这样「必要时建覆盖层窗口」的 build() 会把请求交给空闲的主线程处理；
     //    以前同步命令跑在主线程，从主线程调 build() 会与预创建任务互相等死。
     //    必须先抓屏再 show，否则会把覆盖层自己拍进冻结画面。
-    let Some(frames) = capture_session_frames(app, mode, t0) else {
+    let Some(frames) = capture_session_frames(app, t0) else {
         teardown_session(app);
         return Err("抓屏失败".to_string());
     };
@@ -1154,7 +1128,7 @@ fn start_overlay_session_inner(app: &tauri::AppHandle, mode: SnipasteMode) -> Re
     let seq = SESSION_SEQ.load(Ordering::SeqCst);
     let app_enc = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        encode_frames(&app_enc, frames, cursor_index, mode, seq, t0);
+        encode_frames(&app_enc, frames, cursor_index, seq, t0);
     });
 
     start_idle_timeout(app);
@@ -1167,7 +1141,6 @@ fn encode_frames(
     app: &tauri::AppHandle,
     frames: Vec<snipaste::Frame>,
     cursor_index: usize,
-    mode: SnipasteMode,
     seq: u64,
     t0: std::time::Instant,
 ) {
@@ -1187,7 +1160,7 @@ fn encode_frames(
                     let _ = app.emit("snipaste-frame-ready", i);
                 }
 
-                // 2) 无损 PNG 落盘（OCR 与历史回放/长截图续拍用）
+                // 2) 无损 PNG 落盘（OCR 与历史回放用）
                 if stale() {
                     return;
                 }
@@ -1199,9 +1172,6 @@ fn encode_frames(
                     if snipaste::SnipasteManager::save_to_file(&png, &path).is_ok() {
                         timing_log(t0, &format!("png saved (screen {i})"));
                         let path_str = path.to_string_lossy().to_string();
-                        if mode == SnipasteMode::Long {
-                            snipaste::SnipasteManager::add_long_screenshot_path(path_str.clone());
-                        }
                         snipaste::set_session_monitor_path(i, path_str.clone());
                         if i == cursor_index {
                             snipaste::SnipasteManager::set_last_screenshot(path_str.clone());
@@ -1234,22 +1204,11 @@ fn finish_instant_ocr(app: &tauri::AppHandle, rect: (f64, f64, f64, f64)) -> Res
 async fn start_snipaste(app: tauri::AppHandle, mode: Option<String>) -> Result<(), String> {
     let mode = match mode.as_deref() {
         Some("instant") => SnipasteMode::Instant,
-        Some("long") => SnipasteMode::Long,
         _ => SnipasteMode::Toolbar,
     };
     // 失败统一广播给主窗口（App.tsx 的 snipaste-error 监听负责让用户看见），
     // 别让热键这类不过工具栏的入口静默失败
     if let Err(e) = start_overlay_session(&app, mode) {
-        let _ = app.emit("snipaste-error", e.clone());
-        return Err(e);
-    }
-    Ok(())
-}
-
-/// 兼容既有前端入口：长截图独立命令（同 start_snipaste，必须 async）
-#[tauri::command]
-async fn start_long_screenshot(app: tauri::AppHandle) -> Result<(), String> {
-    if let Err(e) = start_overlay_session(&app, SnipasteMode::Long) {
         let _ = app.emit("snipaste-error", e.clone());
         return Err(e);
     }
@@ -1380,55 +1339,128 @@ fn snipaste_crop_region(x: u32, y: u32, width: u32, height: u32) -> Result<Strin
     Ok(crop_path.to_string_lossy().to_string())
 }
 
-#[tauri::command]
-fn snipaste_stitch_screenshots() -> Result<String, String> {
-    let paths = snipaste::SnipasteManager::get_long_screenshot_paths();
-    if paths.is_empty() {
-        return Err("No screenshots to stitch".to_string());
+// ============ 长截图（滚动拼接）命令 ============
+// 全部走 scroll_capture 模块；命令只做调用方窗口校验后转发。
+
+fn ensure_scroll_caller(window: &tauri::Window, allowed: &[&str]) -> Result<(), String> {
+    let label = window.label();
+    if allowed.contains(&label) {
+        Ok(())
+    } else {
+        Err(format!("窗口 {label} 无权调用长截图命令"))
     }
-    
-    let stitched = snipaste::SnipasteManager::stitch_screenshots(&paths)
-        .map_err(|e| e.to_string())?;
-    
-    let stitch_path = snipaste::SnipasteManager::generate_temp_path("stitched");
-    snipaste::SnipasteManager::save_to_file(&stitched, &stitch_path)
-        .map_err(|e| e.to_string())?;
-    
-    Ok(stitch_path.to_string_lossy().to_string())
 }
 
 #[tauri::command]
-async fn snipaste_capture_next(app: tauri::AppHandle) -> Result<String, String> {
-    // 隐藏覆盖窗口，避免把 overlay 自己拍进去
-    let overlays = overlay_windows(&app);
-    for w in &overlays {
-        w.hide().map_err(|e| e.to_string())?;
+async fn scroll_capture_start(
+    window: tauri::Window,
+    app: tauri::AppHandle,
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+) -> Result<(), String> {
+    if !window.label().starts_with(OVERLAY_PREFIX) {
+        return Err(format!("窗口 {} 无权启动长截图", window.label()));
     }
-    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    scroll_capture::start_session(&app, (x, y, width, height)).await
+}
 
-    // 捕获会话显示器（长截图锁定同一块屏）
-    let result = (|| -> Result<String, String> {
-        let cap = snipaste::capture_session_monitor(&app)
-            .map_err(|e: anyhow::Error| e.to_string())?;
-        // 长截图是手动步进流程，同步编码一帧的耗时可接受
-        let png = snipaste::encode_png(&cap)
-            .map_err(|e: anyhow::Error| e.to_string())?;
-        let path = snipaste::SnipasteManager::generate_temp_path("longshot");
-        snipaste::SnipasteManager::save_to_file(&png, &path)
-            .map_err(|e: anyhow::Error| e.to_string())?;
-        let path_str = path.to_string_lossy().to_string();
-        snipaste::SnipasteManager::add_long_screenshot_path(path_str.clone());
-        snipaste::SnipasteManager::set_last_screenshot(path_str.clone());
-        snipaste::push_history(path_str.clone());
-        Ok(path_str)
-    })();
+#[tauri::command]
+fn scroll_capture_get_state(
+    window: tauri::Window,
+) -> Result<scroll_capture::ScrollStateSnapshot, String> {
+    ensure_scroll_caller(
+        &window,
+        &[
+            scroll_capture::SCROLL_FRAME_LABEL,
+            scroll_capture::SCROLL_HUD_LABEL,
+        ],
+    )?;
+    Ok(scroll_capture::state_snapshot())
+}
 
-    // 恢复覆盖窗口
-    for w in &overlays {
-        let _ = w.show();
-        let _ = w.set_focus();
-    }
-    result
+#[tauri::command]
+async fn scroll_capture_set_auto(
+    window: tauri::Window,
+    app: tauri::AppHandle,
+    enabled: bool,
+) -> Result<(), String> {
+    ensure_scroll_caller(&window, &[scroll_capture::SCROLL_HUD_LABEL])?;
+    scroll_capture::set_auto_scroll(&app, enabled).await
+}
+
+#[tauri::command]
+async fn scroll_capture_finish(
+    window: tauri::Window,
+    app: tauri::AppHandle,
+) -> Result<String, String> {
+    ensure_scroll_caller(&window, &[scroll_capture::SCROLL_HUD_LABEL])?;
+    scroll_capture::finish_session(&app).await
+}
+
+#[tauri::command]
+fn scroll_capture_cancel(window: tauri::Window, app: tauri::AppHandle) -> Result<(), String> {
+    ensure_scroll_caller(
+        &window,
+        &[
+            scroll_capture::SCROLL_HUD_LABEL,
+            scroll_capture::SCROLL_FRAME_LABEL,
+        ],
+    )?;
+    scroll_capture::cancel_session(&app);
+    Ok(())
+}
+
+#[tauri::command]
+fn scroll_hud_start_drag(window: tauri::Window) -> Result<(), String> {
+    ensure_scroll_caller(&window, &[scroll_capture::SCROLL_HUD_LABEL])?;
+    window.start_dragging().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn scroll_capture_preview_image(window: tauri::Window) -> Result<Option<String>, String> {
+    ensure_scroll_caller(&window, &[scroll_capture::SCROLL_HUD_LABEL])?;
+    Ok(scroll_capture::preview_image())
+}
+
+#[tauri::command]
+fn scroll_preview_get_result(
+    window: tauri::Window,
+) -> Result<scroll_capture::ScrollPreviewData, String> {
+    ensure_scroll_caller(&window, &[scroll_capture::SCROLL_PREVIEW_LABEL])?;
+    scroll_capture::preview_result_data()
+}
+
+#[tauri::command]
+fn scroll_preview_save(window: tauri::Window) -> Result<String, String> {
+    ensure_scroll_caller(&window, &[scroll_capture::SCROLL_PREVIEW_LABEL])?;
+    scroll_capture::save_result_to_desktop()
+}
+
+#[tauri::command]
+fn scroll_preview_copy(window: tauri::Window) -> Result<(), String> {
+    ensure_scroll_caller(&window, &[scroll_capture::SCROLL_PREVIEW_LABEL])?;
+    scroll_capture::copy_result_to_clipboard()
+}
+
+#[tauri::command]
+async fn scroll_preview_pin(window: tauri::Window, app: tauri::AppHandle) -> Result<(), String> {
+    ensure_scroll_caller(&window, &[scroll_capture::SCROLL_PREVIEW_LABEL])?;
+    scroll_capture::pin_result(&app).await
+}
+
+#[tauri::command]
+fn scroll_preview_ocr(window: tauri::Window, app: tauri::AppHandle) -> Result<(), String> {
+    ensure_scroll_caller(&window, &[scroll_capture::SCROLL_PREVIEW_LABEL])?;
+    scroll_capture::ocr_result(&app)
+}
+
+#[tauri::command]
+fn scroll_preview_close(window: tauri::Window, app: tauri::AppHandle) -> Result<(), String> {
+    ensure_scroll_caller(&window, &[scroll_capture::SCROLL_PREVIEW_LABEL])?;
+    scroll_capture::close_preview_window(&app);
+    Ok(())
 }
 
 #[tauri::command]
@@ -1756,8 +1788,8 @@ pub fn run() {
             ocr_custom_vision, ocr_claude, list_models, set_autostart, get_autostart, clear_temp_cache,
             register_shortcuts, set_tray_behavior, set_dock_hidden,
             focus_main_window, quit_app,
-            start_snipaste, start_long_screenshot, snipaste_crop_region,
-            snipaste_stitch_screenshots, snipaste_capture_next, snipaste_save_screenshot,
+            start_snipaste, snipaste_crop_region,
+            snipaste_save_screenshot,
             snipaste_copy_to_clipboard, snipaste_get_screenshot_base64,
             snipaste_create_pin, snipaste_finish, snipaste_finish_pin, snipaste_get_pin_image,
             snipaste_list_pins, snipaste_set_pin_visible, snipaste_close_pin,
@@ -1766,7 +1798,12 @@ pub fn run() {
             snipaste_toggle_mouse_through, snipaste_detect_window, snipaste_history_step,
             snipaste_get_monitor_display_base64, snipaste_get_monitors, snipaste_select_event,
             snipaste_session_snapshot, snipaste_report_viewport,
-            snipaste_crop_session, snipaste_cancel
+            snipaste_crop_session, snipaste_cancel,
+            scroll_capture_start, scroll_capture_get_state, scroll_capture_set_auto,
+            scroll_capture_finish, scroll_capture_cancel, scroll_capture_preview_image,
+            scroll_hud_start_drag,
+            scroll_preview_get_result, scroll_preview_save, scroll_preview_copy,
+            scroll_preview_pin, scroll_preview_ocr, scroll_preview_close
         ])
         .on_window_event(|window, event| {
             let label = window.label().to_string();
@@ -1791,6 +1828,15 @@ pub fn run() {
                 && snipaste::session_active()
             {
                 cancel_session(window.app_handle());
+            }
+            // 长截图辅助窗被系统方式关掉（Alt+F4 等）时同步清理会话，
+            // 避免残留 SCROLL_LOCK 或内存画布；预览窗关闭也清结果缓存
+            if matches!(event, tauri::WindowEvent::Destroyed) && label.starts_with("scroll-") {
+                if label == scroll_capture::SCROLL_PREVIEW_LABEL {
+                    scroll_capture::clear_preview_cache();
+                } else if scroll_capture::session_active() {
+                    scroll_capture::cancel_session(window.app_handle());
+                }
             }
         })
         .setup(|app| {

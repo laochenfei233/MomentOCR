@@ -1,0 +1,9 @@
+{
+  "identifier": "scroll",
+  "description": "长截图窗口（外框/HUD/预览）：应用命令经窗口 label 自校验，不给 core:window 破坏性授权",
+  "windows": ["scroll-frame", "scroll-hud", "scroll-preview"],
+  "permissions": [
+    "core:default",
+    "scroll-commands"
+  ]
+}

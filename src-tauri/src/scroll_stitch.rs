@@ -276,10 +276,10 @@ impl ScrollStitcher {
                     sy += step_y;
                 }
                 let dst = (ty * tw as usize + tx) * 4;
-                if cnt > 0 {
-                    thumb[dst] = (sb / cnt) as u8;
-                    thumb[dst + 1] = (sg / cnt) as u8;
-                    thumb[dst + 2] = (sr / cnt) as u8;
+                if let Some(b) = sb.checked_div(cnt) {
+                    thumb[dst] = b as u8;
+                    thumb[dst + 1] = sg.checked_div(cnt).unwrap_or(0) as u8;
+                    thumb[dst + 2] = sr.checked_div(cnt).unwrap_or(0) as u8;
                     thumb[dst + 3] = 255;
                 }
             }
@@ -535,8 +535,12 @@ fn build_row_profiles(
                 cnt += 1;
                 x += step;
             }
-            if cnt > 0 {
-                *slot = [(sb / cnt) as u8, (sg / cnt) as u8, (sr / cnt) as u8];
+            if let Some(b) = sb.checked_div(cnt) {
+                *slot = [
+                    b as u8,
+                    sg.checked_div(cnt).unwrap_or(0) as u8,
+                    sr.checked_div(cnt).unwrap_or(0) as u8,
+                ];
             }
         }
         let energy = row_horizontal_energy(frame, y, x_start, x_end);
