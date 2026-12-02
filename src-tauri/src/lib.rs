@@ -4,6 +4,7 @@ mod dxgi_capture;
 mod local_engine;
 mod overlay;
 mod recognizer;
+mod scroll_stitch;
 mod translate_engine;
 mod snipaste;
 
