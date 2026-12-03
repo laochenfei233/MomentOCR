@@ -34,6 +34,12 @@ body {
   -webkit-font-smoothing: antialiased;
 }
 
+/* 长截图透明窗口（scroll-frame/scroll-hud）：index.html 的内联脚本在首帧绘制前
+   给 <html> 打 data-transparent-bg，这里据此关掉不透明底色，避免采集循环拍到闪现帧 */
+html[data-transparent-bg] body {
+  background: transparent;
+}
+
 /* ========== 布局 ========== */
 .app-container {
   display: flex;

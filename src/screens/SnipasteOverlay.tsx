@@ -556,7 +556,11 @@ export default function SnipasteOverlay() {
     ctx.clearRect(0, 0, cssW, cssH);
     // 与 render 里的 showMagnifier 同条件：隐藏时别白画
     if (!imageSrc || !cursor || picking || editing || activeTool) return;
-    drawMagnifier(ctx, imgRef.current, cursor.x, cursor.y, { cssW, cssH, dpr, margin: 0 });
+    try {
+      drawMagnifier(ctx, imgRef.current, cursor.x, cursor.y, { cssW, cssH, dpr, margin: 0 });
+    } catch {
+      // data: URL 解码竞态（naturalWidth=0）时跳过本帧，图片 onLoad 后自然恢复
+    }
   }, [cursor, imageSrc, dpr, picking, editing, activeTool]);
 
   // 工具栏尺寸实测（首次渲染与字号变化时更新落位）

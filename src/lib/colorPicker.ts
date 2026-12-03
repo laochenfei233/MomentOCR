@@ -17,6 +17,11 @@ export function getPixelSource(img: HTMLImageElement): { canvas: HTMLCanvasEleme
   if (cached && cached.src === img.src) {
     return cached;
   }
+  // data: URL 刚赋值还未解码完时 naturalWidth 为 0，此时 getImageData 会抛
+  // IndexSizeError 把整棵覆盖层树打崩——调用方（放大镜 effect 等）须在解码完成后再取
+  if (img.naturalWidth === 0 || img.naturalHeight === 0) {
+    throw new Error('image not decoded yet');
+  }
   const canvas = document.createElement('canvas');
   canvas.width = img.naturalWidth;
   canvas.height = img.naturalHeight;
@@ -156,7 +161,15 @@ export function drawMagnifier(
     return;
   }
 
-  const { data } = getPixelSource(img);
+  let pixelData: { canvas: HTMLCanvasElement; data: ImageData };
+  try {
+    pixelData = getPixelSource(img);
+  } catch {
+    // data: URL 还在解码（naturalWidth === 0），先画空占位等下一帧
+    ctx.restore();
+    return;
+  }
+  const { data } = pixelData;
   const half = Math.floor(grid / 2);
   const srcX = Math.round(cssX * opts.dpr);
   const srcY = Math.round(cssY * opts.dpr);

@@ -226,8 +226,8 @@ impl ScrollStitcher {
         use jpeg_encoder::{ColorType, Encoder};
 
         let tw = self.width.min(max_width.max(1)).max(1);
-        let scaled_h = (((self.canvas_height as u64) * (tw as u64)) / (self.width as u64))
-            .max(1) as u32;
+        let scaled_h =
+            (((self.canvas_height as u64) * (tw as u64)) / (self.width as u64)).max(1) as u32;
         let th = scaled_h.min(max_height.max(1)).max(1);
 
         // 若缩后仍超过 max_height，从画布尾部截取对应源行区间
@@ -406,7 +406,11 @@ fn row_mean_bgr(frame: &Frame, y: u32, x_start: u32, x_end: u32) -> [f32; 3] {
     if cnt == 0 {
         [0.0; 3]
     } else {
-        [sb as f32 / cnt as f32, sg as f32 / cnt as f32, sr as f32 / cnt as f32]
+        [
+            sb as f32 / cnt as f32,
+            sg as f32 / cnt as f32,
+            sr as f32 / cnt as f32,
+        ]
     }
 }
 
@@ -575,7 +579,9 @@ fn find_scroll_offset(
 ) -> Option<u32> {
     let content_h = content_bottom.saturating_sub(content_top);
     let min_dy = 4u32;
-    let min_overlap = (content_h / 8).clamp(24, 96).min(content_h.saturating_sub(min_dy));
+    let min_overlap = (content_h / 8)
+        .clamp(24, 96)
+        .min(content_h.saturating_sub(min_dy));
     let max_dy = content_h.saturating_sub(min_overlap);
     if max_dy < min_dy {
         return None;
@@ -1050,10 +1056,18 @@ mod tests {
         let mut f1 = slice_frame(&page, w, 110, vh);
         // 右侧 14px 滚动条槽 + 不同位置的滑块
         paint_rect(&mut f0, w - 14, 0, 14, vh, |_, y| {
-            if (10..70).contains(&y) { [110, 110, 110] } else { [240, 240, 240] }
+            if (10..70).contains(&y) {
+                [110, 110, 110]
+            } else {
+                [240, 240, 240]
+            }
         });
         paint_rect(&mut f1, w - 14, 0, 14, vh, |_, y| {
-            if (90..150).contains(&y) { [110, 110, 110] } else { [240, 240, 240] }
+            if (90..150).contains(&y) {
+                [110, 110, 110]
+            } else {
+                [240, 240, 240]
+            }
         });
 
         let mut stitcher = ScrollStitcher::new(f0).unwrap();
@@ -1117,7 +1131,9 @@ mod tests {
         let _ = stitcher.push_frame(slice_frame(&page, w, 200, vh)).unwrap();
 
         let b64 = stitcher.encode_preview_jpeg(200, 1600).unwrap();
-        let bytes = base64::engine::general_purpose::STANDARD.decode(&b64).unwrap();
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(&b64)
+            .unwrap();
         // JPEG SOI 魔数 0xFF 0xD8
         assert!(bytes.len() > 100);
         assert_eq!(&bytes[..2], &[0xFF, 0xD8]);

@@ -5,6 +5,19 @@
     <link rel="icon" type="image/png" href="/icon.png" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>MomentOCR</title>
+    <script>
+      // 长截图辅助窗（scroll-frame/scroll-hud）要求透明窗口背景。必须在首帧绘制前
+      // 就把 <html> 标记出来：module 脚本是 deferred 的，等它跑完 body 已经按
+      // index.css 的不透明底色画过一帧，长截图采集循环会把这帧不透明闪现抓进去。
+      // Tauri 的初始化脚本先于页面脚本注入，这里同步读 label 并打属性最可靠。
+      try {
+        var meta = window.__TAURI_INTERNALS__ && window.__TAURI_INTERNALS__.metadata;
+        var label = meta && meta.currentWindow && meta.currentWindow.label;
+        if (label === 'scroll-frame' || label === 'scroll-hud') {
+          document.documentElement.setAttribute('data-transparent-bg', '');
+        }
+      } catch (e) { /* 主窗口与普通浏览器环境不打属性 */ }
+    </script>
   </head>
   <body>
     <div id="root"></div>

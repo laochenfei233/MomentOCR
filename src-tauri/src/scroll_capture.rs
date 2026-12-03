@@ -288,7 +288,11 @@ fn adaptive_wheel_step(region_height: u32) -> i32 {
 }
 
 /// 从目标显示器整屏帧裁剪选区（先把全局物理坐标换算为显示器局部坐标）
-fn crop_frame_local(full: &Frame, monitor: &MonitorInfo, rect: (i32, i32, u32, u32)) -> Result<Frame> {
+fn crop_frame_local(
+    full: &Frame,
+    monitor: &MonitorInfo,
+    rect: (i32, i32, u32, u32),
+) -> Result<Frame> {
     let (rx, ry, rw, rh) = rect;
     let lx = rx - monitor.x;
     let ly = ry - monitor.y;
@@ -469,7 +473,9 @@ pub async fn start_session(
     rect: (i32, i32, u32, u32),
 ) -> Result<(), String> {
     if rect.2 < MIN_REGION_PX || rect.3 < MIN_REGION_PX {
-        return Err(format!("选区太小（需至少 {MIN_REGION_PX}×{MIN_REGION_PX} 像素）"));
+        return Err(format!(
+            "选区太小（需至少 {MIN_REGION_PX}×{MIN_REGION_PX} 像素）"
+        ));
     }
     if SCROLL_LOCK
         .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
@@ -496,18 +502,39 @@ async fn start_session_inner(
     // 清掉上次残留的辅助窗（若有）
     destroy_and_wait(app, &[SCROLL_FRAME_LABEL, SCROLL_HUD_LABEL]).await;
 
-    // 收起普通截图覆盖层（保留窗口复用），保持主窗口隐藏
+    // 收起普通截图覆盖层（保留窗口复用），保持主窗口隐藏。
+    // start_session 跑在工作线程，w.hide() 会排队到主线程：若不等隐藏落地就抓首帧，
+    // Frame 0 会拍到暗色覆盖层遮罩，导致后续实时帧永远拼不上。
+    // 因此 Windows 上先同步 cloak 全部覆盖层 → hide → 等 is_visible()==false → 解除 cloak → DwmFlush。
+    let overlays = crate::overlay_windows(app);
+    #[cfg(windows)]
+    for w in &overlays {
+        platform::set_window_cloaked(w, true);
+    }
     crate::teardown_session_hidden(app);
-    platform::dwm_flush_twice();
+    for _ in 0..40 {
+        if overlays.iter().all(|w| !w.is_visible().unwrap_or(false)) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    #[cfg(windows)]
+    {
+        for w in &overlays {
+            platform::set_window_cloaked(w, false);
+        }
+        platform::dwm_flush_twice();
+    }
     #[cfg(not(windows))]
-    tokio::time::sleep(Duration::from_millis(40)).await;
+    tokio::time::sleep(Duration::from_millis(60)).await;
 
     // 抓取首帧（放到阻塞线程池）
     let mon_first = monitor.clone();
-    let first_frame = tauri::async_runtime::spawn_blocking(move || capture_region(&mon_first, rect))
-        .await
-        .map_err(|e| format!("抓屏任务异常：{e}"))?
-        .map_err(|e| format!("抓取首帧失败：{e}"))?;
+    let first_frame =
+        tauri::async_runtime::spawn_blocking(move || capture_region(&mon_first, rect))
+            .await
+            .map_err(|e| format!("抓屏任务异常：{e}"))?
+            .map_err(|e| format!("抓取首帧失败：{e}"))?;
 
     let stitcher = ScrollStitcher::new(first_frame).map_err(|e| e.to_string())?;
     let (frame_bounds, border_insets) = compute_frame_bounds(&monitor, rect);
@@ -573,10 +600,11 @@ fn build_scroll_windows(
         .skip_taskbar(true)
         .build()?;
     crate::place_window(&frame_win, fx, fy, fw, fh)?;
-    platform::set_window_no_activate(&frame_win);
     frame_win.show()?;
     let _ = frame_win.set_ignore_cursor_events(true);
     let _ = frame_win.set_always_on_top(true);
+    // 必须在 set_ignore_cursor_events 之后再加 WS_EX_NOACTIVATE，否则 tao 重写 GWL_EXSTYLE 会冲掉它
+    platform::set_window_no_activate(&frame_win);
 
     // 2) 玻璃控制条 + 实时缩略预览窗 scroll-hud
     let hud_w = (HUD_LOGICAL_W * scale).round() as u32;
@@ -741,8 +769,8 @@ async fn capture_loop(app: tauri::AppHandle, gen: u64) {
         // 抓选区帧（HUD 与选区相交时临时隐身避让）
         let concealed = conceal_hud_if_overlapping(&app, rect);
         let mon_grab = monitor.clone();
-        let grabbed = tauri::async_runtime::spawn_blocking(move || capture_region(&mon_grab, rect))
-            .await;
+        let grabbed =
+            tauri::async_runtime::spawn_blocking(move || capture_region(&mon_grab, rect)).await;
         if concealed {
             reveal_hud(&app);
         }
@@ -851,15 +879,16 @@ pub async fn finish_session(app: &tauri::AppHandle) -> Result<String, String> {
     let width = frame.width;
     let height = frame.height;
 
-    let (png_bytes, path_str) = tauri::async_runtime::spawn_blocking(move || -> Result<(Vec<u8>, String)> {
-        let png = snipaste::encode_png(&frame)?;
-        let path = snipaste::SnipasteManager::generate_temp_path("longshot");
-        snipaste::SnipasteManager::save_to_file(&png, &path)?;
-        Ok((png, path.to_string_lossy().to_string()))
-    })
-    .await
-    .map_err(|e| format!("编码任务异常：{e}"))?
-    .map_err(|e| format!("编码长截图失败：{e}"))?;
+    let (png_bytes, path_str) =
+        tauri::async_runtime::spawn_blocking(move || -> Result<(Vec<u8>, String)> {
+            let png = snipaste::encode_png(&frame)?;
+            let path = snipaste::SnipasteManager::generate_temp_path("longshot");
+            snipaste::SnipasteManager::save_to_file(&png, &path)?;
+            Ok((png, path.to_string_lossy().to_string()))
+        })
+        .await
+        .map_err(|e| format!("编码任务异常：{e}"))?
+        .map_err(|e| format!("编码长截图失败：{e}"))?;
 
     *RESULT.lock().unwrap_or_else(|e| e.into_inner()) = Some(ScrollResult {
         path: path_str.clone(),

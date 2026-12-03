@@ -566,7 +566,7 @@ impl SnipasteMode {
     }
 }
 
-fn overlay_windows(app: &tauri::AppHandle) -> Vec<tauri::WebviewWindow> {
+pub(crate) fn overlay_windows(app: &tauri::AppHandle) -> Vec<tauri::WebviewWindow> {
     let mut wins: Vec<tauri::WebviewWindow> = app
         .webview_windows()
         .into_iter()
@@ -1433,15 +1433,19 @@ fn scroll_preview_get_result(
 }
 
 #[tauri::command]
-fn scroll_preview_save(window: tauri::Window) -> Result<String, String> {
+async fn scroll_preview_save(window: tauri::Window) -> Result<String, String> {
     ensure_scroll_caller(&window, &[scroll_capture::SCROLL_PREVIEW_LABEL])?;
-    scroll_capture::save_result_to_desktop()
+    tauri::async_runtime::spawn_blocking(scroll_capture::save_result_to_desktop)
+        .await
+        .map_err(|e| format!("保存任务异常：{e}"))?
 }
 
 #[tauri::command]
-fn scroll_preview_copy(window: tauri::Window) -> Result<(), String> {
+async fn scroll_preview_copy(window: tauri::Window) -> Result<(), String> {
     ensure_scroll_caller(&window, &[scroll_capture::SCROLL_PREVIEW_LABEL])?;
-    scroll_capture::copy_result_to_clipboard()
+    tauri::async_runtime::spawn_blocking(scroll_capture::copy_result_to_clipboard)
+        .await
+        .map_err(|e| format!("复制任务异常：{e}"))?
 }
 
 #[tauri::command]
