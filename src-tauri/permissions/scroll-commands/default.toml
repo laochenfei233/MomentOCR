@@ -1,0 +1,17 @@
+[[permission]]
+identifier = "scroll-commands"
+description = "长截图辅助窗口可调用的应用命令（窗口自校验最小集）"
+commands.allow = [
+  "scroll_capture_get_state",
+  "scroll_capture_set_auto",
+  "scroll_capture_finish",
+  "scroll_capture_cancel",
+  "scroll_capture_preview_image",
+  "scroll_hud_start_drag",
+  "scroll_preview_get_result",
+  "scroll_preview_save",
+  "scroll_preview_copy",
+  "scroll_preview_pin",
+  "scroll_preview_ocr",
+  "scroll_preview_close",
+]

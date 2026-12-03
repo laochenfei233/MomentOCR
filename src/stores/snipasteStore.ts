@@ -56,11 +56,6 @@ interface SnipasteState {
   isCapturing: boolean;
   screenshotPath: string | null;
 
-  // 长截图状态
-  isLongScreenshot: boolean;
-  longScreenshotPaths: string[];
-  currentStitchedPath: string | null;
-
   // 标注状态
   activeTool: AnnotationType | null;
   annotations: Annotation[];
@@ -79,10 +74,6 @@ interface SnipasteState {
   // Actions
   setCapturing: (isCapturing: boolean) => void;
   setScreenshotPath: (path: string | null) => void;
-  setLongScreenshot: (isLong: boolean) => void;
-  addLongScreenshotPath: (path: string) => void;
-  clearLongScreenshotPaths: () => void;
-  setCurrentStitchedPath: (path: string | null) => void;
   setActiveTool: (tool: AnnotationType | null) => void;
   setAnnotationColor: (color: string) => void;
   setStrokeWidth: (width: number) => void;
@@ -107,9 +98,6 @@ export const useSnipasteStore = create<SnipasteState>((set) => ({
   // 初始状态
   isCapturing: false,
   screenshotPath: null,
-  isLongScreenshot: false,
-  longScreenshotPaths: [],
-  currentStitchedPath: null,
   activeTool: null,
   annotations: [],
   undoneAnnotations: [],
@@ -125,12 +113,6 @@ export const useSnipasteStore = create<SnipasteState>((set) => ({
   // Actions
   setCapturing: (isCapturing) => set({ isCapturing }),
   setScreenshotPath: (path) => set({ screenshotPath: path }),
-  setLongScreenshot: (isLong) => set({ isLongScreenshot: isLong }),
-  addLongScreenshotPath: (path) => set((state) => ({
-    longScreenshotPaths: [...state.longScreenshotPaths, path]
-  })),
-  clearLongScreenshotPaths: () => set({ longScreenshotPaths: [] }),
-  setCurrentStitchedPath: (path) => set({ currentStitchedPath: path }),
   setActiveTool: (tool) => set({ activeTool: tool }),
   setAnnotationColor: (color) => set({ annotationColor: color }),
   setStrokeWidth: (width) => set({ strokeWidth: width }),

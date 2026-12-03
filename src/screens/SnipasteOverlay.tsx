@@ -9,7 +9,7 @@ import InlineText from '../components/InlineText';
 import StylePanel from '../components/StylePanel';
 import {
   IconPen, IconLine, IconArrow, IconRect, IconEllipse, IconHighlighter, IconText, IconMosaic, IconBlur,
-  IconSave, IconCopy, IconPin, IconScanText, IconX, IconUndo, IconRedo, IconStyle,
+  IconSave, IconCopy, IconPin, IconLongScreenshot, IconScanText, IconX, IconUndo, IconRedo, IconStyle,
 } from '../lib/icons';
 
 interface Selection {
@@ -58,7 +58,7 @@ interface SelDrag {
 }
 
 /// 本窗口所属显示器（Rust 建窗时经 URL 参数写入）：
-/// ?mode=instant|toolbar|long&m={index}&mx={物理原点}&my=…&mscale={scale}
+/// ?m={index}&mx={物理原点}&my=…&mscale={scale}
 function initMonitor() {
   const params = new URLSearchParams(window.location.search);
   return {
@@ -123,7 +123,6 @@ export default function SnipasteOverlay() {
   const [imageSrc, setImageSrc] = useState<string>('');
   const [framesReady, setFramesReady] = useState(false);
   const [globalSel, setGlobalSel] = useState<GlobalSelection>({ dragging: false, start: null, current: [0, 0] });
-  const [isLongScreenshot, setIsLongScreenshot] = useState(false);
   const [isInstant, setIsInstant] = useState(false);
   const [showColorPicker, setShowColorPicker] = useState(false);
   const [showStylePanel, setShowStylePanel] = useState(false);
@@ -251,7 +250,6 @@ export default function SnipasteOverlay() {
   // 或挂载后发现会话已在进行（snapshot）才加载。
   const applySessionMode = useCallback((mode: string | null) => {
     setIsInstant(mode === 'instant');
-    setIsLongScreenshot(mode === 'long');
   }, []);
 
   const loadDisplayImage = useCallback(async () => {
@@ -558,7 +556,11 @@ export default function SnipasteOverlay() {
     ctx.clearRect(0, 0, cssW, cssH);
     // 与 render 里的 showMagnifier 同条件：隐藏时别白画
     if (!imageSrc || !cursor || picking || editing || activeTool) return;
-    drawMagnifier(ctx, imgRef.current, cursor.x, cursor.y, { cssW, cssH, dpr, margin: 0 });
+    try {
+      drawMagnifier(ctx, imgRef.current, cursor.x, cursor.y, { cssW, cssH, dpr, margin: 0 });
+    } catch {
+      // data: URL 解码竞态（naturalWidth=0）时跳过本帧，图片 onLoad 后自然恢复
+    }
   }, [cursor, imageSrc, dpr, picking, editing, activeTool]);
 
   // 工具栏尺寸实测（首次渲染与字号变化时更新落位）
@@ -569,7 +571,7 @@ export default function SnipasteOverlay() {
     if (Math.abs(r.width - toolbarSize.w) > 0.5 || Math.abs(r.height - toolbarSize.h) > 0.5) {
       setToolbarSize({ w: r.width, h: r.height });
     }
-  }, [showToolbar, toolbarSize.w, toolbarSize.h, isLongScreenshot]);
+  }, [showToolbar, toolbarSize.w, toolbarSize.h]);
 
   // 工具栏落位：优先选区下方，放不下挪到上方，水平方向夹在屏幕内
   const barPos = useMemo(() => {
@@ -1142,26 +1144,30 @@ export default function SnipasteOverlay() {
     }
   }, [gRect, selection, rect, cropSession, dpr]);
 
-  const handleContinueLongScreenshot = useCallback(async () => {
-    try {
-      await invoke<string>('snipaste_capture_next');
-      const base64 = await invoke<string>('snipaste_get_screenshot_base64');
-      setImageSrc(`data:image/png;base64,${base64}`);
-      void invoke('snipaste_select_event', { kind: 'clear' }).catch(() => {});
-    } catch (err) {
-      console.error('Continue long screenshot failed:', err);
+  const handleLongScreenshot = useCallback(async () => {
+    if (!gRect || !selection) return;
+    const width = Math.round(gRect.width);
+    const height = Math.round(gRect.height);
+    if (width < 40 || height < 40) {
+      showToast('选区太小，无法开始长截图');
+      return;
     }
-  }, []);
-
-  const handleFinishLongScreenshot = useCallback(async () => {
-    try {
-      const stitchedPath = await invoke<string>('snipaste_stitch_screenshots');
-      await emit('snipaste-stitched', { path: stitchedPath });
-      await invoke('snipaste_finish');
-    } catch (err) {
-      console.error('Finish long screenshot failed:', err);
+    if (selectionCrosses()) {
+      showToast('长截图仅支持单显示器内的选区，请重新框选');
+      return;
     }
-  }, []);
+    try {
+      await invoke('scroll_capture_start', {
+        x: Math.round(gRect.x),
+        y: Math.round(gRect.y),
+        width,
+        height,
+      });
+    } catch (err) {
+      console.error('Long screenshot start failed:', err);
+      showToast(`长截图启动失败：${err}`);
+    }
+  }, [gRect, selection, selectionCrosses, showToast]);
 
   const toolIcon: Record<AnnotationType, React.ReactNode> = {
     pen: <IconPen size={16} />,
@@ -1330,9 +1336,7 @@ export default function SnipasteOverlay() {
         <div className="sn-badge" style={{ top: '50%', left: '50%', transform: 'translate(-50%, -50%)' }}>
           {isInstant
             ? '拖拽选择要识别的区域 · 单击选窗口 · ESC 取消'
-            : isLongScreenshot
-              ? '拖拽选择区域 · C 取色 · ESC 取消'
-              : '拖拽选择区域 · 单击选窗口 · C 取色 · ,/. 历史 · ESC 取消'}
+            : '拖拽选择区域 · 单击选窗口 · C 取色 · ,/. 历史 · ESC 取消'}
         </div>
       )}
 
@@ -1449,23 +1453,12 @@ export default function SnipasteOverlay() {
           <button className="sn-btn" title="保存到桌面" onClick={handleSave}><IconSave size={16} /></button>
           <button className="sn-btn" title="复制图片" onClick={handleCopy}><IconCopy size={16} /></button>
           <button className="sn-btn" title="贴图（钉在屏幕上）" onClick={handlePin}><IconPin size={16} /></button>
+          <button className="sn-btn" title="长截图（滚动拼接）" onClick={handleLongScreenshot}><IconLongScreenshot size={16} /></button>
 
           <button className="sn-primary" title="识别选中区域" onClick={handleOCR}>
             <IconScanText size={14} /> 识别
           </button>
           <button className="sn-btn" title="取消 (Esc)" onClick={handleCancel}><IconX size={16} /></button>
-        </div>
-      )}
-
-      {/* 长截图继续按钮 */}
-      {isLongScreenshot && showToolbar && (
-        <div style={{ position: 'absolute', bottom: 40, left: '50%', transform: 'translateX(-50%)', display: 'flex', gap: 8 }}>
-          <button className="sn-primary" style={{ height: 36, padding: '0 18px', fontSize: 13 }} onClick={handleContinueLongScreenshot}>
-            继续截图
-          </button>
-          <button className="sn-primary" style={{ height: 36, padding: '0 18px', fontSize: 13, background: '#34C759', boxShadow: '0 1px 3px rgba(52,199,89,.35)' }} onClick={handleFinishLongScreenshot}>
-            完成拼接
-          </button>
         </div>
       )}
     </div>

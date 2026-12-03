@@ -3,7 +3,6 @@ identifier = "overlay-commands"
 description = "截图覆盖层窗口可调用的应用命令（最小集）"
 commands.allow = [
   "snipaste_cancel",
-  "snipaste_capture_next",
   "snipaste_copy_to_clipboard",
   "snipaste_create_pin",
   "snipaste_crop_region",
@@ -19,5 +18,5 @@ commands.allow = [
   "snipaste_save_screenshot",
   "snipaste_select_event",
   "snipaste_session_snapshot",
-  "snipaste_stitch_screenshots",
+  "scroll_capture_start",
 ]

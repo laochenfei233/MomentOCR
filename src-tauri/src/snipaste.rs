@@ -27,7 +27,7 @@ impl Frame {
         }
     }
 
-    /// 转成 image 的 RgbaImage（PNG 编码、长截图拼接用；有损路径不需要）
+    /// 转成 image 的 RgbaImage（PNG 编码用；有损路径不需要）
     fn to_rgba(&self) -> screenshots::image::RgbaImage {
         let mut data = self.data.clone();
         let (pixels, _) = data.as_chunks_mut::<4>();
@@ -56,7 +56,6 @@ static DUPLICATORS: Lazy<Mutex<Vec<Option<crate::dxgi_capture::Duplicator>>>> =
     Lazy::new(|| Mutex::new(Vec::new()));
 
 static LAST_SCREENSHOT: Lazy<Mutex<Option<String>>> = Lazy::new(|| Mutex::new(None));
-static LONG_SCREENSHOT_PATHS: Lazy<Mutex<Vec<String>>> = Lazy::new(|| Mutex::new(Vec::new()));
 
 /// 贴图窗口数据表：id -> 数据（base64 图像 + 初始几何），供 pin 窗口启动后取回
 #[derive(Clone, serde::Serialize)]
@@ -118,54 +117,6 @@ pub fn remove_pin(id: &str) -> Option<PinData> {
     PIN_IMAGES.lock().unwrap().remove(id)
 }
 
-/// 捕获包含物理坐标点 (cx, cy) 的显示器，返回物理像素原始帧（未编码）。
-/// 帧不编码：从按键到出图的路径上不做 PNG 编码（4K 一帧要几百毫秒），
-/// 显示与裁剪都直接用原始像素，编码交给后台任务。
-pub fn capture_monitor_containing(app: &tauri::AppHandle, cx: f64, cy: f64) -> Result<Frame> {
-    let infos = enumerate_monitors(app)?;
-    let info = infos
-        .iter()
-        .find(|m| {
-            cx >= m.x as f64
-                && cx < (m.x + m.width as i32) as f64
-                && cy >= m.y as f64
-                && cy < (m.y + m.height as i32) as f64
-        })
-        .or_else(|| infos.first())
-        .ok_or_else(|| anyhow::anyhow!("找不到可用屏幕"))?;
-    let screens = Screen::all()?;
-    let screen = find_screen(&screens, info)
-        .ok_or_else(|| anyhow::anyhow!("显示器列表与系统几何不一致"))?;
-    Ok(fit_frame(frame_from_rgba(screen.capture()?), info))
-}
-
-/// 显示器几何：物理原点 (x, y)、物理尺寸 (宽, 高)、缩放系数
-pub type MonitorGeometry = (i32, i32, u32, u32, f64);
-
-/// 会话显示器（本轮截图流程锁定的显示器），长截图续拍用
-static SESSION_MONITOR: Lazy<Mutex<Option<MonitorGeometry>>> =
-    Lazy::new(|| Mutex::new(None));
-
-pub fn set_session_monitor(x: i32, y: i32, width: u32, height: u32, scale: f64) {
-    *SESSION_MONITOR.lock().unwrap() = Some((x, y, width, height, scale));
-}
-
-pub fn get_session_monitor() -> Option<MonitorGeometry> {
-    *SESSION_MONITOR.lock().unwrap()
-}
-
-/// 捕获会话显示器（无会话时退回主屏）
-pub fn capture_session_monitor(app: &tauri::AppHandle) -> Result<Frame> {
-    let (x, y, w, h, _) = get_session_monitor()
-        .ok_or_else(|| anyhow::anyhow!("没有会话显示器记录"))?;
-    // 用显示器中心点定位
-    capture_monitor_containing(
-        app,
-        x as f64 + w as f64 / 2.0,
-        y as f64 + h as f64 / 2.0,
-    )
-}
-
 /// 会话中的每块显示器：几何 + 该屏定格 PNG 的临时路径（多屏会话每屏一条）
 #[derive(Clone, serde::Serialize)]
 pub struct SessionMonitor {
@@ -188,7 +139,7 @@ pub fn get_session_monitors() -> Vec<SessionMonitor> {
     SESSION_MONITORS.lock().unwrap().clone()
 }
 
-/// 后台编码完成后回填某屏的 PNG 落盘路径（历史回放/长截图续拍用）
+/// 后台编码完成后回填某屏的 PNG 落盘路径（历史回放用）
 pub fn set_session_monitor_path(index: usize, path: String) {
     if let Some(m) = SESSION_MONITORS.lock().unwrap().get_mut(index) {
         m.path = path;
@@ -249,7 +200,7 @@ pub fn encode_display_jpeg(frame: &Frame) -> Result<String> {
     Ok(base64::engine::general_purpose::STANDARD.encode(&buf))
 }
 
-/// 无损 PNG（OCR/历史/长截图的源），编码较慢，只在后台跑
+/// 无损 PNG（OCR、历史与长截图最终导出共用），编码较慢，放后台跑
 pub fn encode_png(frame: &Frame) -> Result<Vec<u8>> {
     let mut buf = Cursor::new(Vec::new());
     frame
@@ -386,6 +337,46 @@ fn capture_via_dxgi(app: &tauri::AppHandle) -> Option<Vec<Frame>> {
         frames.push(Frame::from_bgra(w, h, data)?);
     }
     Some(frames)
+}
+
+/// 抓取指定单块显示器（供长截图高频轮询使用：只抓目标屏，避免多屏拖慢节奏）。
+/// Windows 优先复用已预热的 DXGI 复制器（~15ms），失效或未匹配时回退 GDI。
+pub fn capture_monitor(info: &MonitorInfo) -> Result<Frame> {
+    #[cfg(windows)]
+    if let Some(frame) = capture_single_via_dxgi(info) {
+        return Ok(frame);
+    }
+    let screens = Screen::all()?;
+    let screen = find_screen(&screens, info)
+        .ok_or_else(|| anyhow::anyhow!("找不到对应显示器 ({},{})", info.x, info.y))?;
+    Ok(fit_frame(frame_from_rgba(screen.capture()?), info))
+}
+
+#[cfg(windows)]
+fn capture_single_via_dxgi(info: &MonitorInfo) -> Option<Frame> {
+    let mut guards = DUPLICATORS.lock().ok()?;
+    for slot in guards.iter_mut() {
+        let matched = slot
+            .as_ref()
+            .map(|d| d.origin == (info.x, info.y) && d.size() == (info.width, info.height))
+            .unwrap_or(false);
+        if !matched {
+            continue;
+        }
+        let dup = slot.as_mut()?;
+        match dup.capture_bgra() {
+            Ok(data) => {
+                let (w, h) = dup.size();
+                return Frame::from_bgra(w, h, data);
+            }
+            Err(_) => {
+                // 复制器可能因 UAC/切分辨率失效，清空槽位回退 GDI
+                *slot = None;
+                return None;
+            }
+        }
+    }
+    None
 }
 
 /// 预热抓屏后端：为每块屏建立 DXGI 复制器（初始化 ~30–250ms/屏）。
@@ -741,128 +732,6 @@ impl SnipasteManager {
         let data = std::fs::read(path)?;
         Ok(base64::engine::general_purpose::STANDARD.encode(&data))
     }
-
-    /// 添加长截图路径
-    pub fn add_long_screenshot_path(path: String) {
-        LONG_SCREENSHOT_PATHS.lock().unwrap().push(path);
-    }
-
-    /// 获取所有长截图路径
-    pub fn get_long_screenshot_paths() -> Vec<String> {
-        LONG_SCREENSHOT_PATHS.lock().unwrap().clone()
-    }
-
-    /// 清空长截图路径
-    pub fn clear_long_screenshot_paths() {
-        LONG_SCREENSHOT_PATHS.lock().unwrap().clear();
-    }
-
-    /// 拼接多张截图（垂直拼接，带重叠检测）
-    pub fn stitch_screenshots(paths: &[String]) -> Result<Vec<u8>> {
-        use screenshots::image::io::Reader;
-
-        if paths.is_empty() {
-            return Err(anyhow::anyhow!("没有可拼接的截图"));
-        }
-
-        if paths.len() == 1 {
-            // 只有一张图片，直接返回
-            return std::fs::read(&paths[0]).map_err(|e| e.into());
-        }
-
-        // 加载第一张图片
-        let first_data = std::fs::read(&paths[0])?;
-        let first_img = Reader::new(Cursor::new(first_data)).with_guessed_format()?.decode()?.to_rgba8();
-        let mut result = first_img;
-        let mut max_width = result.width();
-
-        // 依次拼接后续图片
-        for path in &paths[1..] {
-            let data = std::fs::read(path)?;
-            let new_img = Reader::new(Cursor::new(data)).with_guessed_format()?.decode()?.to_rgba8();
-
-            if new_img.width() > max_width {
-                max_width = new_img.width();
-            }
-
-            // 检测重叠区域
-            let overlap = Self::find_overlap_rgba(&result, &new_img, 10);
-
-            // 计算新图片需要拼接的高度（减去重叠部分）
-            let new_height = new_img.height().saturating_sub(overlap);
-            if new_height == 0 {
-                continue; // 完全重叠，跳过
-            }
-
-            // 创建新的画布
-            let total_height = result.height() + new_height;
-            let mut canvas = screenshots::image::ImageBuffer::new(max_width, total_height);
-
-            // 复制旧图片
-            for y in 0..result.height() {
-                for x in 0..result.width() {
-                    canvas.put_pixel(x, y, *result.get_pixel(x, y));
-                }
-            }
-
-            // 拼接新图片（跳过重叠部分）
-            for y in overlap..new_img.height() {
-                for x in 0..new_img.width() {
-                    canvas.put_pixel(x, result.height() + y - overlap, *new_img.get_pixel(x, y));
-                }
-            }
-
-            result = canvas;
-        }
-
-        let mut buf = Cursor::new(Vec::new());
-        result.write_to(&mut buf, screenshots::image::ImageOutputFormat::Png)?;
-        Ok(buf.into_inner())
-    }
-
-    /// 检测两张 RGBA 图片的重叠区域（优化版本）
-    fn find_overlap_rgba(old_img: &screenshots::image::RgbaImage, new_img: &screenshots::image::RgbaImage, tolerance: u8) -> u32 {
-        let old_height = old_img.height();
-        let new_height = new_img.height();
-        let width = std::cmp::min(old_img.width(), new_img.width());
-
-        // 从新图顶部向下扫描，找到与旧图底部匹配的行
-        // 限制搜索范围为图片高度的 50%
-        let search_limit = std::cmp::min(old_height, new_height) / 2;
-
-        for offset in 0..search_limit {
-            let old_y = old_height - 1 - offset;
-            let new_y = offset;
-
-            let mut match_count = 0;
-            let mut total_pixels = 0;
-
-            // 每隔 4 个像素采样，提高性能
-            for x in (0..width).step_by(4) {
-                let old_pixel = old_img.get_pixel(x, old_y);
-                let new_pixel = new_img.get_pixel(x, new_y);
-
-                let r_diff = (old_pixel[0] as i32 - new_pixel[0] as i32).unsigned_abs() as u8;
-                let g_diff = (old_pixel[1] as i32 - new_pixel[1] as i32).unsigned_abs() as u8;
-                let b_diff = (old_pixel[2] as i32 - new_pixel[2] as i32).unsigned_abs() as u8;
-                let a_diff = (old_pixel[3] as i32 - new_pixel[3] as i32).unsigned_abs() as u8;
-
-                if r_diff <= tolerance && g_diff <= tolerance && b_diff <= tolerance && a_diff <= tolerance {
-                    match_count += 1;
-                }
-                total_pixels += 1;
-            }
-
-            let match_ratio = match_count as f64 / total_pixels as f64;
-            if match_ratio >= 0.90 {
-                // 找到重叠，返回重叠高度（偏移量 + 1）
-                return offset + 1;
-            }
-        }
-
-        0 // 没有找到重叠
-    }
-
 }
 
 impl Default for SnipasteManager {

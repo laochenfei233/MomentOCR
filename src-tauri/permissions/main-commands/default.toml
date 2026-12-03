@@ -26,7 +26,6 @@ commands.allow = [
   "snipaste_close_pin",
   "snipaste_list_pins",
   "snipaste_set_pin_visible",
-  "start_long_screenshot",
   "start_snipaste",
   "translate_claude",
   "translate_custom",
