@@ -1,17 +1,35 @@
 ---
 feature: long-screenshot
-status: in-progress
-updated: 2026-12-02
+status: delivered
+updated: 2026-12-03
 branch: feat/long-screenshot
 worktree: .worktrees/long-screenshot
-commits: ""
+commits: 174519e..677ae20
 ---
 
 # 长截图（滚动拼接）
 
 ## Report
 
-待交付后回填。
+**What was built** — 重构并重新上线了滚动长截图功能，将入口迁移至截图框选后的玻璃工具栏（紧邻保存/复制/贴图按钮、位于「识别」左侧），配套全新的 Feather 线性滚动图标 `IconLongScreenshot`（取景框 + 向下敞口侧轨与双向下箭头），同时清理了失效的旧 `long` 模式、主栏遗留代码与废弃 ACL。激活单屏有效选区（≥40×40px，支持分数 DPI 边缘 ±1px 夹取；跨屏或过小弹出轻提示留在覆盖层）后，覆盖层立即收起，只保留严格落在选区外侧 3px 的透明鼠标穿透外框 `scroll-frame`（不挡目标窗口滚轮/点击且永不入镜）以及自动避让选区的玻璃控制条与实时缩略预览窗 `scroll-hud`（若与选区重叠，抓帧瞬间自动 `DWMWA_CLOAK` 避让）。
+
+拼接层以独立纯 Rust 模块 `scroll_stitch.rs` 实现 BGRA 行连续画布、右侧滚动条避让、非纯色固定顶/底栏识别去重、16 桶行特征 1px 粗搜 + 2D 纹理区专项精验、无重叠保护与 20,000px 高度上限；会话层 `scroll_capture.rs` 默认以 120ms 轮询支持手动滚动实时拼接（Windows 优先复用单屏 DXGI），并支持 Windows 一键「自动滚动」（`SendInput` 模拟滚轮、欧氏距离 >16px 移鼠即停、遇跨度过大自动向上回滚并按 120 整格减半步长重试、连续 3 次无变化自动判定触底）。点击「完成」后立即销毁辅助窗并弹出独立长图预览窗 `scroll-preview`，支持「适应宽度 / 100%」浏览完整无损 PNG 及保存到桌面、复制图片、贴图、OCR 识别与关闭，最小权限由新增的 `scroll-commands` 与 `capabilities/scroll.json` 窗口级校验约束。
+
+**Verification** —
+- `npm run build` (`tsc && vite build`): PASS（71 modules）
+- `rustfmt --edition 2021 --check scroll_stitch.rs scroll_capture.rs`: PASS
+- `cargo test`: PASS（40 passed, 0 failed, 3 ignored；含 `scroll_stitch` 10 项 + `scroll_capture` 6 项单测）
+- `cargo clippy --all-targets --all-features`: 改动文件 0 警告（4 条 `PRE-EXISTING` 位于未改动的 `local_engine.rs` / `translate_engine.rs`，1 条 `PRE-EXISTING` 为 Windows 上未使用的 `tar` 依赖）
+- `.changelog/changelogger.py status`: PASS（1 条未发布片段，0 未覆盖提交）
+- Windows 混合 DPI（4K@150% + 1080p@125% 副屏）真机 9 步端到端实测：PASS（工具栏按钮与双下箭头图标、`scroll-frame` 精确 3px 外扩 + `WS_EX_TOPMOST|TRANSPARENT|NOACTIVATE`、`scroll-hud` 避让与实时缩略预览、手动滚轮穿透拼接 `488→728px`、自动滚动 18 区块含固定顶/底栏+滚动条至 `648×2078px` 自动触底并肉眼核验无重复接缝、预览窗加载/复制剪贴板/关闭、二次长截图移鼠即停与取消彻底清理辅助窗）
+- 独立 Review 两轮完成：首轮定位 4 项 critical（旧预览窗 `Destroyed` 覆盖新缓存、小屏/竖屏 `f64::clamp` panic、辅助窗异步 `Destroyed` 误放 `SCROLL_LOCK`、自动滚动 `NoOverlap` 缺回滚），全部修复补测后二轮复审三项结论均为 PASS。
+
+**Journey log** —
+1. **稀疏纯白页面假对齐**：单靠整体像素匹配率 + 步长 2 粗搜时，纯白首尾留白匹配得 0 误差并挤占候选峰；改为预索引双方高纹理行 + 1px 步长粗搜 + 拒绝有内容帧的纯白无纹理重叠后彻底解决。
+2. **异步 `hide()` 与首帧抓屏竞态**：`scroll_capture_start` 跑在异步工作线程，`teardown_session_hidden` 的 `overlay.hide()` 排队到主线程导致 Frame 0 拍进暗色遮罩；改为同步对覆盖层 `DWMWA_CLOAK` → `hide()` → 等 `is_visible()==false` → 解 cloak → `DwmFlush × 2` 后首帧 100% 干净。
+3. **`set_ignore_cursor_events` 冲掉 `WS_EX_NOACTIVATE`**：tao 设置鼠标穿透时会重写 `GWL_EXSTYLE`，必须把 `set_window_no_activate` 放在 `set_ignore_cursor_events(true)` 之后。
+4. **透明辅助窗首帧白闪与覆盖层放大镜解码竞态**：`index.html` 同步内联脚本在首帧绘制前打 `data-transparent-bg` 消除 `body` 底色闪现；同时在 `colorPicker.ts` 补齐 `naturalWidth === 0` 防护避免未解码完成时移动鼠标打崩覆盖层 React 树。
+5. **异步销毁事件生命周期守卫**：独立评审抓出替换旧 `scroll-preview` 或重开 `scroll-frame`/`scroll-hud` 时旧窗延迟 `Destroyed` 事件误清状态；引入 `AUX_WINDOWS_LIVE` 与 `PREVIEW_LIVE` 原子标记在主动销毁前先复位，外部关闭与程序替换彻底隔离。
 
 ## [S1] Problem
 
@@ -151,19 +169,19 @@ commits: ""
 
 ## Tasks
 
-- [ ] T1: 实现纯 Rust 垂直滚动拼接引擎 `src-tauri/src/scroll_stitch.rs` 与单元测试（覆盖正常滚动、静止、固定顶/底栏、侧边滚动条干扰、滚动过快无重叠、高度上限、缩略图下采样）(depends: none, covers: S2.3)
-- [ ] T2: 实现 Rust 长截图会话管理、抓区帧、Windows 自动滚动（`SendInput` + 移鼠即停）、辅助窗编排、预览收尾命令及旧 `long` 模式清理（`src-tauri/Cargo.toml`、`src-tauri/src/scroll_capture.rs`、`src-tauri/src/snipaste.rs`、`src-tauri/src/lib.rs`、`src-tauri/permissions/*`、`src-tauri/capabilities/scroll.json`）(depends: T1, covers: S2.1, S2.2, S2.4, S2.5, S2.6, S2.7)
-- [ ] T3: 新增 `IconLongScreenshot` 及控制条所需线性图标（`src/lib/icons.tsx`），接入截图覆盖层工具栏按钮与跨屏/尺寸校验，清理 `App.tsx`/`SnipasteOverlay.tsx`/`snipasteStore.ts` 旧长截图残留 (depends: T2, covers: S2.1)
-- [ ] T4: 实现前端三个长截图窗口界面（`src/screens/ScrollFrame.tsx`、`src/screens/ScrollHud.tsx`、`src/screens/ScrollPreview.tsx`）并接入 `src/main.tsx` 路由与玻璃样式 (depends: T2, T3, covers: S2.2, S2.4, S2.5, S2.6)
-- [ ] T5: 全量验证（`npm run build`、`cargo fmt --check`、`cargo clippy --all-targets --all-features`、`cargo test`、真机 Windows 端到端手动 + 自动滚动长截图实测）并补充 changelog 片段 (depends: T1, T2, T3, T4, covers: S2.1, S2.2, S2.3, S2.4, S2.5, S2.6, S2.7)
+- [x] T1: 实现纯 Rust 垂直滚动拼接引擎 `src-tauri/src/scroll_stitch.rs` 与单元测试（覆盖正常滚动、静止、固定顶/底栏、侧边滚动条干扰、滚动过快无重叠、高度上限、缩略图下采样）(depends: none, covers: S2.3)
+- [x] T2: 实现 Rust 长截图会话管理、抓区帧、Windows 自动滚动（`SendInput` + 移鼠即停）、辅助窗编排、预览收尾命令及旧 `long` 模式清理（`src-tauri/Cargo.toml`、`src-tauri/src/scroll_capture.rs`、`src-tauri/src/snipaste.rs`、`src-tauri/src/lib.rs`、`src-tauri/permissions/*`、`src-tauri/capabilities/scroll.json`）(depends: T1, covers: S2.1, S2.2, S2.4, S2.5, S2.6, S2.7)
+- [x] T3: 新增 `IconLongScreenshot` 及控制条所需线性图标（`src/lib/icons.tsx`），接入截图覆盖层工具栏按钮与跨屏/尺寸校验，清理 `App.tsx`/`SnipasteOverlay.tsx`/`snipasteStore.ts` 旧长截图残留 (depends: T2, covers: S2.1)
+- [x] T4: 实现前端三个长截图窗口界面（`src/screens/ScrollFrame.tsx`、`src/screens/ScrollHud.tsx`、`src/screens/ScrollPreview.tsx`）并接入 `src/main.tsx` 路由与玻璃样式 (depends: T2, T3, covers: S2.2, S2.4, S2.5, S2.6)
+- [x] T5: 全量验证（`npm run build`、`cargo fmt --check`、`cargo clippy --all-targets --all-features`、`cargo test`、真机 Windows 端到端手动 + 自动滚动长截图实测）并补充 changelog 片段 (depends: T1, T2, T3, T4, covers: S2.1, S2.2, S2.3, S2.4, S2.5, S2.6, S2.7)
 
 ## [S4] Acceptance
 
-- [ ] 截图框选后的工具栏动作区显示「长截图」按钮，使用新设计的线性滚动图标（非上传箭头），单屏有效选区可激活，跨屏选区或过小选区给出明确轻提示而不退出覆盖层。
-- [ ] 激活长截图后覆盖层收起、选区外出现透明鼠标穿透外框（不挡目标窗口滚轮/点击且不被拍进截图）以及选区旁玻璃控制条 + 实时缩略预览，默认进入手动滚动态。
-- [ ] 手动滚动页面时实时检测变化、去重拼接并更新帧数、总高度与缩略预览；页面静止不重复拼接；滚动过快无法衔接时提示用户且不破坏已有画布。
-- [ ] Windows 上点击「自动滚动」自动把光标移至选区中心并持续模拟向下滚轮拼接；移开鼠标（>16px）或点「暂停」立即停止并切回手动；滚到底部连续无变化自动停止并提示已到底部。
-- [ ] 拼接引擎单元测试覆盖常规滚动、静止帧、带固定顶栏/底栏、带右侧滚动条变化、无重叠跳帧、高度上限，全部通过。
-- [ ] 点击「完成」后立即关闭外框与控制条并弹出独立长图预览窗口，可滚动查看完整拼接长图（支持适应宽度/100%），并可执行保存到桌面、复制图片、贴图、OCR 识别、关闭。
-- [ ] 取消或直接关闭辅助窗/预览窗能彻底销毁外框并释放会话锁，后续可正常再次发起普通截图或长截图；旧的损坏 `long` 模式代码与废弃 ACL 命令已清理。
-- [ ] `npm run build`、`cargo fmt --check`、`cargo clippy --all-targets --all-features`、`cargo test` 全绿，Windows 真机实测验证通过。
+- [x] 截图框选后的工具栏动作区显示「长截图」按钮，使用新设计的线性滚动图标（非上传箭头），单屏有效选区可激活，跨屏选区或过小选区给出明确轻提示而不退出覆盖层。
+- [x] 激活长截图后覆盖层收起、选区外出现透明鼠标穿透外框（不挡目标窗口滚轮/点击且不被拍进截图）以及选区旁玻璃控制条 + 实时缩略预览，默认进入手动滚动态。
+- [x] 手动滚动页面时实时检测变化、去重拼接并更新帧数、总高度与缩略预览；页面静止不重复拼接；滚动过快无法衔接时提示用户且不破坏已有画布。
+- [x] Windows 上点击「自动滚动」自动把光标移至选区中心并持续模拟向下滚轮拼接；移开鼠标（>16px）或点「暂停」立即停止并切回手动；滚到底部连续无变化自动停止并提示已到底部。
+- [x] 拼接引擎单元测试覆盖常规滚动、静止帧、带固定顶栏/底栏、带右侧滚动条变化、无重叠跳帧、高度上限，全部通过。
+- [x] 点击「完成」后立即关闭外框与控制条并弹出独立长图预览窗口，可滚动查看完整拼接长图（支持适应宽度/100%），并可执行保存到桌面、复制图片、贴图、OCR 识别、关闭。
+- [x] 取消或直接关闭辅助窗/预览窗能彻底销毁外框并释放会话锁，后续可正常再次发起普通截图或长截图；旧的损坏 `long` 模式代码与废弃 ACL 命令已清理。
+- [x] `npm run build`、`cargo fmt --check`、`cargo clippy --all-targets --all-features`、`cargo test` 全绿，Windows 真机实测验证通过。
