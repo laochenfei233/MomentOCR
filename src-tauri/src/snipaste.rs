@@ -27,7 +27,7 @@ impl Frame {
         }
     }
 
-    /// 转成 image 的 RgbaImage（PNG 编码、长截图拼接用；有损路径不需要）
+    /// 转成 image 的 RgbaImage（PNG 编码用；有损路径不需要）
     fn to_rgba(&self) -> screenshots::image::RgbaImage {
         let mut data = self.data.clone();
         let (pixels, _) = data.as_chunks_mut::<4>();
@@ -139,7 +139,7 @@ pub fn get_session_monitors() -> Vec<SessionMonitor> {
     SESSION_MONITORS.lock().unwrap().clone()
 }
 
-/// 后台编码完成后回填某屏的 PNG 落盘路径（历史回放/长截图续拍用）
+/// 后台编码完成后回填某屏的 PNG 落盘路径（历史回放用）
 pub fn set_session_monitor_path(index: usize, path: String) {
     if let Some(m) = SESSION_MONITORS.lock().unwrap().get_mut(index) {
         m.path = path;
@@ -200,7 +200,7 @@ pub fn encode_display_jpeg(frame: &Frame) -> Result<String> {
     Ok(base64::engine::general_purpose::STANDARD.encode(&buf))
 }
 
-/// 无损 PNG（OCR/历史/长截图的源），编码较慢，只在后台跑
+/// 无损 PNG（OCR、历史与长截图最终导出共用），编码较慢，放后台跑
 pub fn encode_png(frame: &Frame) -> Result<Vec<u8>> {
     let mut buf = Cursor::new(Vec::new());
     frame

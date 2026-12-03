@@ -37,10 +37,17 @@ export default function ScrollHud() {
   const [busy, setBusy] = useState(false);
   const [localError, setLocalError] = useState<string | null>(null);
   const lastPreviewVerRef = useRef<number>(-1);
+  const receivedEventRef = useRef<boolean>(false);
   const previewBoxRef = useRef<HTMLDivElement>(null);
 
+  const scrollPreviewToBottom = useCallback(() => {
+    const box = previewBoxRef.current;
+    if (!box) return;
+    box.scrollTop = box.scrollHeight;
+  }, []);
+
   const fetchPreviewIfNeeded = useCallback((version: number) => {
-    if (version <= 0 || version === lastPreviewVerRef.current) return;
+    if (version <= 0 || version <= lastPreviewVerRef.current) return;
     lastPreviewVerRef.current = version;
     invoke<string | null>('scroll_capture_preview_image')
       .then((b64) => {
@@ -55,7 +62,8 @@ export default function ScrollHud() {
 
     invoke<ScrollStateSnapshot>('scroll_capture_get_state')
       .then((snap) => {
-        if (snap.active) {
+        // 若实时事件已先一步到达，别用较旧的挂载快照倒灌覆盖
+        if (snap.active && !receivedEventRef.current) {
           setState(snap);
           fetchPreviewIfNeeded(snap.previewVersion);
         }
@@ -64,6 +72,7 @@ export default function ScrollHud() {
 
     const unlisten = listen<ScrollStateSnapshot>('scroll-capture-progress', (e) => {
       if (!e.payload.active) return;
+      receivedEventRef.current = true;
       setState(e.payload);
       setLocalError(null);
       fetchPreviewIfNeeded(e.payload.previewVersion);
@@ -75,10 +84,8 @@ export default function ScrollHud() {
 
   // 每次新拼接出内容时，把缩略预览自动滚到最底部以便确认接缝
   useEffect(() => {
-    const box = previewBoxRef.current;
-    if (!box) return;
-    box.scrollTop = box.scrollHeight;
-  }, [previewSrc]);
+    scrollPreviewToBottom();
+  }, [previewSrc, scrollPreviewToBottom]);
 
   const handleToggleAuto = useCallback(async () => {
     if (busy || !state.autoSupported || state.mode === 'max_height') return;
@@ -230,6 +237,7 @@ export default function ScrollHud() {
             src={previewSrc}
             alt="长截图实时预览"
             draggable={false}
+            onLoad={scrollPreviewToBottom}
             style={{
               width: '100%',
               height: 'auto',

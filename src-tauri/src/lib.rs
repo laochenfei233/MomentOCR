@@ -946,8 +946,7 @@ fn start_idle_timeout(app: &tauri::AppHandle) {
     });
 }
 
-/// 截图会话入口：抓屏（普通/识别模式抓全部屏支持跨屏拖选，长截图锁光标屏）→
-/// 每屏建一个覆盖窗口
+/// 截图会话入口：抓全部屏支持跨屏拖选 → 每屏建一个覆盖窗口
 fn start_overlay_session(app: &tauri::AppHandle, mode: SnipasteMode) -> Result<(), String> {
     // 重入守卫：抓屏+建窗要几百毫秒，期间再按热键直接忽略（等第一轮把窗口建出来），
     // 否则两轮并发写会话状态、互相关窗口
@@ -1833,13 +1832,13 @@ pub fn run() {
             {
                 cancel_session(window.app_handle());
             }
-            // 长截图辅助窗被系统方式关掉（Alt+F4 等）时同步清理会话，
-            // 避免残留 SCROLL_LOCK 或内存画布；预览窗关闭也清结果缓存
+            // 长截图辅助窗/预览窗被系统方式关掉（Alt+F4 等）时同步清理会话；
+            // 由 AUX_WINDOWS_LIVE / PREVIEW_LIVE 守卫，防止旧窗异步 Destroyed 误撤新会话或清掉新 RESULT
             if matches!(event, tauri::WindowEvent::Destroyed) && label.starts_with("scroll-") {
                 if label == scroll_capture::SCROLL_PREVIEW_LABEL {
-                    scroll_capture::clear_preview_cache();
-                } else if scroll_capture::session_active() {
-                    scroll_capture::cancel_session(window.app_handle());
+                    scroll_capture::on_preview_destroyed();
+                } else {
+                    scroll_capture::on_aux_window_destroyed(window.app_handle());
                 }
             }
         })

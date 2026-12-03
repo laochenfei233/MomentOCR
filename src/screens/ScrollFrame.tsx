@@ -22,7 +22,7 @@ export default function ScrollFrame() {
   const [state, setState] = useState<ScrollStateSnapshot>({
     active: true,
     mode: 'manual',
-    borderInsets: [3, 3, 3, 3],
+    borderInsets: [0, 0, 0, 0],
     scale: window.devicePixelRatio || 1,
   });
 

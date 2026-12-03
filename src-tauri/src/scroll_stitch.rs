@@ -40,8 +40,6 @@ pub struct ScrollStitcher {
     canvas_height: u32,
     /// 上一次成功参与拼接的原始单帧（用于与下一帧比较静态栏与重叠位移）
     prev_frame: Frame,
-    /// 画布末尾当前保留的固定底栏行数（下次拼接新帧前需先回退覆盖）
-    active_footer_rows: u32,
     /// 已拼入的有效帧数（含首帧）
     frame_count: u32,
     /// 单实例允许的最大高度（生产用 MAX_STITCH_HEIGHT，测试可调小验证上限逻辑）
@@ -91,7 +89,6 @@ impl ScrollStitcher {
             canvas,
             canvas_height: frame_height,
             prev_frame: first_frame,
-            active_footer_rows: 0,
             frame_count: 1,
             max_height,
         })
@@ -193,7 +190,6 @@ impl ScrollStitcher {
         }
 
         self.canvas_height = (self.canvas.len() / row_bytes) as u32;
-        self.active_footer_rows = bottom_static;
         self.prev_frame = curr;
         self.frame_count += 1;
 

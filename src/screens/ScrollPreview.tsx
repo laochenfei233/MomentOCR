@@ -240,16 +240,13 @@ export default function ScrollPreview() {
         </div>
       </header>
 
-      {/* 可滚动长图主视图 */}
+      {/* 可滚动长图主视图（用 block + margin: 0 auto 居中，避免 100% 超宽图左侧被 flex 裁出负滚动区） */}
       <main
         style={{
           flex: 1,
           minHeight: 0,
           overflow: 'auto',
           padding: 20,
-          display: 'flex',
-          justifyContent: 'center',
-          alignItems: 'flex-start',
         }}
       >
         {data ? (
@@ -264,6 +261,7 @@ export default function ScrollPreview() {
                     width: 'auto',
                     height: 'auto',
                     display: 'block',
+                    margin: '0 auto',
                     background: '#fff',
                     borderRadius: 6,
                     boxShadow: '0 6px 24px rgba(0, 0, 0, 0.14), 0 0 0 1px rgba(0, 0, 0, 0.06)',
@@ -273,6 +271,7 @@ export default function ScrollPreview() {
                     maxWidth: 'none',
                     height: 'auto',
                     display: 'block',
+                    margin: '0 auto',
                     background: '#fff',
                     borderRadius: 4,
                     boxShadow: '0 6px 24px rgba(0, 0, 0, 0.14), 0 0 0 1px rgba(0, 0, 0, 0.06)',
@@ -280,7 +279,7 @@ export default function ScrollPreview() {
             }
           />
         ) : (
-          <div style={{ marginTop: 80, color: '#8e8e93', fontSize: 13 }}>正在加载长截图…</div>
+          <div style={{ marginTop: 80, textAlign: 'center', color: '#8e8e93', fontSize: 13 }}>正在加载长截图…</div>
         )}
       </main>
 

@@ -85,6 +85,8 @@ struct ScrollSession {
     unchanged_streak: u32,
     no_overlap_streak: u32,
     wheel_step: i32,
+    /// 自动滚动遇到 NoOverlap 时记录待回滚的向上增量（正值），下一拍先回滚再以减半步长重试
+    pending_rollback: Option<i32>,
     #[cfg(windows)]
     cursor_anchor: (i32, i32),
     note: Option<String>,
@@ -119,6 +121,12 @@ static RESULT: Lazy<Mutex<Option<ScrollResult>>> = Lazy::new(|| Mutex::new(None)
 
 static SCROLL_LOCK: AtomicBool = AtomicBool::new(false);
 static LOOP_GEN: AtomicU64 = AtomicU64::new(0);
+/// 辅助窗（scroll-frame/scroll-hud）当前处于「归属活跃会话」状态；
+/// 程序主动销毁前先置 false，防止旧窗异步 Destroyed 事件误撤新会话或错放 SCROLL_LOCK。
+static AUX_WINDOWS_LIVE: AtomicBool = AtomicBool::new(false);
+/// 预览窗当前处于「归属最新 RESULT」状态；
+/// 替换旧预览窗前先置 false，防止旧预览窗异步 Destroyed 事件把新写入的 RESULT 清空。
+static PREVIEW_LIVE: AtomicBool = AtomicBool::new(false);
 
 /// 当前是否存在活跃的长截图采集会话（供普通截图入口做互斥）
 pub fn session_active() -> bool {
@@ -178,31 +186,47 @@ fn refresh_preview(s: &mut ScrollSession, force: bool) {
     if !force && !elapsed_ok {
         return;
     }
-    if let Ok(b64) = s.stitcher.encode_preview_jpeg(200, 2000) {
+    if let Ok(b64) = s.stitcher.encode_preview_jpeg(200, 1600) {
         *PREVIEW_JPEG.lock().unwrap_or_else(|e| e.into_inner()) = Some(b64);
         s.last_preview_at = Some(Instant::now());
         s.preview_version += 1;
     }
 }
 
-/// 校验选区完全落在单块显示器内并返回该显示器几何
+/// 校验选区落在单块显示器内并返回所属显示器与夹取后的矩形。
+/// 对分数 DPI 屏幕（如 1366×768@150%）允许边缘 ±1px 舍入误差并夹入屏内，
+/// 真正的跨屏选区仍严格拒绝。
 pub fn rect_within_single_monitor(
     monitors: &[MonitorInfo],
     rect: (i32, i32, u32, u32),
-) -> Option<MonitorInfo> {
+) -> Option<(MonitorInfo, (i32, i32, u32, u32))> {
     let (rx, ry, rw, rh) = rect;
     if rw < MIN_REGION_PX || rh < MIN_REGION_PX {
         return None;
     }
-    monitors
-        .iter()
-        .find(|m| {
-            rx >= m.x
-                && ry >= m.y
-                && rx + rw as i32 <= m.x + m.width as i32
-                && ry + rh as i32 <= m.y + m.height as i32
-        })
-        .cloned()
+    let rx2 = rx + rw as i32;
+    let ry2 = ry + rh as i32;
+    const EDGE_TOLERANCE: i32 = 1;
+    for m in monitors {
+        let mx2 = m.x + m.width as i32;
+        let my2 = m.y + m.height as i32;
+        if rx >= m.x - EDGE_TOLERANCE
+            && ry >= m.y - EDGE_TOLERANCE
+            && rx2 <= mx2 + EDGE_TOLERANCE
+            && ry2 <= my2 + EDGE_TOLERANCE
+        {
+            let cx = rx.clamp(m.x, mx2);
+            let cy = ry.clamp(m.y, my2);
+            let cx2 = rx2.clamp(cx, mx2);
+            let cy2 = ry2.clamp(cy, my2);
+            let cw = (cx2 - cx) as u32;
+            let ch = (cy2 - cy) as u32;
+            if cw >= MIN_REGION_PX && ch >= MIN_REGION_PX {
+                return Some((m.clone(), (cx, cy, cw, ch)));
+            }
+        }
+    }
+    None
 }
 
 /// 计算透明外框几何 `(fx, fy, fw, fh)` 以及四边相对选区的外扩像素 `[top, right, bottom, left]`。
@@ -405,9 +429,14 @@ mod platform {
     }
 }
 
+/// 把自动滚动步长按整格 WHEEL_DELTA (120) 减半，最低保持 -120
+fn halve_wheel_step(step: i32) -> i32 {
+    let notches = (step.abs() / 120) / 2;
+    -(notches.max(1)) * 120
+}
+
 #[cfg(not(windows))]
 mod platform {
-    pub fn dwm_flush_twice() {}
     pub fn set_window_no_activate(_win: &tauri::WebviewWindow) {}
 }
 
@@ -496,10 +525,11 @@ async fn start_session_inner(
     rect: (i32, i32, u32, u32),
 ) -> Result<(), String> {
     let monitors = snipaste::enumerate_monitors(app).map_err(|e| e.to_string())?;
-    let monitor = rect_within_single_monitor(&monitors, rect)
+    let (monitor, rect) = rect_within_single_monitor(&monitors, rect)
         .ok_or_else(|| "长截图仅支持单显示器内的选区，请重新框选".to_string())?;
 
-    // 清掉上次残留的辅助窗（若有）
+    // 清掉上次残留的辅助窗（此时 AUX_WINDOWS_LIVE 为 false，不会触发旧窗 Destroyed 回调误撤新会话）
+    AUX_WINDOWS_LIVE.store(false, Ordering::SeqCst);
     destroy_and_wait(app, &[SCROLL_FRAME_LABEL, SCROLL_HUD_LABEL]).await;
 
     // 收起普通截图覆盖层（保留窗口复用），保持主窗口隐藏。
@@ -548,6 +578,7 @@ async fn start_session_inner(
         unchanged_streak: 0,
         no_overlap_streak: 0,
         wheel_step: adaptive_wheel_step(rect.3),
+        pending_rollback: None,
         #[cfg(windows)]
         cursor_anchor: (0, 0),
         note: None,
@@ -563,6 +594,7 @@ async fn start_session_inner(
         cleanup_active_state(app);
         return Err(format!("创建长截图窗口失败：{e}"));
     }
+    AUX_WINDOWS_LIVE.store(true, Ordering::SeqCst);
 
     let app_loop = app.clone();
     tauri::async_runtime::spawn(async move {
@@ -664,9 +696,11 @@ pub async fn set_auto_scroll(app: &tauri::AppHandle, enabled: bool) -> Result<()
             s.mode = ScrollMode::Auto;
             s.unchanged_streak = 0;
             s.no_overlap_streak = 0;
+            s.pending_rollback = None;
             s.wheel_step = adaptive_wheel_step(s.rect.3);
         } else {
             s.mode = ScrollMode::Manual;
+            s.pending_rollback = None;
             s.note = Some("已暂停自动滚动，可继续手动滚动".to_string());
         }
         build_snapshot(&guard)
@@ -676,7 +710,7 @@ pub async fn set_auto_scroll(app: &tauri::AppHandle, enabled: bool) -> Result<()
     Ok(())
 }
 
-/// 检查 Windows 自动滚动期间光标是否被用户主动移开
+/// 检查 Windows 自动滚动期间光标是否被用户主动移开（欧氏距离 > 16px）
 #[cfg(windows)]
 fn check_cursor_moved_away() -> bool {
     let mut guard = SESSION.lock().unwrap_or_else(|e| e.into_inner());
@@ -688,17 +722,45 @@ fn check_cursor_moved_away() -> bool {
     }
     let Some((x, y)) = platform::cursor_pos() else {
         s.mode = ScrollMode::Manual;
+        s.pending_rollback = None;
         s.note = Some("无法读取鼠标位置，已暂停自动滚动".to_string());
         return true;
     };
-    if (x - s.cursor_anchor.0).abs() > CURSOR_LEAVE_RADIUS
-        || (y - s.cursor_anchor.1).abs() > CURSOR_LEAVE_RADIUS
-    {
+    let dx = (x - s.cursor_anchor.0) as i64;
+    let dy = (y - s.cursor_anchor.1) as i64;
+    let r = CURSOR_LEAVE_RADIUS as i64;
+    if dx * dx + dy * dy > r * r {
         s.mode = ScrollMode::Manual;
+        s.pending_rollback = None;
         s.note = Some("检测到鼠标移动，已暂停自动滚动".to_string());
         return true;
     }
     false
+}
+
+/// 自动滚动分段等待：每 70ms 检查一次会话代次、模式与移鼠，确保取消/暂停/移鼠即时生效
+#[cfg(windows)]
+async fn wait_auto_settle(app: &tauri::AppHandle, gen: u64, slices: usize) -> Option<bool> {
+    for _ in 0..slices {
+        tokio::time::sleep(Duration::from_millis(70)).await;
+        if LOOP_GEN.load(Ordering::SeqCst) != gen {
+            return None;
+        }
+        let still_auto = SESSION
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|s| s.mode == ScrollMode::Auto)
+            .unwrap_or(false);
+        if !still_auto {
+            return Some(true);
+        }
+        if check_cursor_moved_away() {
+            let _ = app.emit("scroll-capture-progress", state_snapshot());
+            return Some(true);
+        }
+    }
+    Some(false)
 }
 
 /// 后台采集主循环：手动模式 120ms 轮询；自动模式先发滚轮、分段等待（70ms 检移鼠）再抓帧拼接
@@ -708,10 +770,16 @@ async fn capture_loop(app: tauri::AppHandle, gen: u64) {
             return;
         }
 
-        let (mode, rect, monitor, wheel_step) = {
-            let guard = SESSION.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(s) = guard.as_ref() else { return };
-            (s.mode, s.rect, s.monitor.clone(), s.wheel_step)
+        let (mode, rect, monitor, wheel_step, rollback_delta) = {
+            let mut guard = SESSION.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(s) = guard.as_mut() else { return };
+            (
+                s.mode,
+                s.rect,
+                s.monitor.clone(),
+                s.wheel_step,
+                s.pending_rollback.take(),
+            )
         };
 
         if mode == ScrollMode::MaxHeight {
@@ -726,37 +794,26 @@ async fn capture_loop(app: tauri::AppHandle, gen: u64) {
                     let _ = app.emit("scroll-capture-progress", state_snapshot());
                     continue;
                 }
-                platform::wheel_down(wheel_step);
-                // 分 4 段等待 280ms，确保用户移开鼠标或点取消/暂停时 70ms 内即响应
-                let mut aborted = false;
-                for _ in 0..4 {
-                    tokio::time::sleep(Duration::from_millis(70)).await;
-                    if LOOP_GEN.load(Ordering::SeqCst) != gen {
-                        return;
-                    }
-                    let still_auto = SESSION
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .as_ref()
-                        .map(|s| s.mode == ScrollMode::Auto)
-                        .unwrap_or(false);
-                    if !still_auto {
-                        aborted = true;
-                        break;
-                    }
-                    if check_cursor_moved_away() {
-                        let _ = app.emit("scroll-capture-progress", state_snapshot());
-                        aborted = true;
-                        break;
+                // 上一步跨度过大无重叠：先向上回滚到原位，等画面落稳再以减半步长重试向下滚动
+                if let Some(up_delta) = rollback_delta {
+                    platform::wheel_down(up_delta);
+                    match wait_auto_settle(&app, gen, 3).await {
+                        None => return,
+                        Some(true) => continue,
+                        Some(false) => {}
                     }
                 }
-                if aborted {
-                    continue;
+                platform::wheel_down(wheel_step);
+                // 分 4 段等待 280ms，确保用户移开鼠标或点取消/暂停时 70ms 内即响应
+                match wait_auto_settle(&app, gen, 4).await {
+                    None => return,
+                    Some(true) => continue,
+                    Some(false) => {}
                 }
             }
             #[cfg(not(windows))]
             {
-                let _ = wheel_step;
+                let _ = (wheel_step, rollback_delta);
                 tokio::time::sleep(Duration::from_millis(200)).await;
             }
         } else {
@@ -822,10 +879,13 @@ async fn capture_loop(app: tauri::AppHandle, gen: u64) {
                     s.no_overlap_streak += 1;
                     if s.mode == ScrollMode::Auto {
                         if s.wheel_step < -120 && s.no_overlap_streak == 1 {
-                            s.wheel_step = (s.wheel_step / 2).min(-120);
-                            s.note = Some("滚动跨度较大，已减小步长重试".to_string());
+                            // 先记下待向上回滚的幅度，再把步长按 120 整格减半重试
+                            s.pending_rollback = Some(-s.wheel_step);
+                            s.wheel_step = halve_wheel_step(s.wheel_step);
+                            s.note = Some("滚动跨度较大，正在回滚并减小步长重试".to_string());
                         } else {
                             s.mode = ScrollMode::Manual;
+                            s.pending_rollback = None;
                             s.note = Some("滚动跨度过大，请手动回滚一点衔接".to_string());
                         }
                         changed = true;
@@ -857,21 +917,23 @@ async fn capture_loop(app: tauri::AppHandle, gen: u64) {
 /// 完成采集：停循环 → 销毁外框与 HUD → 编码无损 PNG → 弹出独立长图预览窗
 pub async fn finish_session(app: &tauri::AppHandle) -> Result<String, String> {
     LOOP_GEN.fetch_add(1, Ordering::SeqCst);
+    AUX_WINDOWS_LIVE.store(false, Ordering::SeqCst);
 
     let extracted = {
         let mut guard = SESSION.lock().unwrap_or_else(|e| e.into_inner());
         guard.take()
     };
     *PREVIEW_JPEG.lock().unwrap_or_else(|e| e.into_inner()) = None;
-    SCROLL_LOCK.store(false, Ordering::SeqCst);
 
     let Some(session) = extracted else {
         destroy_and_wait(app, &[SCROLL_FRAME_LABEL, SCROLL_HUD_LABEL]).await;
+        SCROLL_LOCK.store(false, Ordering::SeqCst);
         return Err("长截图会话未激活".to_string());
     };
 
-    // 先立刻销毁外框和 HUD，再做 PNG 编码与打开预览窗
+    // 先销毁外框和 HUD 并等其完全移除，再释放 SCROLL_LOCK，避免旧窗 Destroyed 竞态
     destroy_and_wait(app, &[SCROLL_FRAME_LABEL, SCROLL_HUD_LABEL]).await;
+    SCROLL_LOCK.store(false, Ordering::SeqCst);
 
     let frames = session.stitcher.frame_count();
     let monitor = session.monitor;
@@ -890,6 +952,11 @@ pub async fn finish_session(app: &tauri::AppHandle) -> Result<String, String> {
         .map_err(|e| format!("编码任务异常：{e}"))?
         .map_err(|e| format!("编码长截图失败：{e}"))?;
 
+    // 必须在写入新 RESULT 前先关掉旧预览窗并置 PREVIEW_LIVE=false，
+    // 否则旧预览窗异步 Destroyed 事件会清掉刚写入的新 RESULT。
+    PREVIEW_LIVE.store(false, Ordering::SeqCst);
+    destroy_and_wait(app, &[SCROLL_PREVIEW_LABEL]).await;
+
     *RESULT.lock().unwrap_or_else(|e| e.into_inner()) = Some(ScrollResult {
         path: path_str.clone(),
         width,
@@ -899,12 +966,17 @@ pub async fn finish_session(app: &tauri::AppHandle) -> Result<String, String> {
         monitor: monitor.clone(),
     });
 
-    open_preview_window(app, &monitor, width, height).await?;
+    if let Err(e) = open_preview_window(app, &monitor, width, height) {
+        clear_preview_cache();
+        return Err(e);
+    }
+    PREVIEW_LIVE.store(true, Ordering::SeqCst);
     Ok(path_str)
 }
 
 fn cleanup_active_state(app: &tauri::AppHandle) {
     LOOP_GEN.fetch_add(1, Ordering::SeqCst);
+    AUX_WINDOWS_LIVE.store(false, Ordering::SeqCst);
     SESSION.lock().unwrap_or_else(|e| e.into_inner()).take();
     *PREVIEW_JPEG.lock().unwrap_or_else(|e| e.into_inner()) = None;
     SCROLL_LOCK.store(false, Ordering::SeqCst);
@@ -920,37 +992,65 @@ pub fn cancel_session(app: &tauri::AppHandle) {
     cleanup_active_state(app);
 }
 
-/// 创建并居中弹出独立预览窗口（先清理可能残留的旧预览窗）
-async fn open_preview_window(
-    app: &tauri::AppHandle,
+/// 辅助窗被外部方式（如 Alt+F4）销毁时的钩子：仅当该窗属于当前活跃会话时才联动取消
+pub fn on_aux_window_destroyed(app: &tauri::AppHandle) {
+    if AUX_WINDOWS_LIVE.swap(false, Ordering::SeqCst) {
+        cleanup_active_state(app);
+    }
+}
+
+/// 预览窗被外部方式销毁时的钩子：仅当属于当前活跃预览时才清结果缓存
+pub fn on_preview_destroyed() {
+    if PREVIEW_LIVE.swap(false, Ordering::SeqCst) {
+        clear_preview_cache();
+    }
+}
+
+/// 计算预览窗口逻辑尺寸、最小尺寸与物理落位；对小屏/高 DPI/竖屏保证 clamp 下界 <= 上界不 panic
+fn compute_preview_window_rect(
     monitor: &MonitorInfo,
     img_w: u32,
     img_h: u32,
-) -> Result<(), String> {
-    destroy_and_wait(app, &[SCROLL_PREVIEW_LABEL]).await;
-
+) -> (f64, f64, f64, f64, i32, i32, u32, u32) {
     let scale = if monitor.scale > 0.0 {
         monitor.scale
     } else {
         1.0
     };
-    let mw_log = monitor.width as f64 / scale;
-    let mh_log = monitor.height as f64 / scale;
+    let mw_log = (monitor.width as f64 / scale).max(320.0);
+    let mh_log = (monitor.height as f64 / scale).max(320.0);
 
-    let max_w_log = (mw_log * 0.82).max(540.0).min((mw_log - 40.0).max(480.0));
-    let max_h_log = (mh_log * 0.86).max(480.0).min((mh_log - 40.0).max(400.0));
-    let want_w_log = (img_w as f64 / scale + 64.0).clamp(540.0, max_w_log);
-    let want_h_log = (img_h as f64 / scale + 112.0).clamp(480.0, max_h_log);
+    let max_w_log = (mw_log * 0.82).min((mw_log - 40.0).max(320.0)).max(320.0);
+    let max_h_log = (mh_log * 0.86).min((mh_log - 40.0).max(320.0)).max(320.0);
+    let floor_w = 540.0_f64.min(max_w_log);
+    let floor_h = 480.0_f64.min(max_h_log);
+
+    let want_w_log = (img_w as f64 / scale + 64.0).clamp(floor_w, max_w_log);
+    let want_h_log = (img_h as f64 / scale + 112.0).clamp(floor_h, max_h_log);
+    let min_w_log = 480.0_f64.min(want_w_log);
+    let min_h_log = 380.0_f64.min(want_h_log);
 
     let pw = (want_w_log * scale).round() as u32;
     let ph = (want_h_log * scale).round() as u32;
     let px = monitor.x + ((monitor.width as i32 - pw as i32) / 2).max(0);
     let py = monitor.y + ((monitor.height as i32 - ph as i32) / 2).max(0);
+    (want_w_log, want_h_log, min_w_log, min_h_log, px, py, pw, ph)
+}
+
+/// 创建并居中弹出独立预览窗口（调用前已清理旧预览窗）
+fn open_preview_window(
+    app: &tauri::AppHandle,
+    monitor: &MonitorInfo,
+    img_w: u32,
+    img_h: u32,
+) -> Result<(), String> {
+    let (want_w_log, want_h_log, min_w_log, min_h_log, px, py, pw, ph) =
+        compute_preview_window_rect(monitor, img_w, img_h);
 
     let win = WebviewWindowBuilder::new(app, SCROLL_PREVIEW_LABEL, WebviewUrl::App("/".into()))
         .title("长截图预览")
         .inner_size(want_w_log, want_h_log)
-        .min_inner_size(480.0, 380.0)
+        .min_inner_size(min_w_log, min_h_log)
         .visible(false)
         .decorations(true)
         .resizable(true)
@@ -1067,6 +1167,7 @@ pub fn clear_preview_cache() {
 }
 
 pub fn close_preview_window(app: &tauri::AppHandle) {
+    PREVIEW_LIVE.store(false, Ordering::SeqCst);
     clear_preview_cache();
     if let Some(w) = app.get_webview_window(SCROLL_PREVIEW_LABEL) {
         let _ = w.destroy();
@@ -1102,13 +1203,69 @@ mod tests {
         let mons = vec![monitor_primary(), monitor_secondary()];
         // 合法：完全落在副屏内
         let hit = rect_within_single_monitor(&mons, (2000, 100, 600, 500));
-        assert_eq!(hit.map(|m| m.x), Some(1920));
+        assert_eq!(hit.map(|(m, _)| m.x), Some(1920));
+
+        // 分数 DPI 1px 舍入误差：夹入屏内并放行
+        let edge_hit = rect_within_single_monitor(&mons, (0, 0, 1921, 1080));
+        assert_eq!(edge_hit.map(|(_, r)| r), Some((0, 0, 1920, 1080)));
 
         // 跨主副屏：必须拒绝
         assert!(rect_within_single_monitor(&mons, (1800, 100, 300, 400)).is_none());
 
         // 尺寸过小：必须拒绝
         assert!(rect_within_single_monitor(&mons, (100, 100, 30, 100)).is_none());
+    }
+
+    #[test]
+    fn preview_window_rect_never_panics_on_small_or_portrait_monitors() {
+        let cases = [
+            // 1366x768 @ 150% -> 逻辑高 512（旧逻辑 clamp 会 panic）
+            MonitorInfo {
+                x: 0,
+                y: 0,
+                width: 1366,
+                height: 768,
+                scale: 1.5,
+            },
+            // 1280x720 @ 150% -> 逻辑高 480
+            MonitorInfo {
+                x: 0,
+                y: 0,
+                width: 1280,
+                height: 720,
+                scale: 1.5,
+            },
+            // 竖屏 1080x1920 @ 200% -> 逻辑宽 540
+            MonitorInfo {
+                x: 0,
+                y: 0,
+                width: 1080,
+                height: 1920,
+                scale: 2.0,
+            },
+            // 常规 4K @ 150%
+            MonitorInfo {
+                x: 0,
+                y: 0,
+                width: 3840,
+                height: 2160,
+                scale: 1.5,
+            },
+        ];
+        for m in cases {
+            let (ww, wh, mw, mh, px, py, pw, ph) = compute_preview_window_rect(&m, 900, 4200);
+            assert!(ww >= mw && wh >= mh);
+            assert!(pw > 0 && ph > 0);
+            assert!(px >= m.x && py >= m.y);
+        }
+    }
+
+    #[test]
+    fn halve_wheel_step_stays_negative_multiple_of_wheel_delta() {
+        assert_eq!(halve_wheel_step(-480), -240);
+        assert_eq!(halve_wheel_step(-360), -120);
+        assert_eq!(halve_wheel_step(-240), -120);
+        assert_eq!(halve_wheel_step(-120), -120);
     }
 
     #[test]
