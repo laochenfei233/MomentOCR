@@ -1,6 +1,7 @@
 import { useState, useEffect, useRef } from 'react';
 import ScreenshotTool from './components/ScreenshotTool';
-import PinPanel from './components/PinPanel';
+import SnipastePanel from './components/SnipastePanel';
+import LongShotPanel from './components/LongShotPanel';
 import UpdateBanner from './components/UpdateBanner';
 import { useUpdateStore } from './stores/updateStore';
 import FileUploader from './components/FileUploader';
@@ -14,7 +15,7 @@ import { builtinPlugins, findPlugin, runOcr } from './plugins';
 import { GOOGLE_TARGET_CODES } from './utils/languages';
 import { validateShortcut, SHORTCUT_ACTION_LABELS, type ShortcutRegistration } from './utils/shortcut';
 
-type Tab = 'screenshot' | 'file' | 'settings' | 'snipaste';
+type Tab = 'screenshot' | 'file' | 'settings' | 'snipaste' | 'long';
 
 function App() {
   const [tab, setTab] = useState<Tab>('screenshot');
@@ -111,7 +112,9 @@ function App() {
     // 识别结果的家在「截图识别」标签页：识别一触发就切过去
     const goHome = () => { setTab('screenshot'); setShowSettings(false); };
     const u1 = listen<{ path: string }>('snipaste-ocr', (e) => { goHome(); runSnipasteOcr(e.payload.path); });
-    return () => { u1.then((fn) => fn()); };
+    // 长截图拼接完成：Rust 已还原主窗口，这里切到「长截图」页展示结果
+    const u2 = listen('scroll-capture-finished', () => { setTab('long'); setShowSettings(false); });
+    return () => { u1.then((fn) => fn()); u2.then((fn) => fn()); };
   }, []);
 
   // 开机自启：系统里的启动项会被卸载/重装清掉（覆盖安装时 NSIS 会删除 Run 键），
@@ -315,8 +318,11 @@ function App() {
         <button className={`tool-btn ${tab === 'file' && !showSettings ? 'active' : ''}`} title="文件识别" onClick={() => { setTab('file'); setShowSettings(false); }}>
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M22 19a2 2 0 01-2 2H4a2 2 0 01-2-2V5a2 2 0 012-2h5l2 3h9a2 2 0 012 2z"/></svg>
         </button>
-        <button className={`tool-btn ${tab === 'snipaste' && !showSettings ? 'active' : ''}`} title="截图贴图" onClick={() => { setTab('snipaste'); setShowSettings(false); handleSnipaste(); }}>
+        <button className={`tool-btn ${tab === 'snipaste' && !showSettings ? 'active' : ''}`} title="截图贴图" onClick={() => { setTab('snipaste'); setShowSettings(false); }}>
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><rect x="3" y="3" width="18" height="18" rx="2" ry="2"/><circle cx="8.5" cy="8.5" r="1.5"/><polyline points="21 15 16 10 5 21"/></svg>
+        </button>
+        <button className={`tool-btn ${tab === 'long' && !showSettings ? 'active' : ''}`} title="长截图" onClick={() => { setTab('long'); setShowSettings(false); }}>
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M5 10V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v5"/><line x1="5" y1="14" x2="5" y2="17"/><line x1="19" y1="14" x2="19" y2="17"/><polyline points="9 11 12 14 15 11"/><polyline points="9 17 12 20 15 17"/></svg>
         </button>
         <div className="flex-1" />
         <button className="tool-btn" title="翻译" onClick={handleTranslate}>
@@ -368,7 +374,8 @@ function App() {
               <ScreenshotTool />
             </div>
           )}
-          {tab === 'snipaste' && <PinPanel />}
+          {tab === 'snipaste' && <SnipastePanel />}
+          {tab === 'long' && <LongShotPanel />}
           {translateFeedback && (
             <div style={{
               padding: '8px 16px',

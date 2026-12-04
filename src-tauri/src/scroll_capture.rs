@@ -19,7 +19,6 @@ use crate::snipaste::{self, Frame, MonitorInfo};
 
 pub const SCROLL_FRAME_LABEL: &str = "scroll-frame";
 pub const SCROLL_HUD_LABEL: &str = "scroll-hud";
-pub const SCROLL_PREVIEW_LABEL: &str = "scroll-preview";
 
 /// 选区最小允许尺寸（物理像素）
 pub const MIN_REGION_PX: u32 = 40;
@@ -124,9 +123,6 @@ static LOOP_GEN: AtomicU64 = AtomicU64::new(0);
 /// 辅助窗（scroll-frame/scroll-hud）当前处于「归属活跃会话」状态；
 /// 程序主动销毁前先置 false，防止旧窗异步 Destroyed 事件误撤新会话或错放 SCROLL_LOCK。
 static AUX_WINDOWS_LIVE: AtomicBool = AtomicBool::new(false);
-/// 预览窗当前处于「归属最新 RESULT」状态；
-/// 替换旧预览窗前先置 false，防止旧预览窗异步 Destroyed 事件把新写入的 RESULT 清空。
-static PREVIEW_LIVE: AtomicBool = AtomicBool::new(false);
 
 /// 当前是否存在活跃的长截图采集会话（供普通截图入口做互斥）
 pub fn session_active() -> bool {
@@ -914,7 +910,7 @@ async fn capture_loop(app: tauri::AppHandle, gen: u64) {
     }
 }
 
-/// 完成采集：停循环 → 销毁外框与 HUD → 编码无损 PNG → 弹出独立长图预览窗
+/// 完成采集：停循环 → 销毁外框与 HUD → 编码无损 PNG → 回主窗口「长截图」页展示结果
 pub async fn finish_session(app: &tauri::AppHandle) -> Result<String, String> {
     LOOP_GEN.fetch_add(1, Ordering::SeqCst);
     AUX_WINDOWS_LIVE.store(false, Ordering::SeqCst);
@@ -936,7 +932,6 @@ pub async fn finish_session(app: &tauri::AppHandle) -> Result<String, String> {
     SCROLL_LOCK.store(false, Ordering::SeqCst);
 
     let frames = session.stitcher.frame_count();
-    let monitor = session.monitor;
     let frame = session.stitcher.to_frame();
     let width = frame.width;
     let height = frame.height;
@@ -952,25 +947,21 @@ pub async fn finish_session(app: &tauri::AppHandle) -> Result<String, String> {
         .map_err(|e| format!("编码任务异常：{e}"))?
         .map_err(|e| format!("编码长截图失败：{e}"))?;
 
-    // 必须在写入新 RESULT 前先关掉旧预览窗并置 PREVIEW_LIVE=false，
-    // 否则旧预览窗异步 Destroyed 事件会清掉刚写入的新 RESULT。
-    PREVIEW_LIVE.store(false, Ordering::SeqCst);
-    destroy_and_wait(app, &[SCROLL_PREVIEW_LABEL]).await;
-
     *RESULT.lock().unwrap_or_else(|e| e.into_inner()) = Some(ScrollResult {
         path: path_str.clone(),
         width,
         height,
         frames,
         png_bytes,
-        monitor: monitor.clone(),
+        monitor: session.monitor,
     });
 
-    if let Err(e) = open_preview_window(app, &monitor, width, height) {
-        clear_preview_cache();
-        return Err(e);
-    }
-    PREVIEW_LIVE.store(true, Ordering::SeqCst);
+    // 与 OCR 同款收尾：主窗口还原到前台，由「长截图」页展示拼接结果
+    crate::restore_main_window(app);
+    let _ = app.emit(
+        "scroll-capture-finished",
+        serde_json::json!({ "path": path_str, "width": width, "height": height, "frames": frames }),
+    );
     Ok(path_str)
 }
 
@@ -999,72 +990,7 @@ pub fn on_aux_window_destroyed(app: &tauri::AppHandle) {
     }
 }
 
-/// 预览窗被外部方式销毁时的钩子：仅当属于当前活跃预览时才清结果缓存
-pub fn on_preview_destroyed() {
-    if PREVIEW_LIVE.swap(false, Ordering::SeqCst) {
-        clear_preview_cache();
-    }
-}
-
-/// 计算预览窗口逻辑尺寸、最小尺寸与物理落位；对小屏/高 DPI/竖屏保证 clamp 下界 <= 上界不 panic
-fn compute_preview_window_rect(
-    monitor: &MonitorInfo,
-    img_w: u32,
-    img_h: u32,
-) -> (f64, f64, f64, f64, i32, i32, u32, u32) {
-    let scale = if monitor.scale > 0.0 {
-        monitor.scale
-    } else {
-        1.0
-    };
-    let mw_log = (monitor.width as f64 / scale).max(320.0);
-    let mh_log = (monitor.height as f64 / scale).max(320.0);
-
-    let max_w_log = (mw_log * 0.82).min((mw_log - 40.0).max(320.0)).max(320.0);
-    let max_h_log = (mh_log * 0.86).min((mh_log - 40.0).max(320.0)).max(320.0);
-    let floor_w = 540.0_f64.min(max_w_log);
-    let floor_h = 480.0_f64.min(max_h_log);
-
-    let want_w_log = (img_w as f64 / scale + 64.0).clamp(floor_w, max_w_log);
-    let want_h_log = (img_h as f64 / scale + 112.0).clamp(floor_h, max_h_log);
-    let min_w_log = 480.0_f64.min(want_w_log);
-    let min_h_log = 380.0_f64.min(want_h_log);
-
-    let pw = (want_w_log * scale).round() as u32;
-    let ph = (want_h_log * scale).round() as u32;
-    let px = monitor.x + ((monitor.width as i32 - pw as i32) / 2).max(0);
-    let py = monitor.y + ((monitor.height as i32 - ph as i32) / 2).max(0);
-    (want_w_log, want_h_log, min_w_log, min_h_log, px, py, pw, ph)
-}
-
-/// 创建并居中弹出独立预览窗口（调用前已清理旧预览窗）
-fn open_preview_window(
-    app: &tauri::AppHandle,
-    monitor: &MonitorInfo,
-    img_w: u32,
-    img_h: u32,
-) -> Result<(), String> {
-    let (want_w_log, want_h_log, min_w_log, min_h_log, px, py, pw, ph) =
-        compute_preview_window_rect(monitor, img_w, img_h);
-
-    let win = WebviewWindowBuilder::new(app, SCROLL_PREVIEW_LABEL, WebviewUrl::App("/".into()))
-        .title("长截图预览")
-        .inner_size(want_w_log, want_h_log)
-        .min_inner_size(min_w_log, min_h_log)
-        .visible(false)
-        .decorations(true)
-        .resizable(true)
-        .skip_taskbar(false)
-        .build()
-        .map_err(|e| format!("创建预览窗口失败：{e}"))?;
-
-    crate::place_window(&win, px, py, pw, ph).map_err(|e| e.to_string())?;
-    win.show().map_err(|e| e.to_string())?;
-    let _ = win.set_focus();
-    Ok(())
-}
-
-/// 预览窗拉取当前长图数据
+/// 主窗口「长截图」页拉取当前长图数据
 pub fn preview_result_data() -> Result<ScrollPreviewData, String> {
     let guard = RESULT.lock().unwrap_or_else(|e| e.into_inner());
     let Some(r) = guard.as_ref() else {
@@ -1120,7 +1046,7 @@ pub fn copy_result_to_clipboard() -> Result<(), String> {
     Ok(())
 }
 
-/// 预览窗创建贴图（长图若过高则初始窗口按显示器 82% 高度等比适配，保留无损原图）
+/// 主窗口「长截图」页创建贴图（长图按显示器 82% 等比适配，保留无损原图；贴图即成品，主窗口回托盘）
 pub async fn pin_result(app: &tauri::AppHandle) -> Result<(), String> {
     let (image_data, px, py, pw, ph) = {
         let guard = RESULT.lock().unwrap_or_else(|e| e.into_inner());
@@ -1142,11 +1068,14 @@ pub async fn pin_result(app: &tauri::AppHandle) -> Result<(), String> {
     };
 
     crate::snipaste_create_pin(app.clone(), image_data, px, py, pw, ph).await?;
-    close_preview_window(app);
+    // 贴图即成品：主窗口回到托盘，桌面只剩那张浮图
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.hide();
+    }
     Ok(())
 }
 
-/// 预览窗送主窗口 OCR 识别，唤醒主窗口并关闭预览窗
+/// 长图送主窗口 OCR 识别（识别完由既有监听跳回「截图识别」页展示结果）
 pub fn ocr_result(app: &tauri::AppHandle) -> Result<(), String> {
     let path = {
         let guard = RESULT.lock().unwrap_or_else(|e| e.into_inner());
@@ -1157,21 +1086,12 @@ pub fn ocr_result(app: &tauri::AppHandle) -> Result<(), String> {
     };
     crate::restore_main_window(app);
     let _ = app.emit("snipaste-ocr", serde_json::json!({ "path": path }));
-    close_preview_window(app);
     Ok(())
 }
 
-/// 清空预览结果缓存（供窗口 Destroyed 事件与关闭命令共用）
+/// 清空长图结果缓存（「长截图」页的清除操作与新一轮采集共用）
 pub fn clear_preview_cache() {
     RESULT.lock().unwrap_or_else(|e| e.into_inner()).take();
-}
-
-pub fn close_preview_window(app: &tauri::AppHandle) {
-    PREVIEW_LIVE.store(false, Ordering::SeqCst);
-    clear_preview_cache();
-    if let Some(w) = app.get_webview_window(SCROLL_PREVIEW_LABEL) {
-        let _ = w.destroy();
-    }
 }
 
 #[cfg(test)]
@@ -1214,50 +1134,6 @@ mod tests {
 
         // 尺寸过小：必须拒绝
         assert!(rect_within_single_monitor(&mons, (100, 100, 30, 100)).is_none());
-    }
-
-    #[test]
-    fn preview_window_rect_never_panics_on_small_or_portrait_monitors() {
-        let cases = [
-            // 1366x768 @ 150% -> 逻辑高 512（旧逻辑 clamp 会 panic）
-            MonitorInfo {
-                x: 0,
-                y: 0,
-                width: 1366,
-                height: 768,
-                scale: 1.5,
-            },
-            // 1280x720 @ 150% -> 逻辑高 480
-            MonitorInfo {
-                x: 0,
-                y: 0,
-                width: 1280,
-                height: 720,
-                scale: 1.5,
-            },
-            // 竖屏 1080x1920 @ 200% -> 逻辑宽 540
-            MonitorInfo {
-                x: 0,
-                y: 0,
-                width: 1080,
-                height: 1920,
-                scale: 2.0,
-            },
-            // 常规 4K @ 150%
-            MonitorInfo {
-                x: 0,
-                y: 0,
-                width: 3840,
-                height: 2160,
-                scale: 1.5,
-            },
-        ];
-        for m in cases {
-            let (ww, wh, mw, mh, px, py, pw, ph) = compute_preview_window_rect(&m, 900, 4200);
-            assert!(ww >= mw && wh >= mh);
-            assert!(pw > 0 && ph > 0);
-            assert!(px >= m.x && py >= m.y);
-        }
     }
 
     #[test]

@@ -1427,13 +1427,13 @@ fn scroll_capture_preview_image(window: tauri::Window) -> Result<Option<String>,
 fn scroll_preview_get_result(
     window: tauri::Window,
 ) -> Result<scroll_capture::ScrollPreviewData, String> {
-    ensure_scroll_caller(&window, &[scroll_capture::SCROLL_PREVIEW_LABEL])?;
+    ensure_scroll_caller(&window, &["main"])?;
     scroll_capture::preview_result_data()
 }
 
 #[tauri::command]
 async fn scroll_preview_save(window: tauri::Window) -> Result<String, String> {
-    ensure_scroll_caller(&window, &[scroll_capture::SCROLL_PREVIEW_LABEL])?;
+    ensure_scroll_caller(&window, &["main"])?;
     tauri::async_runtime::spawn_blocking(scroll_capture::save_result_to_desktop)
         .await
         .map_err(|e| format!("保存任务异常：{e}"))?
@@ -1441,7 +1441,7 @@ async fn scroll_preview_save(window: tauri::Window) -> Result<String, String> {
 
 #[tauri::command]
 async fn scroll_preview_copy(window: tauri::Window) -> Result<(), String> {
-    ensure_scroll_caller(&window, &[scroll_capture::SCROLL_PREVIEW_LABEL])?;
+    ensure_scroll_caller(&window, &["main"])?;
     tauri::async_runtime::spawn_blocking(scroll_capture::copy_result_to_clipboard)
         .await
         .map_err(|e| format!("复制任务异常：{e}"))?
@@ -1449,20 +1449,20 @@ async fn scroll_preview_copy(window: tauri::Window) -> Result<(), String> {
 
 #[tauri::command]
 async fn scroll_preview_pin(window: tauri::Window, app: tauri::AppHandle) -> Result<(), String> {
-    ensure_scroll_caller(&window, &[scroll_capture::SCROLL_PREVIEW_LABEL])?;
+    ensure_scroll_caller(&window, &["main"])?;
     scroll_capture::pin_result(&app).await
 }
 
 #[tauri::command]
 fn scroll_preview_ocr(window: tauri::Window, app: tauri::AppHandle) -> Result<(), String> {
-    ensure_scroll_caller(&window, &[scroll_capture::SCROLL_PREVIEW_LABEL])?;
+    ensure_scroll_caller(&window, &["main"])?;
     scroll_capture::ocr_result(&app)
 }
 
 #[tauri::command]
-fn scroll_preview_close(window: tauri::Window, app: tauri::AppHandle) -> Result<(), String> {
-    ensure_scroll_caller(&window, &[scroll_capture::SCROLL_PREVIEW_LABEL])?;
-    scroll_capture::close_preview_window(&app);
+fn scroll_preview_close(window: tauri::Window) -> Result<(), String> {
+    ensure_scroll_caller(&window, &["main"])?;
+    scroll_capture::clear_preview_cache();
     Ok(())
 }
 
@@ -1496,12 +1496,70 @@ fn snipaste_copy_to_clipboard(data: Vec<u8>) -> Result<(), String> {
     Ok(())
 }
 
+/// 主窗口「截图贴图」页回显最近一张截图（base64 + 落盘路径，路径供识别事件使用）
+#[derive(serde::Serialize)]
+struct LastScreenshot {
+    path: String,
+    base64: String,
+}
+
 #[tauri::command]
-fn snipaste_get_screenshot_base64() -> Result<String, String> {
+fn snipaste_last_screenshot() -> Result<Option<LastScreenshot>, String> {
+    let Some(path) = snipaste::SnipasteManager::get_last_screenshot() else {
+        return Ok(None);
+    };
+    let base64 = snipaste::SnipasteManager::image_to_base64(&path)
+        .map_err(|e: anyhow::Error| e.to_string())?;
+    Ok(Some(LastScreenshot { path, base64 }))
+}
+
+/// 主窗口「截图贴图」页一键贴图：最近一张截图等比适配光标所在屏 82% 后钉在屏幕上，
+/// 贴图即成品，主窗口随之回到托盘
+#[tauri::command]
+async fn snipaste_pin_last_screenshot(app: tauri::AppHandle) -> Result<(), String> {
     let path = snipaste::SnipasteManager::get_last_screenshot()
         .ok_or("没有可用截图")?;
-    snipaste::SnipasteManager::image_to_base64(&path)
-        .map_err(|e: anyhow::Error| e.to_string())
+    let app_geom = app.clone();
+    let (image_data, px, py, pw, ph) =
+        tauri::async_runtime::spawn_blocking(move || -> Result<(String, f64, f64, f64, f64), String> {
+            let data = std::fs::read(&path).map_err(|e| e.to_string())?;
+            let img = screenshots::image::load_from_memory(&data).map_err(|e| e.to_string())?;
+            let (w, h) = img.to_rgba8().dimensions();
+            use base64::Engine;
+            let image_data = base64::engine::general_purpose::STANDARD.encode(&data);
+            drop(data);
+            let cursor = app_geom
+                .cursor_position()
+                .map_err(|e: tauri::Error| e.to_string())?;
+            let monitors =
+                snipaste::enumerate_monitors(&app_geom).map_err(|e: anyhow::Error| e.to_string())?;
+            let mon = monitors
+                .iter()
+                .find(|m| {
+                    cursor.x >= m.x as f64
+                        && cursor.x < (m.x + m.width as i32) as f64
+                        && cursor.y >= m.y as f64
+                        && cursor.y < (m.y + m.height as i32) as f64
+                })
+                .or_else(|| monitors.first())
+                .ok_or("找不到可用屏幕")?;
+            let zoom = ((mon.height as f64 * 0.82) / h as f64)
+                .min((mon.width as f64 * 0.82) / w as f64)
+                .min(1.0);
+            let pw = (w as f64 * zoom).round().max(40.0);
+            let ph = (h as f64 * zoom).round().max(40.0);
+            let px = mon.x as f64 + ((mon.width as f64 - pw) / 2.0).max(0.0);
+            let py = mon.y as f64 + ((mon.height as f64 - ph) / 2.0).max(0.0);
+            Ok((image_data, px, py, pw, ph))
+        })
+        .await
+        .map_err(|e| format!("贴图任务异常：{e}"))??;
+
+    snipaste_create_pin(app.clone(), image_data, px, py, pw, ph).await?;
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.hide();
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -1793,7 +1851,7 @@ pub fn run() {
             focus_main_window, quit_app,
             start_snipaste, snipaste_crop_region,
             snipaste_save_screenshot,
-            snipaste_copy_to_clipboard, snipaste_get_screenshot_base64,
+            snipaste_copy_to_clipboard, snipaste_last_screenshot, snipaste_pin_last_screenshot,
             snipaste_create_pin, snipaste_finish, snipaste_finish_pin, snipaste_get_pin_image,
             snipaste_list_pins, snipaste_set_pin_visible, snipaste_close_pin,
             snipaste_pin_resize, snipaste_pin_resize_centered, snipaste_pin_close, snipaste_pin_start_drag,
@@ -1835,11 +1893,7 @@ pub fn run() {
             // 长截图辅助窗/预览窗被系统方式关掉（Alt+F4 等）时同步清理会话；
             // 由 AUX_WINDOWS_LIVE / PREVIEW_LIVE 守卫，防止旧窗异步 Destroyed 误撤新会话或清掉新 RESULT
             if matches!(event, tauri::WindowEvent::Destroyed) && label.starts_with("scroll-") {
-                if label == scroll_capture::SCROLL_PREVIEW_LABEL {
-                    scroll_capture::on_preview_destroyed();
-                } else {
-                    scroll_capture::on_aux_window_destroyed(window.app_handle());
-                }
+                scroll_capture::on_aux_window_destroyed(window.app_handle());
             }
         })
         .setup(|app| {

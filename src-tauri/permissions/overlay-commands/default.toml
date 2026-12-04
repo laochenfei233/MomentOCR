@@ -12,7 +12,6 @@ commands.allow = [
   "snipaste_finish_pin",
   "snipaste_get_monitor_display_base64",
   "snipaste_get_monitors",
-  "snipaste_get_screenshot_base64",
   "snipaste_history_step",
   "snipaste_report_viewport",
   "snipaste_save_screenshot",

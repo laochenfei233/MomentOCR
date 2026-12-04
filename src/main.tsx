@@ -6,7 +6,6 @@ import SnipasteOverlay from "./screens/SnipasteOverlay";
 import PinWindow from "./screens/PinWindow";
 import ScrollFrame from "./screens/ScrollFrame";
 import ScrollHud from "./screens/ScrollHud";
-import ScrollPreview from "./screens/ScrollPreview";
 import "./index.css";
 
 async function bootstrap() {
@@ -28,8 +27,6 @@ async function bootstrap() {
     document.documentElement.style.background = "transparent";
     document.body.style.background = "transparent";
     AppComponent = ScrollHud;
-  } else if (windowLabel === "scroll-preview") {
-    AppComponent = ScrollPreview;
   }
 
   ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(
