@@ -48,9 +48,12 @@ export default function PinPanel() {
     }
   };
 
+  // 没有贴图时不占位渲染，避免空面板挤占「截图识别」结果区
+  if (pins.length === 0) return null;
+
   return (
     <div style={{ borderBottom: '0.5px solid var(--system-gray5)', background: 'var(--system-bg)', padding: '8px 12px' }}>
-      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: pins.length ? 6 : 0 }}>
+      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 6 }}>
         <span style={{ fontSize: 12, color: 'var(--system-gray)', fontWeight: 500 }}>贴图（{pins.length}）</span>
         <button
           onClick={refresh}
@@ -59,32 +62,28 @@ export default function PinPanel() {
           刷新
         </button>
       </div>
-      {pins.length === 0 ? (
-        <div style={{ fontSize: 11, color: 'var(--system-gray)' }}>暂无贴图 · 截图后选择"贴图"可钉在屏幕上</div>
-      ) : (
-        pins.map((p) => (
-          <div key={p.label} style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '4px 0' }}>
-            <span style={{ fontSize: 12 }}>
-              {p.label.replace('pin-', '贴图 ')} · {Math.round(p.width)}×{Math.round(p.height)}
-              {!p.visible && <span style={{ color: '#FF9500', marginLeft: 6 }}>已隐藏</span>}
-            </span>
-            <div style={{ display: 'flex', gap: 6 }}>
-              <button
-                onClick={() => setVisible(p.label, !p.visible)}
-                style={{ border: 'none', background: 'transparent', fontSize: 11, color: '#007AFF', cursor: 'pointer', padding: 0 }}
-              >
-                {p.visible ? '隐藏' : '显示'}
-              </button>
-              <button
-                onClick={() => closePin(p.label)}
-                style={{ border: 'none', background: 'transparent', fontSize: 11, color: '#FF3B30', cursor: 'pointer', padding: 0 }}
-              >
-                关闭
-              </button>
-            </div>
+      {pins.map((p) => (
+        <div key={p.label} style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '4px 0' }}>
+          <span style={{ fontSize: 12 }}>
+            {p.label.replace('pin-', '贴图 ')} · {Math.round(p.width)}×{Math.round(p.height)}
+            {!p.visible && <span style={{ color: '#FF9500', marginLeft: 6 }}>已隐藏</span>}
+          </span>
+          <div style={{ display: 'flex', gap: 6 }}>
+            <button
+              onClick={() => setVisible(p.label, !p.visible)}
+              style={{ border: 'none', background: 'transparent', fontSize: 11, color: '#007AFF', cursor: 'pointer', padding: 0 }}
+            >
+              {p.visible ? '隐藏' : '显示'}
+            </button>
+            <button
+              onClick={() => closePin(p.label)}
+              style={{ border: 'none', background: 'transparent', fontSize: 11, color: '#FF3B30', cursor: 'pointer', padding: 0 }}
+            >
+              关闭
+            </button>
           </div>
-        ))
-      )}
+        </div>
+      ))}
     </div>
   );
 }

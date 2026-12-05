@@ -31,7 +31,8 @@ const actionBtnStyle = (disabled: boolean, color = '#007AFF') => ({
   opacity: disabled ? 0.5 : 1,
 });
 
-/// 主窗口「截图贴图」页：发起截图/长截图 + 两类结果回显（保存/复制/贴图/识别）
+/// 主窗口「截图贴图」页：发起截图，最近截图与最近长截图在同一区块内回显
+/// （各配保存/复制/贴图/识别）；没有任何结果时整个区块隐藏，不留空占位。
 export default function SnipastePanel() {
   const [capturing, setCapturing] = useState(false);
   const [shot, setShot] = useState<LastScreenshot | null>(null);
@@ -145,127 +146,114 @@ export default function SnipastePanel() {
         </div>
       </div>
 
-      {/* 最近截图回显 */}
-      <div style={{ borderBottom: '0.5px solid var(--system-gray5)', background: 'var(--system-bg)', padding: 12 }}>
-        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-          <span style={{ fontSize: 12, color: 'var(--system-gray)', fontWeight: 500 }}>最近截图</span>
+      {/* 最近结果回显：截图与长截图合并在同一区块，没有任何结果时整块隐藏 */}
+      {(shot || longShot) && (
+        <div style={{ borderBottom: '0.5px solid var(--system-gray5)', background: 'var(--system-bg)', padding: 12 }}>
           {shot && (
-            <div style={{ display: 'flex', gap: 6 }}>
-              {actionBtn('保存', async () => {
-                await invoke('snipaste_save_screenshot', { data: Array.from(base64ToBytes(shot.base64)) });
-                showFeedback(true, '已保存到桌面');
-              }, busy)}
-              {actionBtn('复制', async () => {
-                await invoke('snipaste_copy_to_clipboard', { data: Array.from(base64ToBytes(shot.base64)) });
-                showFeedback(true, '已复制到剪贴板');
-              }, busy)}
-              {actionBtn('贴图', async () => { await invoke('snipaste_pin_last_screenshot'); }, busy)}
-              {actionBtn('识别', async () => { await emit('snipaste-ocr', { path: shot.path }); }, busy)}
-            </div>
-          )}
-        </div>
-
-        {shot ? (
-          <div
-            style={{
-              marginTop: 8,
-              maxHeight: 220,
-              overflow: 'auto',
-              borderRadius: 8,
-              border: '0.5px solid var(--system-gray5)',
-              background: '#fff',
-            }}
-          >
-            <img
-              src={`data:image/png;base64,${shot.base64}`}
-              alt="最近截图"
-              draggable={false}
-              style={{ maxWidth: '100%', width: 'auto', height: 'auto', display: 'block' }}
-            />
-          </div>
-        ) : (
-          <div style={{ marginTop: 8, fontSize: 11, color: 'var(--system-gray)' }}>
-            还没有截图 · 点击「开始截图」框选屏幕区域
-          </div>
-        )}
-      </div>
-
-      {/* 最近长截图回显（悬浮工具条「保存/复制/贴图/识别」的结果同样记录在此） */}
-      <div style={{ borderBottom: '0.5px solid var(--system-gray5)', background: 'var(--system-bg)', padding: 12 }}>
-        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-          <span style={{ fontSize: 12, color: 'var(--system-gray)', fontWeight: 500 }}>最近长截图</span>
-          {longShot && (
             <>
-              <span style={{ fontSize: 11, color: 'var(--system-gray)', fontVariantNumeric: 'tabular-nums' }}>
-                {longShot.width} × {longShot.height} px · {longShot.frames} 帧
-              </span>
-              <div style={{ display: 'inline-flex', background: 'rgba(0,0,0,0.06)', borderRadius: 6, padding: 2, gap: 2 }}>
-                {(['fit', 'actual'] as const).map((m) => (
-                  <button
-                    key={m}
-                    onClick={() => setLongZoom(m)}
-                    style={{
-                      border: 0,
-                      borderRadius: 4,
-                      padding: '2px 8px',
-                      fontSize: 11,
-                      cursor: 'pointer',
-                      background: longZoom === m ? '#fff' : 'transparent',
-                      color: longZoom === m ? '#1c1c1e' : '#6e6e73',
-                      boxShadow: longZoom === m ? '0 1px 2px rgba(0,0,0,0.08)' : undefined,
-                    }}
-                  >
-                    {m === 'fit' ? '适应宽度' : '100%'}
-                  </button>
-                ))}
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                <span style={{ fontSize: 12, color: 'var(--system-gray)', fontWeight: 500 }}>最近截图</span>
+                <div style={{ display: 'flex', gap: 6 }}>
+                  {actionBtn('保存', async () => {
+                    await invoke('snipaste_save_screenshot', { data: Array.from(base64ToBytes(shot.base64)) });
+                    showFeedback(true, '已保存到桌面');
+                  }, busy)}
+                  {actionBtn('复制', async () => {
+                    await invoke('snipaste_copy_to_clipboard', { data: Array.from(base64ToBytes(shot.base64)) });
+                    showFeedback(true, '已复制到剪贴板');
+                  }, busy)}
+                  {actionBtn('贴图', async () => { await invoke('snipaste_pin_last_screenshot'); }, busy)}
+                  {actionBtn('识别', async () => { await emit('snipaste-ocr', { path: shot.path }); }, busy)}
+                </div>
               </div>
-              <div style={{ display: 'flex', gap: 6 }}>
-                {actionBtn('保存', longSave, busy)}
-                {actionBtn('复制', longCopy, busy)}
-                {actionBtn('贴图', longPin, busy)}
-                {actionBtn('识别', longOcr, busy)}
-                {actionBtn('清除', longClear, busy, '#FF3B30')}
+              <div
+                style={{
+                  marginTop: 8,
+                  maxHeight: 220,
+                  overflow: 'auto',
+                  borderRadius: 8,
+                  border: '0.5px solid var(--system-gray5)',
+                  background: '#fff',
+                }}
+              >
+                <img
+                  src={`data:image/png;base64,${shot.base64}`}
+                  alt="最近截图"
+                  draggable={false}
+                  style={{ maxWidth: '100%', width: 'auto', height: 'auto', display: 'block' }}
+                />
               </div>
             </>
           )}
+
+          {longShot && (
+            <div style={shot ? { marginTop: 14 } : undefined}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                <span style={{ fontSize: 12, color: 'var(--system-gray)', fontWeight: 500 }}>最近长截图</span>
+                <span style={{ fontSize: 11, color: 'var(--system-gray)', fontVariantNumeric: 'tabular-nums' }}>
+                  {longShot.width} × {longShot.height} px · {longShot.frames} 帧
+                </span>
+                <div style={{ display: 'inline-flex', background: 'rgba(0,0,0,0.06)', borderRadius: 6, padding: 2, gap: 2 }}>
+                  {(['fit', 'actual'] as const).map((m) => (
+                    <button
+                      key={m}
+                      onClick={() => setLongZoom(m)}
+                      style={{
+                        border: 0,
+                        borderRadius: 4,
+                        padding: '2px 8px',
+                        fontSize: 11,
+                        cursor: 'pointer',
+                        background: longZoom === m ? '#fff' : 'transparent',
+                        color: longZoom === m ? '#1c1c1e' : '#6e6e73',
+                        boxShadow: longZoom === m ? '0 1px 2px rgba(0,0,0,0.08)' : undefined,
+                      }}
+                    >
+                      {m === 'fit' ? '适应宽度' : '100%'}
+                    </button>
+                  ))}
+                </div>
+                <div style={{ display: 'flex', gap: 6 }}>
+                  {actionBtn('保存', longSave, busy)}
+                  {actionBtn('复制', longCopy, busy)}
+                  {actionBtn('贴图', longPin, busy)}
+                  {actionBtn('识别', longOcr, busy)}
+                  {actionBtn('清除', longClear, busy, '#FF3B30')}
+                </div>
+              </div>
+              <div
+                style={{
+                  marginTop: 8,
+                  maxHeight: 260,
+                  overflow: 'auto',
+                  borderRadius: 8,
+                  border: '0.5px solid var(--system-gray5)',
+                  background: '#f7f8fb',
+                  padding: 8,
+                }}
+              >
+                <img
+                  src={`data:image/png;base64,${longShot.base64}`}
+                  alt="最近长截图"
+                  draggable={false}
+                  style={
+                    longZoom === 'fit'
+                      ? { maxWidth: '100%', width: 'auto', height: 'auto', display: 'block', margin: '0 auto', background: '#fff', borderRadius: 4 }
+                      : { width: Math.round(longShot.width / dpr), maxWidth: 'none', height: 'auto', display: 'block', margin: '0 auto', background: '#fff', borderRadius: 4 }
+                  }
+                />
+              </div>
+            </div>
+          )}
+
+          {feedback && (
+            <div style={{ marginTop: 8, fontSize: 11.5, color: feedback.ok ? '#34C759' : '#FF3B30' }}>
+              {feedback.ok ? '✓ ' : '⚠ '}
+              {feedback.msg}
+            </div>
+          )}
         </div>
-
-        {feedback && (
-          <div style={{ marginTop: 6, fontSize: 11.5, color: feedback.ok ? '#34C759' : '#FF3B30' }}>
-            {feedback.ok ? '✓ ' : '⚠ '}
-            {feedback.msg}
-          </div>
-        )}
-
-        {longShot ? (
-          <div
-            style={{
-              marginTop: 8,
-              maxHeight: 260,
-              overflow: 'auto',
-              borderRadius: 8,
-              border: '0.5px solid var(--system-gray5)',
-              background: '#f7f8fb',
-              padding: 8,
-            }}
-          >
-            <img
-              src={`data:image/png;base64,${longShot.base64}`}
-              alt="最近长截图"
-              draggable={false}
-              style={
-                longZoom === 'fit'
-                  ? { maxWidth: '100%', width: 'auto', height: 'auto', display: 'block', margin: '0 auto', background: '#fff', borderRadius: 4 }
-                  : { width: Math.round(longShot.width / dpr), maxWidth: 'none', height: 'auto', display: 'block', margin: '0 auto', background: '#fff', borderRadius: 4 }
-              }
-            />
-          </div>
-        ) : (
-          <div style={{ marginTop: 8, fontSize: 11, color: 'var(--system-gray)' }}>
-            还没有长截图 · 开始截图后点工具栏中的「长截图」图标
-          </div>
-        )}
-      </div>
+      )}
 
       <PinPanel />
     </div>
