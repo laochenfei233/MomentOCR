@@ -1,7 +1,6 @@
 import { useState, useEffect, useRef } from 'react';
 import ScreenshotTool from './components/ScreenshotTool';
 import SnipastePanel from './components/SnipastePanel';
-import LongShotPanel from './components/LongShotPanel';
 import UpdateBanner from './components/UpdateBanner';
 import { useUpdateStore } from './stores/updateStore';
 import FileUploader from './components/FileUploader';
@@ -15,7 +14,7 @@ import { builtinPlugins, findPlugin, runOcr } from './plugins';
 import { GOOGLE_TARGET_CODES } from './utils/languages';
 import { validateShortcut, SHORTCUT_ACTION_LABELS, type ShortcutRegistration } from './utils/shortcut';
 
-type Tab = 'screenshot' | 'file' | 'settings' | 'snipaste' | 'long';
+type Tab = 'screenshot' | 'file' | 'settings' | 'snipaste';
 
 function App() {
   const [tab, setTab] = useState<Tab>('screenshot');
@@ -112,8 +111,8 @@ function App() {
     // 识别结果的家在「截图识别」标签页：识别一触发就切过去
     const goHome = () => { setTab('screenshot'); setShowSettings(false); };
     const u1 = listen<{ path: string }>('snipaste-ocr', (e) => { goHome(); runSnipasteOcr(e.payload.path); });
-    // 长截图拼接完成：Rust 已还原主窗口，这里切到「长截图」页展示结果
-    const u2 = listen('scroll-capture-finished', () => { setTab('long'); setShowSettings(false); });
+    // 长截图拼接完成：结果由「截图」页自行回显，不抢当前页签
+    const u2 = listen('scroll-capture-finished', () => { /* SnipastePanel 监听同一事件刷新回显 */ });
     return () => { u1.then((fn) => fn()); u2.then((fn) => fn()); };
   }, []);
 
@@ -321,9 +320,6 @@ function App() {
         <button className={`tool-btn ${tab === 'snipaste' && !showSettings ? 'active' : ''}`} title="截图贴图" onClick={() => { setTab('snipaste'); setShowSettings(false); }}>
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><rect x="3" y="3" width="18" height="18" rx="2" ry="2"/><circle cx="8.5" cy="8.5" r="1.5"/><polyline points="21 15 16 10 5 21"/></svg>
         </button>
-        <button className={`tool-btn ${tab === 'long' && !showSettings ? 'active' : ''}`} title="长截图" onClick={() => { setTab('long'); setShowSettings(false); }}>
-          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M5 10V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v5"/><line x1="5" y1="14" x2="5" y2="17"/><line x1="19" y1="14" x2="19" y2="17"/><polyline points="9 11 12 14 15 11"/><polyline points="9 17 12 20 15 17"/></svg>
-        </button>
         <div className="flex-1" />
         <button className="tool-btn" title="翻译" onClick={handleTranslate}>
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M5 8l6 6"/><path d="M4 14l6-6 2-3"/><path d="M2 5h12"/><path d="M7 2v3"/><path d="M22 22l-5-10-5 10"/><path d="M14 18h6"/></svg>
@@ -375,7 +371,6 @@ function App() {
             </div>
           )}
           {tab === 'snipaste' && <SnipastePanel />}
-          {tab === 'long' && <LongShotPanel />}
           {translateFeedback && (
             <div style={{
               padding: '8px 16px',

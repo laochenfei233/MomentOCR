@@ -1390,12 +1390,30 @@ async fn scroll_capture_set_auto(
 }
 
 #[tauri::command]
-async fn scroll_capture_finish(
+async fn scroll_capture_finish_save(
     window: tauri::Window,
     app: tauri::AppHandle,
 ) -> Result<String, String> {
     ensure_scroll_caller(&window, &[scroll_capture::SCROLL_HUD_LABEL])?;
-    scroll_capture::finish_session(&app).await
+    scroll_capture::finish_save(&app).await
+}
+
+#[tauri::command]
+async fn scroll_capture_finish_copy(window: tauri::Window, app: tauri::AppHandle) -> Result<(), String> {
+    ensure_scroll_caller(&window, &[scroll_capture::SCROLL_HUD_LABEL])?;
+    scroll_capture::finish_copy(&app).await
+}
+
+#[tauri::command]
+async fn scroll_capture_finish_pin(window: tauri::Window, app: tauri::AppHandle) -> Result<(), String> {
+    ensure_scroll_caller(&window, &[scroll_capture::SCROLL_HUD_LABEL])?;
+    scroll_capture::finish_pin(&app).await
+}
+
+#[tauri::command]
+async fn scroll_capture_finish_ocr(window: tauri::Window, app: tauri::AppHandle) -> Result<(), String> {
+    ensure_scroll_caller(&window, &[scroll_capture::SCROLL_HUD_LABEL])?;
+    scroll_capture::finish_ocr(&app).await
 }
 
 #[tauri::command]
@@ -1415,12 +1433,6 @@ fn scroll_capture_cancel(window: tauri::Window, app: tauri::AppHandle) -> Result
 fn scroll_hud_start_drag(window: tauri::Window) -> Result<(), String> {
     ensure_scroll_caller(&window, &[scroll_capture::SCROLL_HUD_LABEL])?;
     window.start_dragging().map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-fn scroll_capture_preview_image(window: tauri::Window) -> Result<Option<String>, String> {
-    ensure_scroll_caller(&window, &[scroll_capture::SCROLL_HUD_LABEL])?;
-    Ok(scroll_capture::preview_image())
 }
 
 #[tauri::command]
@@ -1861,7 +1873,8 @@ pub fn run() {
             snipaste_session_snapshot, snipaste_report_viewport,
             snipaste_crop_session, snipaste_cancel,
             scroll_capture_start, scroll_capture_get_state, scroll_capture_set_auto,
-            scroll_capture_finish, scroll_capture_cancel, scroll_capture_preview_image,
+            scroll_capture_finish_save, scroll_capture_finish_copy,
+            scroll_capture_finish_pin, scroll_capture_finish_ocr, scroll_capture_cancel,
             scroll_hud_start_drag,
             scroll_preview_get_result, scroll_preview_save, scroll_preview_copy,
             scroll_preview_pin, scroll_preview_ocr, scroll_preview_close

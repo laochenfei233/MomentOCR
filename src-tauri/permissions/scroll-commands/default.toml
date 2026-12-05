@@ -1,11 +1,13 @@
 [[permission]]
 identifier = "scroll-commands"
-description = "长截图采集窗口（外框/HUD）可调用的应用命令（窗口自校验最小集）"
+description = "长截图采集窗口（外框/工具条）可调用的应用命令（窗口自校验最小集）"
 commands.allow = [
   "scroll_capture_get_state",
   "scroll_capture_set_auto",
-  "scroll_capture_finish",
+  "scroll_capture_finish_save",
+  "scroll_capture_finish_copy",
+  "scroll_capture_finish_pin",
+  "scroll_capture_finish_ocr",
   "scroll_capture_cancel",
-  "scroll_capture_preview_image",
   "scroll_hud_start_drag",
 ]
