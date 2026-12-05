@@ -8,7 +8,6 @@
 //! 4. 16 桶行特征粗搜 + 2D 像素级全重叠精搜（含纹理区专项校验，防止纯白页面误对齐）。
 
 use anyhow::{anyhow, ensure, Result};
-#[cfg(test)]
 use base64::Engine;
 
 use crate::snipaste::Frame;
@@ -219,7 +218,6 @@ impl ScrollStitcher {
     ///
     /// 等比缩放到宽度 `<= max_width`；若超长超过 `max_height`，截取底部最新 `max_height` 行，
     /// 让用户在 HUD 预览里始终看清正在拼接的最新位置。
-    #[cfg(test)]
     pub fn encode_preview_jpeg(&self, max_width: u32, max_height: u32) -> Result<String> {
         use jpeg_encoder::{ColorType, Encoder};
 
@@ -875,7 +873,6 @@ fn verify_offset_2d(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use base64::Engine;
 
     /// 生成一张带丰富可分辨条纹/文字块的虚拟长页面（BGRA），便于精确切片模拟滚动
     fn make_synthetic_page(width: u32, total_height: u32) -> Vec<u8> {

@@ -9,5 +9,6 @@ commands.allow = [
   "scroll_capture_finish_pin",
   "scroll_capture_finish_ocr",
   "scroll_capture_cancel",
+  "scroll_capture_preview_image",
   "scroll_hud_start_drag",
 ]

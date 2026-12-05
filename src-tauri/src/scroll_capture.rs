@@ -11,7 +11,7 @@ use once_cell::sync::Lazy;
 use serde::Serialize;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tauri::{Emitter, Manager, WebviewUrl, WebviewWindowBuilder};
 
 use crate::scroll_stitch::{ScrollStitcher, StitchOutcome};
@@ -24,14 +24,16 @@ pub const SCROLL_HUD_LABEL: &str = "scroll-hud";
 pub const MIN_REGION_PX: u32 = 40;
 /// 外框向选区四边外扩的物理像素（只在选区外环绘制，绝不入镜）
 const FRAME_PAD: i32 = 3;
-/// HUD 逻辑尺寸（同款玻璃工具条：状态小字 + 四个功能图标）
-const HUD_LOGICAL_W: f64 = 328.0;
-const HUD_LOGICAL_H: f64 = 46.0;
+/// HUD 逻辑尺寸（侧边玻璃面板：实时缩略预览 + 四个功能按钮）
+const HUD_LOGICAL_W: f64 = 240.0;
+const HUD_LOGICAL_H: f64 = 340.0;
 /// 自动滚动期间允许的光标微抖半径（超过即判定用户主动移鼠，立即暂停）
 #[cfg(windows)]
 const CURSOR_LEAVE_RADIUS: i32 = 16;
 /// 自动滚动连续无变化判定触底的次数
 const AUTO_BOTTOM_TICKS: u32 = 3;
+/// 实时缩略图最小重编码间隔（毫秒）
+const PREVIEW_THROTTLE_MS: u128 = 180;
 
 /// 长截图运行状态
 #[derive(Clone, Copy, PartialEq, Eq, Serialize)]
@@ -68,6 +70,8 @@ pub struct ScrollStateSnapshot {
     /// 外框四边相对选区的外扩物理像素 [top, right, bottom, left]
     pub border_insets: [u32; 4],
     pub scale: f64,
+    /// 实时缩略图版本号（递增时 HUD 才拉取最新预览，避免无谓传输 base64）
+    pub preview_version: u64,
 }
 
 struct ScrollSession {
@@ -85,6 +89,8 @@ struct ScrollSession {
     #[cfg(windows)]
     cursor_anchor: (i32, i32),
     note: Option<String>,
+    last_preview_at: Option<Instant>,
+    preview_version: u64,
 }
 
 /// 最终拼接结果：主界面截图页预览与保存/复制/贴图/识别共享
@@ -109,6 +115,7 @@ pub struct ScrollPreviewData {
 }
 
 static SESSION: Lazy<Mutex<Option<ScrollSession>>> = Lazy::new(|| Mutex::new(None));
+static PREVIEW_JPEG: Lazy<Mutex<Option<String>>> = Lazy::new(|| Mutex::new(None));
 static RESULT: Lazy<Mutex<Option<ScrollResult>>> = Lazy::new(|| Mutex::new(None));
 
 static SCROLL_LOCK: AtomicBool = AtomicBool::new(false);
@@ -138,6 +145,7 @@ fn build_snapshot(session: &Option<ScrollSession>) -> ScrollStateSnapshot {
             note: s.note.clone(),
             border_insets: s.border_insets,
             scale: s.monitor.scale,
+            preview_version: s.preview_version,
         },
         None => ScrollStateSnapshot {
             active: false,
@@ -149,6 +157,7 @@ fn build_snapshot(session: &Option<ScrollSession>) -> ScrollStateSnapshot {
             note: None,
             border_insets: [0; 4],
             scale: 1.0,
+            preview_version: 0,
         },
     }
 }
@@ -156,6 +165,28 @@ fn build_snapshot(session: &Option<ScrollSession>) -> ScrollStateSnapshot {
 pub fn state_snapshot() -> ScrollStateSnapshot {
     let guard = SESSION.lock().unwrap_or_else(|e| e.into_inner());
     build_snapshot(&guard)
+}
+
+pub fn preview_image() -> Option<String> {
+    PREVIEW_JPEG
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+fn refresh_preview(s: &mut ScrollSession, force: bool) {
+    let elapsed_ok = s
+        .last_preview_at
+        .map(|t| t.elapsed().as_millis() >= PREVIEW_THROTTLE_MS)
+        .unwrap_or(true);
+    if !force && !elapsed_ok {
+        return;
+    }
+    if let Ok(b64) = s.stitcher.encode_preview_jpeg(200, 1600) {
+        *PREVIEW_JPEG.lock().unwrap_or_else(|e| e.into_inner()) = Some(b64);
+        s.last_preview_at = Some(Instant::now());
+        s.preview_version += 1;
+    }
 }
 
 /// 校验选区落在单块显示器内并返回所属显示器与夹取后的矩形。
@@ -219,7 +250,8 @@ fn compute_frame_bounds(
     ((fx, fy, fw, fh), [top, right, bottom, left])
 }
 
-/// 工具条位置：与截图工具条同款——优先选区下方水平居中，放不下挪上方，水平夹在显示器内
+/// HUD 位置自动切换：优先选区右侧，放不下挪左侧，再依次尝试下方、上方，
+/// 全都放不下才退到显示器右下角（抓帧前会自动检测重叠并临时 cloak 避让）
 fn compute_hud_position(
     monitor: &MonitorInfo,
     rect: (i32, i32, u32, u32),
@@ -233,25 +265,35 @@ fn compute_hud_position(
         1.0
     };
     let gap = (12.0 * scale).round() as i32;
-    let margin = (8.0 * scale).round() as i32;
+    let margin = (16.0 * scale).round() as i32;
 
     let min_x = monitor.x + margin;
     let min_y = monitor.y + margin;
     let max_x = (monitor.x + monitor.width as i32 - hud_w as i32 - margin).max(min_x);
     let max_y = (monitor.y + monitor.height as i32 - hud_h as i32 - margin).max(min_y);
 
-    // 水平：与选区中心对齐后夹进显示器
-    let x = (rx + rw as i32 / 2 - hud_w as i32 / 2).clamp(min_x, max_x);
-    // 垂直：优先下方，放不下挪上方，最后夹进显示器
-    let below_y = ry + rh as i32 + gap;
-    if below_y + hud_h as i32 <= monitor.y + monitor.height as i32 - margin {
-        return (x, below_y);
+    // 1) 选区右侧
+    let right_x = rx + rw as i32 + gap;
+    if right_x <= max_x {
+        return (right_x, ry.clamp(min_y, max_y));
     }
+    // 2) 选区左侧
+    let left_x = rx - gap - hud_w as i32;
+    if left_x >= min_x {
+        return (left_x, ry.clamp(min_y, max_y));
+    }
+    // 3) 选区下方
+    let below_y = ry + rh as i32 + gap;
+    if below_y <= max_y {
+        return ((rx + rw as i32 - hud_w as i32).clamp(min_x, max_x), below_y);
+    }
+    // 4) 选区上方
     let above_y = ry - gap - hud_h as i32;
     if above_y >= min_y {
-        return (x, above_y);
+        return ((rx + rw as i32 - hud_w as i32).clamp(min_x, max_x), above_y);
     }
-    (x, (ry + rh as i32).clamp(min_y, max_y))
+    // 5) 兜底：显示器右下角
+    (max_x, max_y)
 }
 
 /// 根据选区高度决定自动滚动的初始单步滚轮格数（负值向下，单位 WHEEL_DELTA = 120）
@@ -524,7 +566,7 @@ async fn start_session_inner(
     let stitcher = ScrollStitcher::new(first_frame).map_err(|e| e.to_string())?;
     let (frame_bounds, border_insets) = compute_frame_bounds(&monitor, rect);
 
-    let session = ScrollSession {
+    let mut session = ScrollSession {
         rect,
         monitor: monitor.clone(),
         border_insets,
@@ -537,7 +579,10 @@ async fn start_session_inner(
         #[cfg(windows)]
         cursor_anchor: (0, 0),
         note: None,
+        last_preview_at: None,
+        preview_version: 0,
     };
+    refresh_preview(&mut session, true);
 
     let gen = LOOP_GEN.fetch_add(1, Ordering::SeqCst) + 1;
     *SESSION.lock().unwrap_or_else(|e| e.into_inner()) = Some(session);
@@ -813,6 +858,7 @@ async fn capture_loop(app: tauri::AppHandle, gen: u64) {
                     if s.mode == ScrollMode::Bottom {
                         s.mode = ScrollMode::Manual;
                     }
+                    refresh_preview(s, s.stitcher.frame_count() <= 3);
                     changed = true;
                 }
                 StitchOutcome::Unchanged => {
@@ -847,6 +893,7 @@ async fn capture_loop(app: tauri::AppHandle, gen: u64) {
                 StitchOutcome::MaxHeightReached { .. } => {
                     s.mode = ScrollMode::MaxHeight;
                     s.note = Some("已达最大拼接高度".to_string());
+                    refresh_preview(s, true);
                     changed = true;
                 }
             }
@@ -874,6 +921,7 @@ async fn finalize_capture(app: &tauri::AppHandle) -> Result<(), String> {
         let mut guard = SESSION.lock().unwrap_or_else(|e| e.into_inner());
         guard.take()
     };
+    *PREVIEW_JPEG.lock().unwrap_or_else(|e| e.into_inner()) = None;
 
     let Some(session) = extracted else {
         destroy_and_wait(app, &[SCROLL_FRAME_LABEL, SCROLL_HUD_LABEL]).await;
@@ -946,6 +994,7 @@ fn cleanup_active_state(app: &tauri::AppHandle) {
     LOOP_GEN.fetch_add(1, Ordering::SeqCst);
     AUX_WINDOWS_LIVE.store(false, Ordering::SeqCst);
     SESSION.lock().unwrap_or_else(|e| e.into_inner()).take();
+    *PREVIEW_JPEG.lock().unwrap_or_else(|e| e.into_inner()) = None;
     SCROLL_LOCK.store(false, Ordering::SeqCst);
     for label in [SCROLL_FRAME_LABEL, SCROLL_HUD_LABEL] {
         if let Some(w) = app.get_webview_window(label) {
@@ -1135,25 +1184,23 @@ mod tests {
     }
 
     #[test]
-    fn hud_toolbar_sits_below_selection_and_clamps_into_monitor() {
+    fn hud_position_auto_switches_right_left_below_above() {
         let m = monitor_primary();
-        // 居中选区：工具条在下方 12px、与选区中心对齐
-        let (hx, hy) = compute_hud_position(&m, (200, 100, 600, 500), 328, 46);
-        assert_eq!((hx, hy), (200 + 300 - 164, 100 + 500 + 12));
+        // 居中选区：右侧放得下 → 摆右侧
+        let (hx, hy) = compute_hud_position(&m, (200, 100, 600, 500), 240, 340);
+        assert_eq!((hx, hy), (812, 100));
 
-        // 选区贴底：下方放不下 → 挪到上方
-        let (hx2, hy2) = compute_hud_position(&m, (200, 1000, 600, 60), 328, 46);
-        assert_eq!(hx2, 336);
-        assert_eq!(hy2, 1000 - 12 - 46);
+        // 靠右选区右侧放不下 → 摆左侧
+        let (hx2, _) = compute_hud_position(&m, (1200, 100, 650, 500), 240, 340);
+        assert_eq!(hx2, 1200 - 12 - 240);
 
-        // 选区横跨整个屏宽：水平仍与选区中心对齐（未触发边距夹取）
-        let (hx3, hy3) = compute_hud_position(&m, (0, 100, 1920, 500), 328, 46);
-        assert_eq!(hx3, 796);
-        assert_eq!(hy3, 100 + 500 + 12);
+        // 全屏宽选区：左右都放不下 → 摆下方，水平与选区右缘对齐后夹进边距
+        let (hx3, hy3) = compute_hud_position(&m, (0, 100, 1920, 500), 240, 340);
+        assert_eq!((hx3, hy3), (1920 - 240 - 16, 100 + 500 + 12));
 
-        // 窄选区靠左：中心对齐后越左界 → 夹进左边距
-        let (hx4, _) = compute_hud_position(&m, (0, 100, 100, 500), 328, 46);
-        assert_eq!(hx4, 8);
+        // 半高选区顶到屏底：下方放不下 → 挪上方，水平与选区右缘对齐后夹进边距
+        let (hx4, hy4) = compute_hud_position(&m, (0, 740, 1920, 340), 240, 340);
+        assert_eq!((hx4, hy4), (1920 - 240 - 16, 740 - 12 - 340));
     }
 
     #[test]
