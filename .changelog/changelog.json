@@ -3,7 +3,7 @@
     {
       "version": "0.4.0",
       "date": "2026-12-01",
-      "summary": "截图与贴图界面整体重做：玻璃工具栏、选区编辑、样式面板与椭圆工具；支持应用内更新；安装包改为单一内置运行时版本，并新增 Indra 本地 OCR 引擎。",
+      "summary": "截图与贴图界面整体重做：玻璃工具栏、选区编辑、样式面板与椭圆工具；支持应用内更新；安装包改为单一内置运行时版本，并新增 Indra 本地 OCR 引擎；同时修复了 macOS 上截图闪退与全屏白屏的问题。",
       "entries": [
         {
           "type": "added",
@@ -142,6 +142,26 @@
           "highlight": false,
           "commits": [
             "934efb6"
+          ]
+        },
+        {
+          "type": "fixed",
+          "text": "macOS 上点击「截图」不再闪退：启动后很快截图、覆盖层窗口需要重建时，之前应用会直接崩溃；现在会正常进入截图界面。",
+          "breaking": false,
+          "audience": "user",
+          "highlight": false,
+          "commits": [
+            "f7631d6"
+          ]
+        },
+        {
+          "type": "fixed",
+          "text": "macOS 上点击「截图」后不再出现全屏白屏：截图画面解码完成前不再提前绘制放大镜，覆盖层能正常显示冻结画面。",
+          "breaking": false,
+          "audience": "user",
+          "highlight": false,
+          "commits": [
+            "b77cfb1"
           ]
         }
       ]

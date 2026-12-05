@@ -853,7 +853,13 @@ fn build_overlay_window(
         win.scale_factor().ok()
     ));
     #[cfg(target_os = "macos")]
-    mac_overlay_chrome(&win);
+    {
+        // NSWindow 的 level / collectionBehavior 只能在主线程改：会话建窗跑在 tokio
+        // 工作线程上，直接 setLevel 会被 AppKit 断言并 SIGILL（Must only be used
+        // from the main thread）。build() 本身也是投递给主线程后再等结果。
+        let win = win.clone();
+        let _ = app.run_on_main_thread(move || mac_overlay_chrome(&win));
+    }
     // 显式隐藏：builder 的 visible(false) 在部分 Windows 环境下不生效，
     // 窗口会以「可见但无内容」的形式留在桌面上（预创建后尤其明显）
     let _ = win.hide();

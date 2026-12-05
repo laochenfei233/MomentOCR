@@ -10,17 +10,18 @@ export interface ColorInfo {
 
 const sourceCache = new WeakMap<HTMLImageElement, { src: string; canvas: HTMLCanvasElement; data: ImageData }>();
 
-/** 背景图像素缓存（取色与马赛克/模糊采样共用；按 <img> 节点 + src 失效） */
-export function getPixelSource(img: HTMLImageElement): { canvas: HTMLCanvasElement; data: ImageData } {
+/** 背景图像素缓存（取色与马赛克/模糊采样共用；按 <img> 节点 + src 失效）。
+ *  图片还没解码完时 naturalWidth 为 0，getImageData(0,0,0,0) 会抛 IndexSizeError；
+ *  覆盖层在 setImageSrc 后、<img> load 前画放大镜就会命中，React effect 抛错后整树被卸载（白屏）。
+ *  所以未就绪时返回 null，由调用方按「暂无像素源」处理。 */
+export function getPixelSource(img: HTMLImageElement): { canvas: HTMLCanvasElement; data: ImageData } | null {
   // 同一 <img> 节点会随历史回放/续拍换 src，缓存必须按 src 失效
   const cached = sourceCache.get(img);
   if (cached && cached.src === img.src) {
     return cached;
   }
-  // data: URL 刚赋值还未解码完时 naturalWidth 为 0，此时 getImageData 会抛
-  // IndexSizeError 把整棵覆盖层树打崩——调用方（放大镜 effect 等）须在解码完成后再取
-  if (img.naturalWidth === 0 || img.naturalHeight === 0) {
-    throw new Error('image not decoded yet');
+  if (!img.naturalWidth || !img.naturalHeight) {
+    return null;
   }
   const canvas = document.createElement('canvas');
   canvas.width = img.naturalWidth;
@@ -45,7 +46,9 @@ export function pickColorFromImage(
   cssY: number,
   dpr: number
 ): ColorInfo | null {
-  const { data } = getPixelSource(img);
+  const src = getPixelSource(img);
+  if (!src) return null;
+  const { data } = src;
   const px = Math.round(cssX * dpr);
   const py = Math.round(cssY * dpr);
   if (px < 0 || py < 0 || px >= data.width || py >= data.height) return null;
@@ -67,7 +70,9 @@ export function drawLoupe(
   const dpr = opts.dpr;
   const half = Math.floor(grid / 2);
 
-  const { data } = getPixelSource(img);
+  const src = getPixelSource(img);
+  if (!src) return;
+  const { data } = src;
   const srcX = Math.round(cssX * dpr);
   const srcY = Math.round(cssY * dpr);
   const at = (sx: number, sy: number): [number, number, number] | null => {
@@ -161,15 +166,13 @@ export function drawMagnifier(
     return;
   }
 
-  let pixelData: { canvas: HTMLCanvasElement; data: ImageData };
-  try {
-    pixelData = getPixelSource(img);
-  } catch {
-    // data: URL 还在解码（naturalWidth === 0），先画空占位等下一帧
+  const src = getPixelSource(img);
+  if (!src) {
+    // 图片还没解码完：先留空卡片，下一次光标移动/图片就绪后会重画
     ctx.restore();
     return;
   }
-  const { data } = pixelData;
+  const { data } = src;
   const half = Math.floor(grid / 2);
   const srcX = Math.round(cssX * opts.dpr);
   const srcY = Math.round(cssY * opts.dpr);
