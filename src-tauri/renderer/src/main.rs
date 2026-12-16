@@ -873,7 +873,7 @@ fn handle_prepare(
             });
         }
         let shared_notify = shared.clone();
-        let _ = cx.update(move |cx| notify_views(&shared_notify, cx));
+        cx.update(move |cx| notify_views(&shared_notify, cx));
         Ok(())
     })
     .detach_and_log_err(cx);

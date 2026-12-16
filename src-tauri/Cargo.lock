@@ -4480,6 +4480,7 @@ dependencies = [
  "objc2-app-kit 0.3.2",
  "overlay-proto",
  "raw-window-handle",
+ "serde",
  "serde_json",
  "smallvec",
  "smol",

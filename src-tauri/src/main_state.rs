@@ -140,9 +140,7 @@ pub fn save_history(app: &AppHandle, history: &[HistoryEntry]) {
     }
 }
 
-/// 保存设置：保留已有非空 apiKey（前端快照里密钥被脱敏为空串），并持久化
-pub fn save_settings(app: &AppHandle, mut incoming: MainSettings) -> MainSettings {
-    let existing = settings();
+fn merge_settings(existing: &MainSettings, incoming: &mut MainSettings) {
     for (pid, value) in incoming.plugin_settings.iter_mut() {
         let Some(new_obj) = value.as_object_mut() else {
             continue;
@@ -165,6 +163,12 @@ pub fn save_settings(app: &AppHandle, mut incoming: MainSettings) -> MainSetting
         }
     }
     incoming.translate_split = incoming.translate_split.clamp(15.0, 80.0);
+}
+
+/// 保存设置：保留已有非空 apiKey（前端快照里密钥被脱敏为空串），并持久化
+pub fn save_settings(app: &AppHandle, mut incoming: MainSettings) -> MainSettings {
+    let existing = settings();
+    merge_settings(&existing, &mut incoming);
     if let Ok(mut guard) = SETTINGS.lock() {
         *guard = incoming.clone();
     }
@@ -334,6 +338,11 @@ pub fn set_processing(app: &AppHandle, processing: bool) {
     crate::gpui_main::broadcast(app);
 }
 
+fn push_history_capped(history: &mut Vec<HistoryEntry>, entry: HistoryEntry) {
+    history.insert(0, entry);
+    history.truncate(100);
+}
+
 pub fn record_ocr_success(app: &AppHandle, text: String) -> bool {
     let success = !text.starts_with("错误") && !text.starts_with("未知");
     let auto_copy;
@@ -360,8 +369,7 @@ pub fn record_ocr_success(app: &AppHandle, text: String) -> bool {
         };
         let history = {
             let mut guard = HISTORY.lock().unwrap_or_else(|e| e.into_inner());
-            guard.insert(0, entry);
-            guard.truncate(100);
+            push_history_capped(&mut guard, entry);
             guard.clone()
         };
         save_history(app, &history);
@@ -735,4 +743,49 @@ mod tests {
         assert_eq!(google_code("日文"), "ja");
         assert_eq!(google_code("未知"), "zh-CN");
     }
+    #[test]
+    fn merge_settings_preserves_redacted_api_key_and_old_fields() {
+        let mut existing = MainSettings::default();
+        let mut obj = serde_json::Map::new();
+        obj.insert("apiKey".to_string(), serde_json::Value::String("sk-old".to_string()));
+        obj.insert("baseUrl".to_string(), serde_json::Value::String("https://old".to_string()));
+        existing.plugin_settings.insert(
+            "openai-vision".to_string(),
+            serde_json::Value::Object(obj),
+        );
+        let mut incoming = MainSettings::default();
+        let mut new_obj = serde_json::Map::new();
+        new_obj.insert("apiKey".to_string(), serde_json::Value::String(String::new()));
+        new_obj.insert("model".to_string(), serde_json::Value::String("gpt-4o-mini".to_string()));
+        incoming.plugin_settings.insert(
+            "openai-vision".to_string(),
+            serde_json::Value::Object(new_obj),
+        );
+        incoming.translate_split = 99.0;
+        merge_settings(&existing, &mut incoming);
+        let merged = &incoming.plugin_settings["openai-vision"];
+        assert_eq!(merged["apiKey"], "sk-old");
+        assert_eq!(merged["baseUrl"], "https://old");
+        assert_eq!(merged["model"], "gpt-4o-mini");
+        assert_eq!(incoming.translate_split, 80.0);
+    }
+
+    #[test]
+    fn history_is_capped_at_100_newest_first() {
+        let mut history = Vec::new();
+        for i in 0..105 {
+            push_history_capped(
+                &mut history,
+                HistoryEntry {
+                    id: i.to_string(),
+                    timestamp: i,
+                    data: format!("entry-{i}"),
+                },
+            );
+        }
+        assert_eq!(history.len(), 100);
+        assert_eq!(history[0].id, "104");
+        assert_eq!(history[99].id, "5");
+    }
+
 }

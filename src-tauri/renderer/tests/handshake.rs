@@ -55,6 +55,10 @@ fn prepare_ready_reuse_and_shutdown() {
             let msg = rx
                 .recv_timeout(Duration::from_secs(8))
                 .expect("renderer should become ready");
+            eprintln!("renderer msg: {msg:?}");
+            if let RendererToMain::Error { message, .. } = &msg {
+                panic!("renderer error: {message}");
+            }
             if msg == (RendererToMain::Ready { session_id }) {
                 break;
             }

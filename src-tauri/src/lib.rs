@@ -2253,6 +2253,12 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
         .run(|app, event| match event {
+            // GPUI 主窗口模式下旧 WebView 窗口会被销毁；无窗口不应导致应用退出
+            tauri::RunEvent::ExitRequested { api, code, .. }
+                if code.is_none() && gpui_main::active() =>
+            {
+                api.prevent_exit();
+            }
             tauri::RunEvent::Exit => {
                 // 退出时收掉本地翻译的 llama-server 子进程，别让它变成孤儿进程继续占内存
                 let _ = translate_engine::shutdown();
