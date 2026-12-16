@@ -1,6 +1,7 @@
 mod api;
 #[cfg(windows)]
 mod dxgi_capture;
+mod gpui_overlay;
 mod local_engine;
 mod overlay;
 mod recognizer;
@@ -527,6 +528,9 @@ static SESSION_SEQ: AtomicU64 = AtomicU64::new(0);
 /// 会话互斥：抓屏 + 建窗要几百毫秒，期间第二次热键不能并发再起一轮
 static SESSION_LOCK: AtomicBool = AtomicBool::new(false);
 
+/// GPUI 渲染会话号（单调递增，跨轮次隔离消息）
+static GPUI_SESSION_ID: AtomicU64 = AtomicU64::new(1);
+
 /// 当前会话模式（0=无 1=instant 2=toolbar）。前端挂载时查它对齐状态：
 /// 预创建窗口可能错过 session-reset 事件。
 static SESSION_MODE: AtomicU8 = AtomicU8::new(0);
@@ -892,6 +896,97 @@ fn mac_overlay_chrome(win: &tauri::WebviewWindow) {
     }
 }
 
+// smoke: 仅自动化测试使用：环境变量同时开启时用合成帧替代真实抓屏，不读取屏幕内容
+fn smoke_fake_capture() -> bool {
+    std::env::var("MOMENTOCR_SMOKE_INSTANT").is_ok()
+        && std::env::var("MOMENTOCR_SMOKE_FAKE_CAPTURE").is_ok()
+}
+
+fn smoke_frames(infos: &[snipaste::MonitorInfo]) -> Vec<snipaste::Frame> {
+    infos
+        .iter()
+        .map(|m| {
+            let (w, h) = (m.width, m.height);
+            let mut data = vec![0u8; (w as usize) * (h as usize) * 4];
+            let (pixels, _) = data.as_chunks_mut::<4>();
+            for (i, px) in pixels.iter_mut().enumerate() {
+                px[0] = (i % 256) as u8;
+                px[1] = ((i / (w as usize).max(1)) % 256) as u8;
+                px[2] = 180;
+                px[3] = 255;
+            }
+            snipaste::Frame::from_bgra(w, h, data).expect("smoke frame 尺寸匹配")
+        })
+        .collect()
+}
+
+/// Linux：同步等待主线程执行 hide，再给合成器一帧时间摘掉窗口（尽力而为，需真机验证）。
+#[cfg(target_os = "linux")]
+fn hide_main_window_for_capture(app: &tauri::AppHandle) -> Result<(), String> {
+    let Some(win) = app.get_webview_window("main") else {
+        return Ok(());
+    };
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    app.run_on_main_thread(move || {
+        let _ = win.hide();
+        let _ = tx.send(());
+    })
+    .map_err(|e| format!("主线程隐藏窗口失败: {e}"))?;
+    rx.recv_timeout(std::time::Duration::from_millis(1000))
+        .map_err(|_| "等待主窗口隐藏超时".to_string())?;
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    Ok(())
+}
+
+/// macOS：同步在主线程把主窗口排除出屏幕捕获并收起，避免抓屏抢在 hide() 主线程队列之前。
+#[cfg(target_os = "macos")]
+fn hide_main_window_for_capture(app: &tauri::AppHandle) -> Result<(), String> {
+    let Some(win) = app.get_webview_window("main") else {
+        return Ok(());
+    };
+    let ptr = win.ns_window().map_err(|e| e.to_string())? as usize;
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    app.run_on_main_thread(move || {
+        let ns_window = ptr as *mut objc2::runtime::AnyObject;
+        // SAFETY: ptr 是主窗口的 NSWindow，且只在主线程调用
+        unsafe {
+            if !ns_window.is_null() {
+                // NSWindowSharingNone = 0：CGDisplay 抓屏不再包含该窗口
+                let _: () = objc2::msg_send![ns_window, setSharingType: 0usize];
+                let _: () = objc2::msg_send![
+                    ns_window,
+                    orderOut: std::ptr::null_mut::<objc2::runtime::AnyObject>()
+                ];
+            }
+        }
+        let _ = tx.send(());
+    })
+    .map_err(|e| format!("主线程隐藏窗口失败: {e}"))?;
+    rx.recv_timeout(std::time::Duration::from_millis(1000))
+        .map_err(|_| "等待主窗口隐藏超时".to_string())
+}
+
+/// macOS：恢复主窗口可被正常截图（NSWindowSharingReadOnly = 1）。
+#[cfg(target_os = "macos")]
+fn restore_main_window_sharing(app: &tauri::AppHandle) {
+    let Some(win) = app.get_webview_window("main") else {
+        return;
+    };
+    let Ok(ptr) = win.ns_window() else {
+        return;
+    };
+    let ptr = ptr as usize;
+    let _ = app.run_on_main_thread(move || {
+        let ns_window = ptr as *mut objc2::runtime::AnyObject;
+        // SAFETY: 主线程访问主窗口，恢复默认共享类型
+        unsafe {
+            if !ns_window.is_null() {
+                let _: () = objc2::msg_send![ns_window, setSharingType: 1usize];
+            }
+        }
+    });
+}
+
 /// macOS 屏幕录制权限预检（CoreGraphics，10.15+）。权限记在主 App bundle 身上，
 /// 主进程抓屏直接命中授权；helper 时代整屏黑图的根因就是抓屏进程没有这个授权。
 #[cfg(target_os = "macos")]
@@ -908,6 +1003,9 @@ fn preflight_screen_capture() -> bool {
 /// 窗口都活在主进程内，不存在子进程孤儿问题；这里同时递增会话代次
 /// 让空闲计时任务退出、放开会话互斥锁。
 fn teardown_session_hidden(app: &tauri::AppHandle) {
+    gpui_overlay::dismiss();
+    #[cfg(target_os = "macos")]
+    restore_main_window_sharing(app);
     snipaste::clear_session();
     SESSION_SEQ.fetch_add(1, Ordering::SeqCst);
     SESSION_LOCK.store(false, Ordering::SeqCst);
@@ -1032,8 +1130,10 @@ fn start_overlay_session_inner(app: &tauri::AppHandle, mode: SnipasteMode) -> Re
     snipaste::clear_session();
     snipaste::touch_activity();
 
+    let smoke_fake = smoke_fake_capture();
+
     #[cfg(target_os = "macos")]
-    if !preflight_screen_capture() {
+    if !smoke_fake && !preflight_screen_capture() {
         let _ = app.emit(
             "snipaste-error",
             "需要「屏幕录制」权限：请到 系统设置 → 隐私与安全性 → 屏幕录制 勾选 MomentOCR 后重试"
@@ -1096,6 +1196,11 @@ fn start_overlay_session_inner(app: &tauri::AppHandle, mode: SnipasteMode) -> Re
     // 最后 DwmFlush 等合成落地才抓屏。
     #[cfg(windows)]
     set_main_window_cloaked(app, true);
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    if let Err(e) = hide_main_window_for_capture(app) {
+        teardown_session(app);
+        return Err(e);
+    }
     if let Some(main_window) = app.get_webview_window("main") {
         main_window.hide().map_err(|e: tauri::Error| e.to_string())?;
     }
@@ -1105,23 +1210,58 @@ fn start_overlay_session_inner(app: &tauri::AppHandle, mode: SnipasteMode) -> Re
         let _ = windows::Win32::Graphics::Dwm::DwmFlush();
     }
 
-    // 2) 对齐窗口：预创建的窗口几何与本次一致就直接复用（页面已加载好），
-    //    否则重建。两种情况下窗口此刻都是隐藏的。
-    if let Err(e) = ensure_overlay_windows(app, &infos) {
-        teardown_session(app);
-        return Err(e);
+    let use_gpui = gpui_overlay::enabled_for(mode);
+
+    // 2) 旧 WebView 路径：对齐预创建窗口。GPUI 覆盖层不创建任何 WebView 窗口。
+    if !use_gpui {
+        if let Err(e) = ensure_overlay_windows(app, &infos) {
+            teardown_session(app);
+            return Err(e);
+        }
     }
 
-    // 3) 抓屏 + show：整个 start_overlay_session 跑在异步运行时的工作线程上
-    //    （start_snipaste 是 async 命令，托盘入口本来就 spawn）。
-    //    这样「必要时建覆盖层窗口」的 build() 会把请求交给空闲的主线程处理；
-    //    以前同步命令跑在主线程，从主线程调 build() 会与预创建任务互相等死。
-    //    必须先抓屏再 show，否则会把覆盖层自己拍进冻结画面。
-    let Some(frames) = capture_session_frames(app, t0) else {
+    // 3) 抓屏：必须先隐藏主窗口再抓，避免把自己拍进去
+    let captured = if smoke_fake {
+        let fake = smoke_frames(&infos);
+        timing_log(t0, "smoke fake frames");
+        Some(fake)
+    } else {
+        capture_session_frames(app, t0)
+    };
+    #[cfg(target_os = "macos")]
+    restore_main_window_sharing(app);
+    let Some(frames) = captured else {
         teardown_session(app);
         return Err("抓屏失败".to_string());
     };
     snipaste::set_session_frames(frames.clone());
+
+    if use_gpui {
+        let session_id = GPUI_SESSION_ID.fetch_add(1, Ordering::SeqCst);
+        if let Err(e) = gpui_overlay::start(app, session_id, mode, cursor_index, &infos, &frames, t0) {
+            teardown_session(app);
+            return Err(e);
+        }
+        // PNG 落盘（最近截图/历史记录）放后台，不挡出罩
+        let seq = SESSION_SEQ.load(Ordering::SeqCst);
+        let png_frames = frames.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            save_session_pngs(png_frames, cursor_index, seq);
+        });
+        // 渲染器就绪超时：1.5s 内没有 Ready 就取消本轮并报错
+        let app_timeout = app.clone();
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(gpui_overlay::ready_timeout()).await;
+            if gpui_overlay::timeout_if_pending(session_id) {
+                teardown_session(&app_timeout);
+                let _ = app_timeout.emit("snipaste-error", "截图渲染超时，请重试".to_string());
+            }
+        });
+        timing_log(t0, "gpui overlay prepared");
+        start_idle_timeout(app);
+        return Ok(());
+    }
+
     show_overlay_windows(app, cursor_index, &infos, Some(t0));
     timing_log(t0, "windows shown");
     let _ = app.emit(
@@ -1138,6 +1278,29 @@ fn start_overlay_session_inner(app: &tauri::AppHandle, mode: SnipasteMode) -> Re
 
     start_idle_timeout(app);
     Ok(())
+}
+
+/// GPUI 路径的 PNG 落盘（最近截图/历史记录），与 encode_frames 的 PNG 分支一致。
+fn save_session_pngs(frames: Vec<snipaste::Frame>, cursor_index: usize, seq: u64) {
+    for (i, frame) in frames.into_iter().enumerate() {
+        if SESSION_SEQ.load(Ordering::SeqCst) != seq {
+            return;
+        }
+        if let Ok(png) = snipaste::encode_png(&frame) {
+            if SESSION_SEQ.load(Ordering::SeqCst) != seq {
+                return;
+            }
+            let path = snipaste::SnipasteManager::generate_temp_path("snipaste");
+            if snipaste::SnipasteManager::save_to_file(&png, &path).is_ok() {
+                let path_str = path.to_string_lossy().to_string();
+                snipaste::set_session_monitor_path(i, path_str.clone());
+                if i == cursor_index {
+                    snipaste::SnipasteManager::set_last_screenshot(path_str.clone());
+                    snipaste::push_history(path_str);
+                }
+            }
+        }
+    }
 }
 
 /// 会话定格帧的编码：显示图（JPEG）优先，无损 PNG 落盘随后；每屏一个线程并行。
@@ -1954,6 +2117,19 @@ pub fn run() {
                     let _ = prepare_overlay_windows(&inner);
                 });
             });
+
+            // smoke: 自动化冒烟入口，仅在环境变量设置时触发，正常使用不生效
+            if let Ok(smoke) = std::env::var("MOMENTOCR_SMOKE_INSTANT") {
+                let handle = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+                    eprintln!("[smoke] starting instant overlay ({smoke})");
+                    match start_overlay_session(&handle, SnipasteMode::Instant) {
+                        Ok(()) => eprintln!("[smoke] instant session started"),
+                        Err(e) => eprintln!("[smoke] instant session failed: {e}"),
+                    }
+                });
+            }
             Ok(())
         })
         .build(tauri::generate_context!())
@@ -1962,6 +2138,7 @@ pub fn run() {
             tauri::RunEvent::Exit => {
                 // 退出时收掉本地翻译的 llama-server 子进程，别让它变成孤儿进程继续占内存
                 let _ = translate_engine::shutdown();
+                gpui_overlay::shutdown();
                 // 截图覆盖层窗口虽在主进程内、会随进程消失，这里显式关一遍兜底
                 for w in overlay_windows(app) {
                     let _ = w.close();

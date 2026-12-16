@@ -135,7 +135,9 @@ jobs:
             libxcb-xfixes0-dev \
             libwayland-dev \
             libxkbcommon-dev \
+            libxkbcommon-x11-dev \
             libxdo-dev \
+            libx11-dev \
             libssl-dev \
             rpm
 
@@ -145,12 +147,12 @@ jobs:
           node-version: 20
           cache: npm
 
-      # 版本固定：screenshots 0.8.10 的 X11 代码在 rustc 1.100 上因类型推断变更
-      # 编译失败（rust-lang/rust#148922 相关），1.99.1 是 0.3.1 轮次验证过的版本
+      # GPUI 0.3.0 需要 Rust 1.100 的标准库 API；screenshots 0.8.10 的
+      # never-type fallback 问题已在 src-tauri/vendor/screenshots 打补丁
       - name: Setup Rust
-        uses: dtolnay/rust-toolchain@263313d2989f864a2b8613f97277288638e7d8f8 # 1.99.1
-        with:
-          targets: ${{ matrix.target }}
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal --target ${{ matrix.target }}
+          rustup default 1.100.1
 
       - name: Rust cache
         uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
@@ -175,6 +177,8 @@ jobs:
           # 应用内更新：给安装包生成 .sig（私钥在仓库 secrets 里）
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          # beforeBuildCommand 用它构建对应架构的 moment-overlay-renderer sidecar
+          TAURI_ENV_TARGET_TRIPLE: ${{ matrix.target }}
         with:
           # 只有推 tag 才生成（草稿）release；手动触发仅构建并上传运行页产物，
           # 避免测试运行反复产生草稿，装包直接从 Actions 运行页下载即可。

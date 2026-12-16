@@ -4,9 +4,9 @@
   "version": "0.4.1",
   "identifier": "com.momentocr.app",
   "build": {
-    "beforeDevCommand": "npm run dev",
+    "beforeDevCommand": "npm run dev:tauri",
     "devUrl": "http://localhost:1421",
-    "beforeBuildCommand": "npm run build",
+    "beforeBuildCommand": "npm run build:tauri",
     "frontendDist": "../dist"
   },
   "app": {
@@ -56,7 +56,10 @@
         "language": "zh-CN"
       }
     },
-    "createUpdaterArtifacts": true
+    "createUpdaterArtifacts": true,
+    "externalBin": [
+      "binaries/moment-overlay-renderer"
+    ]
   },
   "plugins": {
     "updater": {

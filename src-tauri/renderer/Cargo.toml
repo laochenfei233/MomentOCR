@@ -1,0 +1,23 @@
+[package]
+name = "moment-renderer"
+version = "0.4.1"
+edition = "2021"
+
+[[bin]]
+name = "moment-renderer"
+path = "src/main.rs"
+
+[dependencies]
+gpui = "=0.3.0"
+gpui_platform = { version = "=0.3.0", features = ["runtime_shaders", "wayland", "x11"] }
+overlay-proto = { path = "../overlay-proto" }
+serde_json = "1"
+smol = "2"
+image = "0.25"
+anyhow = "1"
+smallvec = "1"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", features = ["NSWindow", "NSApplication"] }
+raw-window-handle = "0.6"

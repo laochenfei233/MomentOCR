@@ -5,6 +5,11 @@ description = "A Tauri 2.0 React application"
 authors = ["you"]
 edition = "2021"
 
+[workspace]
+members = ["overlay-proto", "renderer"]
+default-members = [".", "renderer"]
+resolver = "2"
+
 [lib]
 name = "moment_ocr_lib"
 crate-type = ["cdylib", "rlib"]
@@ -42,6 +47,7 @@ jpeg-encoder = { version = "0.6", features = ["simd"] }
 rand = "0.8"
 # 下载件 sha256 完整性校验
 sha2 = "0.10"
+overlay-proto = { path = "overlay-proto" }
 
 # 依赖不产出调试符号：显著缩小构建体积、加快链接；代价是无法单步进入依赖代码
 [profile.dev.package."*"]
@@ -65,3 +71,8 @@ windows = { version = "0.58", features = [
     "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Gdi",
 ] }
+
+
+[patch.crates-io]
+# screenshots 0.8.10 的 Wayland portal 调用依赖旧 never-type fallback，Rust 1.100 需显式标注返回类型 ()
+screenshots = { path = "vendor/screenshots" }
