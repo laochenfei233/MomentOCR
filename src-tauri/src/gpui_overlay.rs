@@ -43,7 +43,7 @@ fn mode_supported(_mode: SnipasteMode) -> bool {
     true
 }
 
-fn renderer_binary() -> Result<PathBuf, String> {
+pub(crate) fn renderer_binary() -> Result<PathBuf, String> {
     if let Ok(path) = std::env::var("MOMENTOCR_RENDERER") {
         let path = PathBuf::from(path);
         if path.is_file() {

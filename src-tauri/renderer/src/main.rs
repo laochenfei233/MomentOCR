@@ -1,4 +1,5 @@
 mod annotate;
+mod pin;
 mod text;
 mod toolbar;
 
@@ -2447,6 +2448,11 @@ enum Incoming {
 }
 
 fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(|s| s.as_str()) == Some("pin") {
+        pin::run(args);
+        return;
+    }
     let (tx, rx) = smol::channel::unbounded::<Incoming>();
 
     // stdin 读取放到后台线程，GPUI 主线程通过通道接收会话消息

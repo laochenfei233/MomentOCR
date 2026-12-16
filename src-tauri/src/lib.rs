@@ -2,6 +2,7 @@ mod api;
 #[cfg(windows)]
 mod dxgi_capture;
 mod gpui_overlay;
+mod gpui_pin;
 mod local_engine;
 mod overlay;
 mod recognizer;
@@ -489,6 +490,7 @@ fn register_shortcuts(app: tauri::AppHandle, shortcuts: HashMap<String, String>)
                         let _ = win.emit("pin-through-released", ());
                     }
                 }
+                gpui_pin::release_all_through();
             }
         });
         registrations.push(match registered {
@@ -1787,6 +1789,35 @@ async fn snipaste_create_pin(
             visible: true,
         },
     );
+    if gpui_pin::enabled() {
+        let scale = snipaste::enumerate_monitors(&app)
+            .ok()
+            .and_then(|ms| {
+                ms.into_iter()
+                    .find(|m| {
+                        px >= m.x as f64
+                            && px < (m.x + m.width as i32) as f64
+                            && py >= m.y as f64
+                            && py < (m.y + m.height as i32) as f64
+                    })
+                    .or_else(|| None)
+                    .map(|m| m.scale)
+            })
+            .unwrap_or(1.0);
+        if let Err(e) = gpui_pin::spawn(
+            &label,
+            &path.to_string_lossy(),
+            px as i32,
+            py as i32,
+            pw,
+            ph,
+            scale,
+        ) {
+            snipaste::remove_pin(&label);
+            return Err(format!("贴图窗口启动失败: {e}"));
+        }
+        return Ok(());
+    }
 
     // 贴图窗口：无装饰、置顶、不进任务栏；先隐藏创建，物理坐标落位后再显示
     use tauri::{WebviewUrl, WebviewWindowBuilder};
@@ -1883,6 +1914,9 @@ fn snipaste_set_pin_visible(
 ) -> Result<(), String> {
     ensure_pin_target_allowed(window.label(), &label)?;
     let pin = snipaste::set_pin_visible(&label, visible).ok_or_else(|| "贴图不存在".to_string())?;
+    if gpui_pin::set_visible(&label, visible) {
+        return Ok(());
+    }
     if let Some(win) = app.get_webview_window(&label) {
         if visible {
             win.show().map_err(|e| e.to_string())?;
@@ -1902,6 +1936,9 @@ fn snipaste_set_pin_visible(
 fn snipaste_close_pin(window: tauri::Window, app: tauri::AppHandle, label: String) -> Result<(), String> {
     ensure_pin_target_allowed(window.label(), &label)?;
     snipaste::remove_pin(&label).ok_or_else(|| "贴图不存在".to_string())?;
+    if gpui_pin::close(&label) {
+        return Ok(());
+    }
     if let Some(win) = app.get_webview_window(&label) {
         win.close().map_err(|e| e.to_string())?;
     }
@@ -2139,6 +2176,7 @@ pub fn run() {
                 // 退出时收掉本地翻译的 llama-server 子进程，别让它变成孤儿进程继续占内存
                 let _ = translate_engine::shutdown();
                 gpui_overlay::shutdown();
+                gpui_pin::shutdown_all();
                 // 截图覆盖层窗口虽在主进程内、会随进程消失，这里显式关一遍兜底
                 for w in overlay_windows(app) {
                     let _ = w.close();

@@ -14,6 +14,10 @@ commits: null
 
 远期规划，待确认，不随主窗口或截图工具栏交付。替换范围是 `src/screens/PinWindow.tsx`、`ScrollFrame.tsx`、`ScrollHud.tsx` 及长图预览窗 `scroll-preview` 的渲染。目的不是提前重写，而是定下替身方向：这些 WebView 窗口只做保底，凡涉及它们的新功能、交互改动或视觉调整一律直接落在 GPUI，不再往旧界面加功能；各平台验收后删除对应 WebView 实现。截图工具栏与主窗口的本次交付不依赖本规格。
 
+## Report
+
+进展（2026-12-16，T1–T3 部分实现）：贴图窗口已改为独立 GPUI 进程（`renderer pin <label> <image_path> <x> <y> <w> <h> <temp_dir> <scale>`），新增 `overlay-proto` 的 `PinToMain`/`MainToPin` 消息，宿主 `gpui_pin.rs` 管理子进程、读取/保存导出图、位置同步、显示隐藏、Alt+P 解除穿透与退出回收；`snipaste_create_pin` 在 GPUI 可用时直接启动该进程，长截图贴图入口因复用 `snipaste_create_pin` 自动走 GPUI，旧 WebView 贴图保留为回退。渲染器 `pin.rs` 实现图片加载与旋转/翻转像素变换、右键菜单（复制/保存/置顶/不透明度/标注/取色/穿透/关闭）、六种标注工具与颜色/线宽/字号/粗斜体、撤销重做、文字输入法接入、合图导出 PNG 回传、透明背景与置顶/穿透窗口属性、双击关闭与右下角缩放。已通过：`moment-renderer` 18 项测试、`overlay-proto` 2 项测试、`moment-ocr --lib` 42 项测试（2 ignored）、全工作区 `cargo check --all-targets`。未完成/未验证：贴图窗口真机鼠标拖动、缩放、菜单与中文输入法交互、多显示器物理落位与透明合成、滚轮缩放/中心锚定缩放、六种工具外的完整样式面板；长截图辅助窗（`scroll-frame`、`scroll-hud`、`scroll-preview`）尚未迁移 GPUI（当前仍为 WebView）；独立评审与平台回归未做。
+
 ## [S1] Problem
 
 保留 WebView 贴图窗和长截图窗只是过渡。若后续继续在 React 侧修 bug 或加按钮，迁移面会持续变大，最终仍是两套界面。需要一个共同边界：宿主继续拥有拼接与贴图数据，GPUI 接管窗口；旧窗冻结功能直到退役。

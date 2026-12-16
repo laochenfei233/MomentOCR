@@ -117,6 +117,26 @@ pub enum Action {
     },
 }
 
+
+/// 贴图窗口 → 宿主
+#[derive(Serialize, Deserialize, Debug, PartialEq)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum PinToMain {
+    Copy { path: String },
+    Save { path: String },
+    Position { x: i32, y: i32 },
+    Closed { label: String },
+}
+
+/// 宿主 → 贴图窗口
+#[derive(Serialize, Deserialize, Debug, PartialEq)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum MainToPin {
+    SetVisible { visible: bool },
+    ReleaseThrough,
+    Shutdown,
+}
+
 pub fn write_msg<T: Serialize>(out: &mut impl Write, msg: &T) -> io::Result<()> {
     let mut line = serde_json::to_vec(msg).map_err(io::Error::other)?;
     line.push(b'\n');
