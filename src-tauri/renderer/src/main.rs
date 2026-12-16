@@ -1,5 +1,6 @@
 mod annotate;
 mod pin;
+mod scroll;
 mod text;
 mod toolbar;
 
@@ -2451,6 +2452,10 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.get(1).map(|s| s.as_str()) == Some("pin") {
         pin::run(args);
+        return;
+    }
+    if args.get(1).map(|s| s.as_str()) == Some("scroll") {
+        scroll::run(args);
         return;
     }
     let (tx, rx) = smol::channel::unbounded::<Incoming>();

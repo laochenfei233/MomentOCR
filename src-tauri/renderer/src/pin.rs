@@ -108,6 +108,7 @@ struct PinState {
     engine: TextEngine,
     last_click_ms: u64,
     writer: Mutex<BufWriter<std::io::Stdout>>,
+    pin_view: Option<gpui::Entity<PinView>>,
     #[cfg(target_os = "macos")]
     ns_window: Option<*mut objc2::runtime::AnyObject>,
 }
@@ -605,6 +606,13 @@ impl PinView {
     }
 }
 
+fn notify_pin(shared: &Rc<RefCell<PinState>>, cx: &mut App) {
+    let view = shared.borrow().pin_view.clone();
+    if let Some(view) = view {
+        view.update(cx, |_, cx| cx.notify());
+    }
+}
+
 fn execute_pin_btn(
     shared: &Rc<RefCell<PinState>>,
     btn: PinBtn,
@@ -710,6 +718,7 @@ fn execute_pin_btn(
         shared.borrow().send(&msg);
     }
     let _ = window;
+    notify_pin(shared, cx);
     if quit {
         cx.quit();
     }
@@ -1177,6 +1186,7 @@ fn handle_pin_mouse_down(
     if start_move && !began_resize {
         window.start_window_move();
     }
+    notify_pin(shared, cx);
     if quit {
         cx.quit();
     }
@@ -1186,7 +1196,7 @@ fn handle_pin_mouse_move(
     shared: &Rc<RefCell<PinState>>,
     event: &MouseMoveEvent,
     window: &mut Window,
-    _cx: &mut App,
+    cx: &mut App,
 ) {
     let pos = (event.position.x.as_f32(), event.position.y.as_f32());
     let (win_w, win_h) = win_size(window);
@@ -1213,13 +1223,14 @@ fn handle_pin_mouse_move(
     if let Some((nw, nh)) = new_size {
         window.resize(size(px(nw), px(nh)));
     }
+    notify_pin(shared, cx);
 }
 
 fn handle_pin_mouse_up(
     shared: &Rc<RefCell<PinState>>,
     event: &MouseUpEvent,
     window: &mut Window,
-    _cx: &mut App,
+    cx: &mut App,
 ) {
     let _ = event;
     let mut outbound = None;
@@ -1252,6 +1263,7 @@ fn handle_pin_mouse_up(
     if let Some(msg) = outbound {
         shared.borrow().send(&msg);
     }
+    notify_pin(shared, cx);
 }
 
 fn handle_pin_key(shared: &Rc<RefCell<PinState>>, event: &KeyDownEvent, window: &mut Window, cx: &mut App) {
@@ -1355,6 +1367,7 @@ fn handle_pin_key(shared: &Rc<RefCell<PinState>>, event: &KeyDownEvent, window: 
     if let Some(msg) = outbound {
         shared.borrow().send(&msg);
     }
+    notify_pin(shared, cx);
     if quit {
         cx.quit();
     }
@@ -1543,6 +1556,7 @@ pub fn run(args: Vec<String>) {
         engine: TextEngine::new(),
         last_click_ms: 0,
         writer: Mutex::new(BufWriter::new(std::io::stdout())),
+        pin_view: None,
         #[cfg(target_os = "macos")]
         ns_window: None,
     }));
@@ -1574,10 +1588,41 @@ pub fn run(args: Vec<String>) {
     let logical_y = y as f32 / scale;
 
     application().run(move |cx: &mut App| {
-        let state_open = state.clone();
         cx.spawn(async move |cx| {
+            let bounds = WindowBounds::Windowed(Bounds {
+                origin: point(px(logical_x), px(logical_y)),
+                size: size(px(logical_w), px(logical_h)),
+            });
+            let options = WindowOptions {
+                window_bounds: Some(bounds),
+                titlebar: None,
+                focus: true,
+                show: true,
+                kind: WindowKind::Normal,
+                is_movable: true,
+                app_owns_titlebar_drag: true,
+                is_resizable: true,
+                is_minimizable: false,
+                window_background: WindowBackgroundAppearance::Transparent,
+                ..Default::default()
+            };
+            let state_window = state.clone();
+            let opened = cx
+                .open_window(options, move |window, cx| {
+                    let st_for_cfg = state_window.clone();
+                    configure_macos_pin(window, &mut st_for_cfg.borrow_mut());
+                    let view = cx.new(|cx| PinView::new(state_window.clone(), cx));
+                    state_window.borrow_mut().pin_view = Some(view.clone());
+                    let fh = view.read(cx).focus.clone();
+                    window.focus(&fh, cx);
+                    view
+                })
+                .await;
+            if opened.is_err() {
+                return;
+            }
             while let Ok(incoming) = rx.recv().await {
-                let st = state_open.clone();
+                let st = state.clone();
                 let closed = matches!(incoming, Incoming::Closed);
                 cx.update(move |cx| match incoming {
                     Incoming::Msg(msg) => match msg {
@@ -1598,7 +1643,9 @@ pub fn run(args: Vec<String>) {
                                 set_window_ignores_mouse(ptr, false);
                             }
                             s.notify_toast("已恢复鼠标操作");
-                            let _ = cx;
+                            if let Some(view) = s.pin_view.clone() {
+                                view.update(cx, |_, cx| cx.notify());
+                            }
                         }
                         MainToPin::Shutdown => cx.quit(),
                     },
@@ -1610,35 +1657,6 @@ pub fn run(args: Vec<String>) {
             }
         })
         .detach();
-
-        let state_open = state.clone();
-        let bounds = WindowBounds::Windowed(Bounds {
-            origin: point(px(logical_x), px(logical_y)),
-            size: size(px(logical_w), px(logical_h)),
-        });
-        let options = WindowOptions {
-            window_bounds: Some(bounds),
-            titlebar: None,
-            focus: true,
-            show: true,
-            kind: WindowKind::Normal,
-            is_movable: true,
-            app_owns_titlebar_drag: true,
-            is_resizable: true,
-            is_minimizable: false,
-            window_background: WindowBackgroundAppearance::Transparent,
-            ..Default::default()
-        };
-        let state_window = state_open.clone();
-        let _ = cx.open_window(options, move |window, cx| {
-            let st_for_cfg = state_window.clone();
-            configure_macos_pin(window, &mut st_for_cfg.borrow_mut());
-            let view = cx.new(|cx| PinView::new(state_window.clone(), cx));
-            let fh = view.read(cx).focus.clone();
-            window.focus(&fh, cx);
-            view
-        });
-        let _ = &state_open;
     });
 }
 
@@ -1704,6 +1722,7 @@ mod tests {
             engine: TextEngine::new(),
             last_click_ms: 0,
             writer: Mutex::new(BufWriter::new(std::io::stdout())),
+            pin_view: None,
             #[cfg(target_os = "macos")]
             ns_window: None,
         };

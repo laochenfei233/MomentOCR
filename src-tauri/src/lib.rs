@@ -3,6 +3,7 @@ mod api;
 mod dxgi_capture;
 mod gpui_overlay;
 mod gpui_pin;
+mod gpui_scroll;
 mod local_engine;
 mod overlay;
 mod recognizer;

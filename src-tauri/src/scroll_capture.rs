@@ -252,7 +252,7 @@ fn compute_frame_bounds(
 
 /// HUD 位置自动切换：优先选区右侧，放不下挪左侧，再依次尝试下方、上方，
 /// 全都放不下才退到显示器右下角（抓帧前会自动检测重叠并临时 cloak 避让）
-fn compute_hud_position(
+pub(crate) fn compute_hud_position(
     monitor: &MonitorInfo,
     rect: (i32, i32, u32, u32),
     hud_w: u32,
@@ -440,6 +440,9 @@ mod platform {
 /// 若 HUD 当前外框（含 4px 阴影边距）与选区相交，则抓帧前临时隐藏并在抓完恢复；
 /// 不相交时零动作、零闪烁。
 fn conceal_hud_if_overlapping(app: &tauri::AppHandle, rect: (i32, i32, u32, u32)) -> bool {
+    if crate::gpui_scroll::active() {
+        return crate::gpui_scroll::hide_hud_for_capture(rect);
+    }
     let Some(win) = app.get_webview_window(SCROLL_HUD_LABEL) else {
         return false;
     };
@@ -469,6 +472,10 @@ fn conceal_hud_if_overlapping(app: &tauri::AppHandle, rect: (i32, i32, u32, u32)
 }
 
 fn reveal_hud(app: &tauri::AppHandle) {
+    if crate::gpui_scroll::active() {
+        crate::gpui_scroll::show_hud();
+        return;
+    }
     let Some(win) = app.get_webview_window(SCROLL_HUD_LABEL) else {
         return;
     };
@@ -480,6 +487,10 @@ fn reveal_hud(app: &tauri::AppHandle) {
 
 /// 销毁指定标签的旧窗口并等待其完全移除（防止同 label 重建报 already exists）
 async fn destroy_and_wait(app: &tauri::AppHandle, labels: &[&str]) {
+    if crate::gpui_scroll::active() {
+        crate::gpui_scroll::shutdown();
+        return;
+    }
     for label in labels {
         if let Some(w) = app.get_webview_window(label) {
             let _ = w.destroy();
@@ -587,7 +598,7 @@ async fn start_session_inner(
     let gen = LOOP_GEN.fetch_add(1, Ordering::SeqCst) + 1;
     *SESSION.lock().unwrap_or_else(|e| e.into_inner()) = Some(session);
 
-    if let Err(e) = build_scroll_windows(app, &monitor, rect, frame_bounds) {
+    if let Err(e) = build_scroll_windows(app, &monitor, rect, frame_bounds, border_insets) {
         cleanup_active_state(app);
         return Err(format!("创建长截图窗口失败：{e}"));
     }
@@ -598,7 +609,7 @@ async fn start_session_inner(
         capture_loop(app_loop, gen).await;
     });
 
-    let _ = app.emit("scroll-capture-progress", state_snapshot());
+    crate::gpui_scroll::progress(app, &state_snapshot());
     Ok(())
 }
 
@@ -607,7 +618,14 @@ fn build_scroll_windows(
     monitor: &MonitorInfo,
     rect: (i32, i32, u32, u32),
     frame_bounds: (i32, i32, u32, u32),
+    insets: [u32; 4],
 ) -> tauri::Result<()> {
+    if crate::gpui_scroll::enabled() {
+        match crate::gpui_scroll::spawn(app, monitor, rect, frame_bounds, insets) {
+            Ok(()) => return Ok(()),
+            Err(e) => eprintln!("[gpui-scroll] 启动失败，回退 WebView: {e}"),
+        }
+    }
     let scale = if monitor.scale > 0.0 {
         monitor.scale
     } else {
@@ -703,7 +721,7 @@ pub async fn set_auto_scroll(app: &tauri::AppHandle, enabled: bool) -> Result<()
         build_snapshot(&guard)
     };
 
-    let _ = app.emit("scroll-capture-progress", snap);
+    crate::gpui_scroll::progress(app, &snap);
     Ok(())
 }
 
@@ -753,7 +771,7 @@ async fn wait_auto_settle(app: &tauri::AppHandle, gen: u64, slices: usize) -> Op
             return Some(true);
         }
         if check_cursor_moved_away() {
-            let _ = app.emit("scroll-capture-progress", state_snapshot());
+            crate::gpui_scroll::progress(app, &state_snapshot());
             return Some(true);
         }
     }
@@ -788,7 +806,7 @@ async fn capture_loop(app: tauri::AppHandle, gen: u64) {
             #[cfg(windows)]
             {
                 if check_cursor_moved_away() {
-                    let _ = app.emit("scroll-capture-progress", state_snapshot());
+                    crate::gpui_scroll::progress(app, &state_snapshot());
                     continue;
                 }
                 // 上一步跨度过大无重叠：先向上回滚到原位，等画面落稳再以减半步长重试向下滚动
@@ -906,7 +924,7 @@ async fn capture_loop(app: tauri::AppHandle, gen: u64) {
         };
 
         if let Some(snap) = maybe_snap {
-            let _ = app.emit("scroll-capture-progress", snap);
+            crate::gpui_scroll::progress(&app, &snap);
         }
     }
 }
@@ -991,6 +1009,7 @@ pub async fn finish_ocr(app: &tauri::AppHandle) -> Result<(), String> {
 }
 
 fn cleanup_active_state(app: &tauri::AppHandle) {
+    crate::gpui_scroll::shutdown();
     LOOP_GEN.fetch_add(1, Ordering::SeqCst);
     AUX_WINDOWS_LIVE.store(false, Ordering::SeqCst);
     SESSION.lock().unwrap_or_else(|e| e.into_inner()).take();

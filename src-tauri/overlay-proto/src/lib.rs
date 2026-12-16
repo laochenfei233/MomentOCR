@@ -137,6 +137,48 @@ pub enum MainToPin {
     Shutdown,
 }
 
+
+/// 长截图状态快照（宿主 → GPUI 辅助窗）
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ScrollState {
+    pub active: bool,
+    pub mode: String,
+    pub auto_supported: bool,
+    pub frames: u32,
+    pub width: u32,
+    pub height: u32,
+    pub note: Option<String>,
+    pub border_insets: [u32; 4],
+    pub scale: f64,
+    pub preview_version: u64,
+}
+
+#[derive(Serialize, Deserialize, Debug, PartialEq)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum MainToScroll {
+    State {
+        state: ScrollState,
+        preview_path: Option<String>,
+    },
+    HideHud {
+        seq: u64,
+    },
+    ShowHud,
+    Shutdown,
+}
+
+#[derive(Serialize, Deserialize, Debug, PartialEq)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ScrollToMain {
+    Ready,
+    HudBounds { x: i32, y: i32, width: u32, height: u32 },
+    HudHidden { seq: u64 },
+    ToggleAuto { enabled: bool },
+    Finish { action: String },
+    Cancel,
+}
+
 pub fn write_msg<T: Serialize>(out: &mut impl Write, msg: &T) -> io::Result<()> {
     let mut line = serde_json::to_vec(msg).map_err(io::Error::other)?;
     line.push(b'\n');
@@ -222,6 +264,51 @@ mod tests {
         let parsed: RendererToMain = read_msg(&mut reader).unwrap().unwrap();
         assert_eq!(parsed, msg);
         assert!(read_msg::<RendererToMain>(&mut reader).unwrap().is_none());
+    }
+
+    #[test]
+    fn pin_and_scroll_messages_roundtrip() {
+        let mut buf = Vec::new();
+        write_msg(
+            &mut buf,
+            &PinToMain::Position { x: 10, y: -20 },
+        )
+        .unwrap();
+        let mut reader = buf.as_slice();
+        let parsed: PinToMain = read_msg(&mut reader).unwrap().unwrap();
+        assert_eq!(parsed, PinToMain::Position { x: 10, y: -20 });
+
+        let mut buf = Vec::new();
+        write_msg(
+            &mut buf,
+            &ScrollToMain::HudHidden { seq: 42 },
+        )
+        .unwrap();
+        let mut reader = buf.as_slice();
+        let parsed: ScrollToMain = read_msg(&mut reader).unwrap().unwrap();
+        assert_eq!(parsed, ScrollToMain::HudHidden { seq: 42 });
+
+        let state = ScrollState {
+            active: true,
+            mode: "auto".to_string(),
+            auto_supported: true,
+            frames: 3,
+            width: 100,
+            height: 300,
+            note: None,
+            border_insets: [3, 0, 3, 0],
+            scale: 2.0,
+            preview_version: 5,
+        };
+        let msg = MainToScroll::State {
+            state: state.clone(),
+            preview_path: Some("/tmp/p.jpg".to_string()),
+        };
+        let mut buf = Vec::new();
+        write_msg(&mut buf, &msg).unwrap();
+        let mut reader = buf.as_slice();
+        let parsed: MainToScroll = read_msg(&mut reader).unwrap().unwrap();
+        assert_eq!(parsed, msg);
     }
 
     #[test]
