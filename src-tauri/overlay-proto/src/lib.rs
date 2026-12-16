@@ -44,6 +44,17 @@ pub enum MainToRenderer {
     Dismiss {
         session_id: SessionId,
     },
+    /// 历史回放应答；frame 为图片尺寸与共享内存描述（原点由渲染器按光标屏定位）
+    HistoryFrame {
+        session_id: SessionId,
+        request_id: u64,
+        frame: Option<MonitorFrame>,
+    },
+    /// 动作执行失败：会话保留，渲染器提示后可重试
+    ActionFailed {
+        session_id: SessionId,
+        message: String,
+    },
     Shutdown,
 }
 
@@ -64,13 +75,46 @@ pub enum RendererToMain {
         session_id: Option<SessionId>,
         message: String,
     },
+    History {
+        session_id: SessionId,
+        request_id: u64,
+        delta: i32,
+    },
+}
+
+/// 渲染器回传的 RGBA/BGRA 图像（共享内存）
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct SharedImage {
+    pub shm_id: String,
+    pub byte_len: usize,
+    pub width: u32,
+    pub height: u32,
 }
 
 #[derive(Serialize, Deserialize, Debug, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Action {
     Cancel,
-    Ocr(Rect),
+    Ocr {
+        rect: Rect,
+        /// 历史回放时裁自显示中历史图的未标注区域；实时帧为 None，由宿主裁会话帧
+        composite: Option<SharedImage>,
+    },
+    Copy {
+        rect: Rect,
+        composite: SharedImage,
+    },
+    Save {
+        rect: Rect,
+        composite: SharedImage,
+    },
+    Pin {
+        rect: Rect,
+        composite: SharedImage,
+    },
+    LongScreenshot {
+        rect: Rect,
+    },
 }
 
 pub fn write_msg<T: Serialize>(out: &mut impl Write, msg: &T) -> io::Result<()> {
@@ -142,12 +186,15 @@ mod tests {
     fn line_roundtrip() {
         let msg = RendererToMain::Action {
             session_id: 7,
-            action: Action::Ocr(Rect {
-                x: 1.0,
-                y: 2.0,
-                width: 30.0,
-                height: 40.0,
-            }),
+            action: Action::Ocr {
+                rect: Rect {
+                    x: 1.0,
+                    y: 2.0,
+                    width: 30.0,
+                    height: 40.0,
+                },
+                composite: None,
+            },
         };
         let mut buf = Vec::new();
         write_msg(&mut buf, &msg).unwrap();

@@ -14,6 +14,7 @@ commits: null
 
 实施进展（M1 热路径，2026-12-16）：已建立 Cargo workspace（`overlay-proto`、`renderer`），GPUI 0.3.0 锁定版本并用 `runtime_shaders` 规避本机缺少 Metal 离线工具链；`overlay-proto` 协议与共享内存往返测试通过；`renderer` 实现 instant 模式的冻结帧纹理、遮罩、跨屏坐标选区、尺寸标签、原始像素放大镜与取色标签、Esc 取消、Ready 握手与窗口隐藏复用；主进程 `gpui_overlay.rs` 负责启动/保温/共享帧释放/动作与错误回传，1.5s 未就绪超时，`MOMENTOCR_OVERLAY=webview` 可回退旧实现。toolbar 模式仍走旧 WebView 路径，标注、合图导出、退役 WebView、Windows/真机性能对比与文字输入法尚未实施（T4–T6 待做）。已有证据：`overlay-proto` 2 项测试通过；`renderer` 5 项几何/像素测试通过；`handshake.rs`（`--ignored`）真机拉起渲染器验证 Prepare→Ready→复用→Shutdown 退出 0；`cargo test -p moment-ocr --lib` 40 通过、2 ignored；`npm run build` 通过。真实鼠标选区与跨屏 UI 尚未人工验证。已修复真实拖选结束黑屏：事件分发期间对当前窗口 `handle.update()` 会失败，改为缓存 NSWindow 指针直接 `orderOut`；已修复快速截图偶发把主窗口拍入：macOS 抓屏前在主线程同步设置 `NSWindowSharingNone` + `orderOut`，抓屏后恢复 `NSWindowSharingReadOnly`（teardown 兜底恢复）；合成帧冒烟确认覆盖窗口在动作后从 onscreen 列表消失（renderer 进程保温保留）。本地打包应用自动交互冒烟（`MOMENTOCR_SMOKE_INSTANT=select|cancel` + `MOMENTOCR_SMOKE_FAKE_CAPTURE=1`，合成帧 + 渲染器内部模拟拖选/取消）通过：select 路径 renderer 启动→`gpui overlay ready`→`gpui overlay action ocr 400x240`→生成裁剪 PNG；cancel 路径 `gpui overlay action cancel` 且不生成裁剪文件。工作树打包产物无屏幕录制 TCC 权限，真实抓屏与真实鼠标事件仍需人工验证。独立评审发现的超时 TOCTOU、错误双报、非 macOS 复用状态残留、全屏未就绪先显示已修复；`Activity` 心跳用于重置主进程 120s 空闲计时。打包：新增 `scripts/prepare-renderer.mjs` + Tauri `externalBin` sidecar（`moment-overlay-renderer`），`.app` 已包含渲染器（Contents/MacOS，11MB）且可执行；`tauri.conf.json` 的 before 命令会先构建 sidecar。`npm run tauri build -- --config '{"bundle":{"createUpdaterArtifacts":false}}'` 本地通过（无签名私钥时正常打包仍会在 updater 签名一步报错）。CI 升级到 Rust 1.100.1，并通过 `src-tauri/vendor/screenshots` 显式标注 Wayland portal `method_call` 返回 `()` 修复 never-type fallback 编译失败。Windows/Linux 已接入渲染器：Windows 使用 GPUI `WindowKind::PopUp`（无边框+置顶工具窗）并按显示器全局逻辑坐标落位，Linux X11 使用 `PopUp`，Wayland 使用 `LayerShell`（Overlay 层，需要合成器支持 wlr-layer-shell；GNOME Wayland 会回退报错提示）。非 macOS 暂不保温复用窗口，结束时延迟销毁重建；Linux 主窗口隐藏采用同步主线程 hide + 20ms 等待。以上 Windows/Linux 路径尚未在对应平台真机验证，需 CI/真机补测。
 
+工具栏进展（T4 部分实现，2026-12-16）：`overlay-proto` 增加历史帧请求/应答、失败保留会话与合图回传描述（`SharedImage`），动作扩展为 `Copy/Save/Pin/LongScreenshot` 与带历史裁图的 `Ocr`；宿主 `gpui_overlay.rs` 放开 toolbar 模式、校验合图尺寸与长度、处理历史帧解码（保留最新共享内存映射）、保存/复制/贴图/长截图/识别收尾，动作失败回发 `ActionFailed` 不收起覆盖层。渲染器新增 `annotate.rs`（九种标注、样式、预乘 BGRA 图层、选区合图导出与单测）、`text.rs`（macOS CoreText 测量与栅格化，其他平台占位）、`toolbar.rs`（工具栏布局/翻转/吸附、按钮与样式栏、撤销重做、UTF-16 文本编辑辅助及单测）；`main.rs` 接入 toolbar 状态机、选区拖选/八向手柄（当前实现了四角手柄与移动）、工具栏与样式条渲染、合图回传、历史帧切换确认、`EntityInputHandler` 中文输入法接入、快捷键与提交防重。已通过：`overlay-proto` 2 项测试、`renderer` 15 项测试、`moment-ocr --lib` 41 项通过/2 ignored、`cargo check --workspace --all-targets`。未完成/未验证：真实鼠标与中文输入法真机交互、跨屏与混合 DPI 合图对图、跨屏标注与八向缩放手柄、长截图与贴图的 GPUI 辅助窗（见 `gpui-auxiliary-windows.md`）、性能对比、T5/T6 与 Windows/Linux 回归；本机工具链未安装 clippy/rustfmt 组件，未执行这两项检查。
 原设计概要：截图覆盖层改用 GPUI 原生绘制，复用现有抓屏、OCR、剪贴板与权限体系；目标是从截图链路中去掉 WebView 窗口，而非仅优化 WebView。图片预览规格见 `native-image-viewer.md`，两者共用同一个 GPUI 渲染程序。
 
 ## [S1] Problem
@@ -70,21 +71,61 @@ commits: null
 - 记录截图期间主进程 + 渲染器进程树内存、空闲保温内存、安装包体积增量。回执只是代理指标，另用录屏抽查闪白、旧帧与跨屏拼缝。
 - 若实测不达目标或文字输入法无法满足，先报告证据再调整设计，不默默降级为 WebView。
 
+<a id="toolbar-m2"></a>
+
+### S2.7 Toolbar M2：选区和工具栏
+
+本节至 S2.10 是 T4 的规划，尚未实现。复用 instant 的冻结帧、窗口、坐标和会话号，不另建渲染进程。与 [GPUI 主窗口](gpui-main-window.md) 独立交付：宿主只把 OCR 结果送到当前活动主界面；先用现有 React 主窗验收。先在 macOS 验证，其他平台通过 S2.6 与功能回归后再切换，T6 不得提前删除未验收平台的路径。
+
+`准备 → 悬停探测/拖选 → 调整选区 ⇄ 标注/取色 → 提交 → 收尾`。toolbar 松开只锁定选区，instant 仍只识别一次。保留窗口吸附、移动、八向缩放、尺寸标签和放大镜；无工具时方向键移动 1 物理像素，Shift+方向键固定左上角调整 10 像素，最小 10×10。Esc 先退出输入/取色/工具，再退选区，最后取消会话。键鼠活动刷新既有空闲计时。
+
+```text
+[画笔 直线 箭头 矩形 椭圆 荧光笔 文字 马赛克 模糊] [撤销 重做] [长截图 贴图 保存 复制 识别 取消]
+                  [颜色 · 线宽 · 透明度 / 字体样式]
+```
+
+工具栏像贴在选区边缘的尺子：优先下沿，空间不足翻到上沿，再内贴；只在操作屏显示一份，窄屏按组换行。样式条紧靠当前工具，拖选时隐藏，导出不含控件。系统字体 12pt，深色底 #1C1C1E、前景 #FFFFFF、选中 #0A84FF，选中另有轮廓。按下即反馈、拖动 1:1、键盘焦点可见、图标有名称和快捷键提示；减少透明度用实底，减少动效取消过渡。
+
+### S2.8 标注与输入
+
+- P 画笔、L 直线、A 箭头、R 矩形、E 椭圆、H 荧光笔、T 文字、M 马赛克、B 模糊。样式基线取 src/screens/SnipasteOverlay.tsx 与 src/stores/snipasteStore.ts：九色、线宽、透明度，文字字号、无衬线/衬线/等宽、粗斜体。每个对象保存创建时样式，改默认值不重染旧对象。
+- 每帧一份标注列表，几何归一到源帧物理像素，跨屏使用全局原点换算。草稿不入栈，完成一次创建、移动、文字修改或 Delete 删除记一步；Cmd/Ctrl+Z 撤销，Shift+Cmd/Ctrl+Z 或 Cmd/Ctrl+Y 重做，新操作清空重做。支持命中选中、拖动、重新编辑文字。中文预编辑期间屏蔽工具键，候选窗随插入点，确认不重复提交，取消不留空对象。
+- 无工具时 C 切换取色，取色与放大镜读未叠加的源像素。预览和离屏合图共用几何、字形布局、裁剪与绘制顺序。马赛克和模糊只采样源帧，按标注范围处理，不逐帧重算全屏。先用带中文和混合 DPI 的固定图验证离屏输出，再接实际导出。
+
+### S2.9 帧回放与交付
+
+- `,` / `.` 按现有顺序请求宿主截图环形缓冲，不读取 OCR 文本历史。会话号、切帧请求序号和稳定帧 ID 共同定位；宿主在动作完成前保留对应源帧。加载中禁用提交，乱序回复丢弃，失败保留原画面及编辑。成功切帧后重置选区、工具和撤销栈；有标注时先确认放弃，取消则不切换。历史图按自身尺寸映射，禁止把其他屏的当前帧拼入历史图。
+- 所有动作绑定用户看到的帧 ID 和选区。OCR 只裁对应原图；保存、复制、贴图交付同一份含标注的合图，跨屏也不静默丢标注。贴图位置为全局物理坐标。合图失败保留编辑并提示重试，绝不改发未遮挡原图。长截图只接受本轮实时单屏选区，跨屏或历史态明确提示返回实时单屏重选，交接成功后才进入原长截图流程。
+- 控制管道仅发描述符。宿主核对会话、帧、动作号、选区边界、尺寸和 RGBA 字节长度，乘法检查溢出，输出不得超过对应选区；读取后确认释放。提交期间防双击；保存对话框取消返回编辑，成功仅收尾一次。窗口关闭、错误、超时和晚到回执都要释放映射，过期请求不得写文件或剪贴板。
+
+### S2.10 验证顺序
+
+先以合成双色帧和已知坐标做无窗口测试，再跑打包应用实鼠标、输入法及双屏。分别记录 instant 与 toolbar 的 S2.6 指标；不得用握手代替真实交互。主窗是否已迁移不是 M2 的前置条件。
+
 ## [S3] Scope
 
 - 包含：GPUI 渲染进程与主进程协议、全屏覆盖层绘制与交互、工具栏与标注、合图回传、失败清理、同机性能对比、最终移除 WebView 截图覆盖层。
-- 不包含：抓屏驱动改动、OCR 引擎与翻译、主界面/设置/结果编辑、贴图窗口与长截图预览窗的渲染替换（仅保留既有调用入口）、图片预览窗口（另见 `native-image-viewer.md`）。
+- 不包含：抓屏驱动改动、OCR 引擎与翻译、主界面/设置/结果编辑、图片预览窗口（见 `native-image-viewer.md`）。贴图窗口与长截图辅助/预览窗另见 `gpui-auxiliary-windows.md`（远期替换，涉及它们的改动直接走 GPUI）；本轮仅保留既有调用入口。
 
 ## Tasks
 
 - [ ] T1：技术验证（GPUI 锁定版本、独立窗口、macOS level 25 与跨 Space、多屏与混合 DPI、共享内存纹理上传、键盘路由、中文 IME）；记录结论与风险（depends: none，covers: S2.1, S2.2, S2.4）。
 - [ ] T2：建立 workspace 与共享协议 crate；实现渲染器启动/保温/退出、会话号隔离、帧共享内存与释放、动作上报；覆盖崩溃、超时、孤儿清理测试（depends: T1，covers: S2.1, S2.2, S2.3, S2.5）。
 - [ ] T3：M1 覆盖层热路径：多屏冻结背景、遮罩、跨屏选区、尺寸标签、放大镜、取色、instant 识别、取消与错误（depends: T2，covers: S2.3, S2.4）。
-- [ ] T4：M2 工具栏与标注：九种工具、样式、撤销重做、合成导出、保存/复制/贴图/长截图/识别、文字输入法（depends: T3，covers: S2.4）。
+- [ ] T4.1：验证中文 IME 和离屏字形合成，接通 toolbar 状态机、选区和工具栏（depends: T3，covers: S2.7, S2.8）。
+- [ ] T4.2：实现九种标注、样式、命中移动、文字编辑及撤销重做（depends: T4.1，covers: S2.8）。
+- [ ] T4.3：接入历史帧 ID、切帧和生命周期管理（depends: T4.1，covers: S2.9）。
+- [ ] T4.4：实现合图回传、保存/复制/贴图/长截图/识别与错误恢复（depends: T4.2, T4.3，covers: S2.9）。
+- [ ] T4：完成 M2 合成帧测试与真机交互矩阵，记录各项证据（depends: T4.4，covers: S2.4, S2.10）。
 - [ ] T5：与 WebView 基线同机对比并独立评审（depends: T4，covers: S2.6）。
 - [ ] T6：默认启用 GPUI、删除功能开关与 WebView 覆盖层代码及相关路由/样式，跑完整回归（depends: T5，covers: S2.5）。
 
 ## [S4] Acceptance
+
+- [ ] toolbar 松手不发 OCR；四角、窄屏、负坐标双屏工具栏均可操作且只显示一份；方向键、分级 Esc、取色、中文候选窗和键盘焦点真机通过。
+- [ ] 九种工具逐一验证样式和导出；移动、修改、删除各撤销再重做，分叉后不能重做。固定图验证混合 DPI 拼缝、文字位置及马赛克/模糊区域；合图失败不输出原图。
+- [ ] 用不同色 A/B 帧模拟切帧乱序及失败，检查 OCR 原图、保存文件、剪贴板和贴图均来自显示帧；取消切帧保留标注。长截图只交接实时单屏，历史与跨屏不启动。
+- [ ] 非法合图长度、过期回执、重复提交、取消保存均有测试：无重复副作用、无映射泄漏、可继续编辑或重试。
 
 - [ ] 保温态快捷键到全屏冻结画面可交互 P95 ≤ 80ms（参考设备实测样本与分布）；拖动帧间隔 P95 ≤ 17ms；冷启动与基线对比数据齐全。
 - [ ] 跨屏拖选、混合 DPI 裁剪与现有版本同图比对：裁剪物理像素尺寸和拼缝一致；即时模式只触发一次 OCR；工具栏选区调整正常。

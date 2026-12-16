@@ -1,0 +1,717 @@
+pub use crate::text::TextEngine;
+use std::sync::Arc;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Tool {
+    Pen,
+    Line,
+    Arrow,
+    Rectangle,
+    Ellipse,
+    Highlighter,
+    Text,
+    Mosaic,
+    Blur,
+}
+
+impl Tool {
+    pub const ALL: [Tool; 9] = [
+        Tool::Pen,
+        Tool::Line,
+        Tool::Arrow,
+        Tool::Rectangle,
+        Tool::Ellipse,
+        Tool::Highlighter,
+        Tool::Text,
+        Tool::Mosaic,
+        Tool::Blur,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Tool::Pen => "画笔",
+            Tool::Line => "直线",
+            Tool::Arrow => "箭头",
+            Tool::Rectangle => "矩形",
+            Tool::Ellipse => "椭圆",
+            Tool::Highlighter => "高亮",
+            Tool::Text => "文字",
+            Tool::Mosaic => "马赛克",
+            Tool::Blur => "模糊",
+        }
+    }
+
+    pub fn from_key(key: &str) -> Option<Tool> {
+        Some(match key.to_ascii_lowercase().as_str() {
+            "p" => Tool::Pen,
+            "l" => Tool::Line,
+            "a" => Tool::Arrow,
+            "r" => Tool::Rectangle,
+            "e" => Tool::Ellipse,
+            "h" => Tool::Highlighter,
+            "t" => Tool::Text,
+            "m" => Tool::Mosaic,
+            "b" => Tool::Blur,
+            _ => return None,
+        })
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum FontFamily {
+    Sans,
+    Serif,
+    Mono,
+}
+
+impl FontFamily {
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Style {
+    pub color: [u8; 3],
+    pub stroke_width: f32,
+    pub opacity: f32,
+    pub font_size: f32,
+    pub font_family: FontFamily,
+    pub bold: bool,
+    pub italic: bool,
+}
+
+impl Default for Style {
+    fn default() -> Self {
+        Self {
+            color: [0xFF, 0x3B, 0x30],
+            stroke_width: 3.0,
+            opacity: 1.0,
+            font_size: 16.0,
+            font_family: FontFamily::Sans,
+            bold: false,
+            italic: false,
+        }
+    }
+}
+
+pub const PALETTE: [[u8; 3]; 9] = [
+    [0xFF, 0x3B, 0x30],
+    [0xFF, 0x95, 0x00],
+    [0xFF, 0xCC, 0x00],
+    [0x34, 0xC7, 0x59],
+    [0x00, 0x7A, 0xFF],
+    [0x58, 0x56, 0xD6],
+    [0xAF, 0x52, 0xDE],
+    [0x00, 0x00, 0x00],
+    [0xFF, 0xFF, 0xFF],
+];
+pub const STROKE_WIDTHS: [f32; 3] = [2.0, 4.0, 8.0];
+pub const OPACITIES: [f32; 3] = [1.0, 0.7, 0.4];
+pub const FONT_SIZES: [f32; 3] = [16.0, 24.0, 32.0];
+
+#[derive(Clone, Debug)]
+pub struct Annotation {
+    pub tool: Tool,
+    /// 全局物理坐标。文字标注的 start 是文本左上角
+    pub start: (f64, f64),
+    pub end: (f64, f64),
+    pub points: Vec<(f64, f64)>,
+    pub text: String,
+    pub color: [u8; 3],
+    pub stroke_width: f32,
+    pub opacity: f32,
+    pub font_size: f32,
+    pub font_family: FontFamily,
+    pub bold: bool,
+    pub italic: bool,
+}
+
+impl Annotation {
+    pub fn new(tool: Tool, start: (f64, f64), style: &Style) -> Self {
+        Self {
+            tool,
+            start,
+            end: start,
+            points: if matches!(tool, Tool::Pen | Tool::Highlighter) {
+                vec![start]
+            } else {
+                Vec::new()
+            },
+            text: String::new(),
+            color: style.color,
+            stroke_width: style.stroke_width,
+            opacity: style.opacity,
+            font_size: style.font_size,
+            font_family: style.font_family,
+            bold: style.bold,
+            italic: style.italic,
+        }
+    }
+
+    pub fn effective_stroke(&self) -> f32 {
+        match self.tool {
+            Tool::Highlighter => (20.0 * self.stroke_width / 3.0).clamp(6.0, 60.0),
+            _ => self.stroke_width.max(1.0),
+        }
+    }
+
+    pub fn alpha(&self) -> f32 {
+        match self.tool {
+            Tool::Highlighter => self.opacity * 0.4,
+            _ => self.opacity,
+        }
+    }
+
+    pub fn bounds(&self, engine: &mut TextEngine) -> (f64, f64, f64, f64) {
+        let pad = self.effective_stroke() as f64 / 2.0 + 2.0;
+        let expand = |x0: f64, y0: f64, x1: f64, y1: f64, p: f64| {
+            (
+                x0.min(x1) - p,
+                y0.min(y1) - p,
+                (x1 - x0).abs() + p * 2.0,
+                (y1 - y0).abs() + p * 2.0,
+            )
+        };
+        match self.tool {
+            Tool::Pen | Tool::Highlighter => {
+                let mut min_x = f64::INFINITY;
+                let mut min_y = f64::INFINITY;
+                let mut max_x = f64::NEG_INFINITY;
+                let mut max_y = f64::NEG_INFINITY;
+                for &(x, y) in &self.points {
+                    min_x = min_x.min(x);
+                    min_y = min_y.min(y);
+                    max_x = max_x.max(x);
+                    max_y = max_y.max(y);
+                }
+                if self.points.is_empty() {
+                    return (self.start.0, self.start.1, 1.0, 1.0);
+                }
+                (
+                    min_x - pad,
+                    min_y - pad,
+                    (max_x - min_x) + pad * 2.0,
+                    (max_y - min_y) + pad * 2.0,
+                )
+            }
+            Tool::Line => expand(self.start.0, self.start.1, self.end.0, self.end.1, pad),
+            Tool::Arrow => {
+                let extra = 15.0 * (self.stroke_width.max(3.0) as f64 / 3.0) + pad;
+                expand(self.start.0, self.start.1, self.end.0, self.end.1, extra)
+            }
+            Tool::Rectangle | Tool::Ellipse => {
+                expand(self.start.0, self.start.1, self.end.0, self.end.1, pad)
+            }
+            Tool::Mosaic | Tool::Blur => expand(self.start.0, self.start.1, self.end.0, self.end.1, 0.0),
+            Tool::Text => {
+                let (w, h) = engine.measure(
+                    &self.text,
+                    self.font_size,
+                    self.font_family,
+                    self.bold,
+                    self.italic,
+                );
+                (self.start.0, self.start.1, w.max(1.0), h.max(1.0))
+            }
+        }
+    }
+
+    pub fn contains(&self, p: (f64, f64), engine: &mut TextEngine) -> bool {
+        let (bx, by, bw, bh) = self.bounds(engine);
+        let padding = 5.0;
+        p.0 >= bx - padding
+            && p.0 <= bx + bw + padding
+            && p.1 >= by - padding
+            && p.1 <= by + bh + padding
+    }
+
+    pub fn translate(&mut self, dx: f64, dy: f64) {
+        self.start.0 += dx;
+        self.start.1 += dy;
+        self.end.0 += dx;
+        self.end.1 += dy;
+        for p in &mut self.points {
+            p.0 += dx;
+            p.1 += dy;
+        }
+    }
+
+    /// 把标注写入预览/图层用的透明叠加层（预乘 BGRA）
+    pub fn build_layer(
+        &self,
+        source: &dyn Fn(f64, f64) -> [u8; 3],
+        engine: &mut TextEngine,
+    ) -> Layer {
+        let (bx, by, bw, bh) = self.bounds(engine);
+        let w = bw.ceil().max(1.0) as u32;
+        let h = bh.ceil().max(1.0) as u32;
+        let mut pixels = vec![0u8; w as usize * h as usize * 4];
+        let ox = bx;
+        let oy = by;
+        let to_local = |x: f64, y: f64| (x - ox, y - oy);
+        match self.tool {
+            Tool::Pen | Tool::Highlighter => {
+                let pts: Vec<(f64, f64)> = self.points.iter().map(|&(x, y)| to_local(x, y)).collect();
+                stroke_polyline(&mut pixels, w, h, &pts, self.effective_stroke(), self.color, self.alpha());
+            }
+            Tool::Line => {
+                let (x0, y0) = to_local(self.start.0, self.start.1);
+                let (x1, y1) = to_local(self.end.0, self.end.1);
+                stroke_segment(&mut pixels, w, h, (x0, y0), (x1, y1), self.stroke_width, self.color, self.opacity);
+            }
+            Tool::Arrow => {
+                let (x0, y0) = to_local(self.start.0, self.start.1);
+                let (x1, y1) = to_local(self.end.0, self.end.1);
+                stroke_segment(&mut pixels, w, h, (x0, y0), (x1, y1), self.stroke_width, self.color, self.opacity);
+                let dx = x1 - x0;
+                let dy = y1 - y0;
+                let angle = dy.atan2(dx);
+                let head = 15.0 * (self.stroke_width.max(3.0) as f64 / 3.0);
+                for sign in [-1.0f64, 1.0] {
+                    let a = angle + sign * std::f64::consts::FRAC_PI_6;
+                    stroke_segment(
+                        &mut pixels,
+                        w,
+                        h,
+                        (x1, y1),
+                        (x1 - head * a.cos(), y1 - head * a.sin()),
+                        self.stroke_width,
+                        self.color,
+                        self.opacity,
+                    );
+                }
+            }
+            Tool::Rectangle => {
+                let (x0, y0) = to_local(self.start.0.min(self.end.0), self.start.1.min(self.end.1));
+                let (x1, y1) = to_local(self.start.0.max(self.end.0), self.start.1.max(self.end.1));
+                let corners = [(x0, y0), (x1, y0), (x1, y1), (x0, y1), (x0, y0)];
+                stroke_polyline(&mut pixels, w, h, &corners, self.stroke_width, self.color, self.opacity);
+            }
+            Tool::Ellipse => {
+                let cx = (self.start.0 + self.end.0) / 2.0 - ox;
+                let cy = (self.start.1 + self.end.1) / 2.0 - oy;
+                let rx = (self.end.0 - self.start.0).abs() / 2.0;
+                let ry = (self.end.1 - self.start.1).abs() / 2.0;
+                if rx >= 0.5 && ry >= 0.5 {
+                    let steps = (((rx + ry) * 1.5) as usize).clamp(24, 512);
+                    let mut pts = Vec::with_capacity(steps + 1);
+                    for i in 0..=steps {
+                        let t = i as f64 / steps as f64 * std::f64::consts::TAU;
+                        pts.push((cx + rx * t.cos(), cy + ry * t.sin()));
+                    }
+                    stroke_polyline(&mut pixels, w, h, &pts, self.stroke_width, self.color, self.opacity);
+                }
+            }
+            Tool::Mosaic | Tool::Blur => {
+                let block = if self.tool == Tool::Mosaic { 12.0 } else { 8.0 };
+                let x = self.start.0.min(self.end.0);
+                let y = self.start.1.min(self.end.1);
+                let bw_f = (self.end.0 - self.start.0).abs();
+                let bh_f = (self.end.1 - self.start.1).abs();
+                if bw_f >= 1.0 && bh_f >= 1.0 {
+                    let mut by = 0.0f64;
+                    while by < bh_f {
+                        let mut bx_f = 0.0f64;
+                        while bx_f < bw_f {
+                            let rgb = source(x + bx_f + block / 2.0, y + by + block / 2.0);
+                            let x0 = ((x + bx_f) - ox).floor() as i32;
+                            let y0 = ((y + by) - oy).floor() as i32;
+                            let x1 = ((x + bx_f + block.min(bw_f - bx_f)) - ox).ceil() as i32;
+                            let y1 = ((y + by + block.min(bh_f - by)) - oy).ceil() as i32;
+                            for py in y0.max(0)..y1.min(h as i32) {
+                                for px in x0.max(0)..x1.min(w as i32) {
+                                    set_pixel(&mut pixels, w, px as u32, py as u32, rgb, 1.0);
+                                }
+                            }
+                            bx_f += block;
+                        }
+                        by += block;
+                    }
+                }
+            }
+            Tool::Text => {
+                let (tw, th, text_px) = engine.rasterize(
+                    &self.text,
+                    self.font_size,
+                    self.font_family,
+                    self.bold,
+                    self.italic,
+                    self.color,
+                    self.opacity,
+                );
+                let copy_w = tw.min(w);
+                let copy_h = th.min(h);
+                for py in 0..copy_h {
+                    for px in 0..copy_w {
+                        let src_i = (py * tw + px) as usize * 4;
+                        let dst_i = (py * w + px) as usize * 4;
+                        let sa = text_px[src_i + 3] as u32;
+                        if sa == 0 {
+                            continue;
+                        }
+                        let inv = 255 - sa;
+                        for c in 0..4 {
+                            let s = text_px[src_i + c] as u32;
+                            let d = pixels[dst_i + c] as u32;
+                            pixels[dst_i + c] = (s + (d * inv + 127) / 255).min(255) as u8;
+                        }
+                    }
+                }
+            }
+        }
+        Layer {
+            x: ox,
+            y: oy,
+            width: w,
+            height: h,
+            pixels,
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct Layer {
+    pub x: f64,
+    pub y: f64,
+    pub width: u32,
+    pub height: u32,
+    /// 预乘 BGRA
+    pub pixels: Vec<u8>,
+}
+
+impl Layer {
+    pub fn to_image(&self) -> Arc<gpui::RenderImage> {
+        let buffer = image::RgbaImage::from_raw(self.width, self.height, self.pixels.clone())
+            .unwrap_or_else(|| image::RgbaImage::new(1, 1));
+        Arc::new(gpui::RenderImage::new(smallvec::SmallVec::from_vec(vec![
+            image::Frame::new(buffer),
+        ])))
+    }
+}
+
+fn set_pixel(buf: &mut [u8], w: u32, x: u32, y: u32, rgb: [u8; 3], alpha: f32) {
+    let idx = (y as usize * w as usize + x as usize) * 4;
+    if idx + 3 >= buf.len() {
+        return;
+    }
+    let a = alpha.clamp(0.0, 1.0);
+    let inv = 1.0 - a;
+    for c in 0..3 {
+        // 图层像素为预乘 BGRA
+        let src = rgb[2 - c] as f32 * a;
+        let dst = buf[idx + c] as f32;
+        buf[idx + c] = (src + dst * inv).min(255.0).round() as u8;
+    }
+    let dst_a = buf[idx + 3] as f32;
+    buf[idx + 3] = (a * 255.0 + dst_a * inv).min(255.0).round() as u8;
+}
+
+fn stroke_segment(
+    buf: &mut [u8],
+    w: u32,
+    h: u32,
+    p0: (f64, f64),
+    p1: (f64, f64),
+    width: f32,
+    rgb: [u8; 3],
+    opacity: f32,
+) {
+    let half = width.max(1.0) as f64 / 2.0;
+    let min_x = ((p0.0.min(p1.0) - half - 1.0).floor() as i32).max(0);
+    let max_x = ((p0.0.max(p1.0) + half + 1.0).ceil() as i32).min(w as i32 - 1);
+    let min_y = ((p0.1.min(p1.1) - half - 1.0).floor() as i32).max(0);
+    let max_y = ((p0.1.max(p1.1) + half + 1.0).ceil() as i32).min(h as i32 - 1);
+    let dx = p1.0 - p0.0;
+    let dy = p1.1 - p0.1;
+    let len_sq = dx * dx + dy * dy;
+    for y in min_y..=max_y {
+        for x in min_x..=max_x {
+            let px = x as f64 + 0.5;
+            let py = y as f64 + 0.5;
+            let t = if len_sq <= 1e-9 {
+                0.0
+            } else {
+                (((px - p0.0) * dx + (py - p0.1) * dy) / len_sq).clamp(0.0, 1.0)
+            };
+            let cx = p0.0 + t * dx;
+            let cy = p0.1 + t * dy;
+            let dist = ((px - cx).powi(2) + (py - cy).powi(2)).sqrt();
+            let coverage = (half + 0.5 - dist).clamp(0.0, 1.0) as f32;
+            if coverage > 0.0 {
+                set_pixel(buf, w, x as u32, y as u32, rgb, opacity * coverage);
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stroke_polyline(
+    buf: &mut [u8],
+    w: u32,
+    h: u32,
+    pts: &[(f64, f64)],
+    width: f32,
+    rgb: [u8; 3],
+    opacity: f32,
+) {
+    if pts.is_empty() {
+        return;
+    }
+    if pts.len() == 1 {
+        stroke_segment(buf, w, h, pts[0], pts[0], width, rgb, opacity);
+        return;
+    }
+    for pair in pts.windows(2) {
+        stroke_segment(buf, w, h, pair[0], pair[1], width, rgb, opacity);
+    }
+}
+
+pub enum TilePixels {
+    Gpu(Arc<gpui::RenderImage>),
+    Cpu(Arc<Vec<u8>>),
+}
+
+pub struct SourceTile {
+    /// 全局物理矩形 (x, y, w, h)
+    pub rect: (f64, f64, f64, f64),
+    pub px_width: u32,
+    pub px_height: u32,
+    pub pixels: TilePixels,
+}
+
+impl SourceTile {
+    fn bytes(&self) -> Option<&[u8]> {
+        match &self.pixels {
+            TilePixels::Gpu(img) => img.as_bytes(0),
+            TilePixels::Cpu(bytes) => Some(bytes.as_slice()),
+        }
+    }
+
+    fn sample_rgb(&self, gx: f64, gy: f64) -> Option<[u8; 3]> {
+        let (rx, ry, rw, rh) = self.rect;
+        if rw <= 0.0 || rh <= 0.0 || gx < rx || gy < ry || gx >= rx + rw || gy >= ry + rh {
+            return None;
+        }
+        let sx = (((gx - rx) / rw) * self.px_width as f64).floor() as i64;
+        let sy = (((gy - ry) / rh) * self.px_height as f64).floor() as i64;
+        let sx = sx.clamp(0, self.px_width as i64 - 1);
+        let sy = sy.clamp(0, self.px_height as i64 - 1);
+        let bytes = self.bytes()?;
+        let idx = (sy as usize * self.px_width as usize + sx as usize) * 4;
+        if idx + 3 >= bytes.len() {
+            return None;
+        }
+        Some([bytes[idx + 2], bytes[idx + 1], bytes[idx]])
+    }
+}
+
+pub fn sample_source(tiles: &[SourceTile], gx: f64, gy: f64) -> [u8; 3] {
+    for tile in tiles {
+        if let Some(rgb) = tile.sample_rgb(gx, gy) {
+            return rgb;
+        }
+    }
+    [0, 0, 0]
+}
+
+/// 合成选区（含标注时为最终合图），返回 BGRA 不透明像素
+pub fn compose_selection(
+    tiles: &[SourceTile],
+    rect: (f64, f64, f64, f64),
+    layers: &[Layer],
+    with_annotations: bool,
+) -> Result<Vec<u8>, String> {
+    let (rx, ry, rw, rh) = rect;
+    if !rx.is_finite() || !ry.is_finite() || !rw.is_finite() || !rh.is_finite() || rw < 1.0 || rh < 1.0 {
+        return Err("无效的选区尺寸".to_string());
+    }
+    let out_w = rw.round() as u32;
+    let out_h = rh.round() as u32;
+    if out_w == 0 || out_h == 0 || out_w > 16384 || out_h > 16384 {
+        return Err("选区尺寸超出上限".to_string());
+    }
+    let len = (out_w as usize)
+        .checked_mul(out_h as usize)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or_else(|| "选区尺寸溢出".to_string())?;
+    if len > 256 * 1024 * 1024 {
+        return Err("选区过大".to_string());
+    }
+    let mut out = vec![0u8; len];
+    for oy in 0..out_h {
+        let gy = ry + oy as f64 + 0.5;
+        for ox in 0..out_w {
+            let gx = rx + ox as f64 + 0.5;
+            let dst = (oy as usize * out_w as usize + ox as usize) * 4;
+            let mut found = false;
+            for tile in tiles {
+                let (tx, ty, tw, th) = tile.rect;
+                if tw <= 0.0 || th <= 0.0 || gx < tx || gy < ty || gx >= tx + tw || gy >= ty + th {
+                    continue;
+                }
+                let sx = (((gx - tx) / tw) * tile.px_width as f64).floor() as i64;
+                let sy = (((gy - ty) / th) * tile.px_height as f64).floor() as i64;
+                let sx = sx.clamp(0, tile.px_width as i64 - 1);
+                let sy = sy.clamp(0, tile.px_height as i64 - 1);
+                if let Some(bytes) = tile.bytes() {
+                    let idx = (sy as usize * tile.px_width as usize + sx as usize) * 4;
+                    if idx + 3 < bytes.len() {
+                        out[dst..dst + 4].copy_from_slice(&bytes[idx..idx + 4]);
+                        out[dst + 3] = 255;
+                        found = true;
+                        break;
+                    }
+                }
+            }
+            if !found {
+                out[dst..dst + 4].copy_from_slice(&[0x20, 0x20, 0x20, 255]);
+            }
+        }
+    }
+    if with_annotations {
+        let out_ix = rx.round() as i64;
+        let out_iy = ry.round() as i64;
+        for layer in layers {
+            let lx0 = layer.x.round() as i64 - out_ix;
+            let ly0 = layer.y.round() as i64 - out_iy;
+            for ly in 0..layer.height as i64 {
+                let oy = ly0 + ly;
+                if oy < 0 || oy >= out_h as i64 {
+                    continue;
+                }
+                for lx in 0..layer.width as i64 {
+                    let ox = lx0 + lx;
+                    if ox < 0 || ox >= out_w as i64 {
+                        continue;
+                    }
+                    let si = (ly as u32 * layer.width + lx as u32) as usize * 4;
+                    let di = (oy as u32 * out_w + ox as u32) as usize * 4;
+                    let a = layer.pixels[si + 3] as u32;
+                    if a == 0 {
+                        continue;
+                    }
+                    let inv = 255 - a;
+                    for c in 0..3 {
+                        let s = layer.pixels[si + c] as u32;
+                        let d = out[di + c] as u32;
+                        out[di + c] = (s + (d * inv + 127) / 255).min(255) as u8;
+                    }
+                    out[di + 3] = 255;
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tool_shortcuts_cover_nine_tools() {
+        for (key, tool) in [
+            ("p", Tool::Pen),
+            ("l", Tool::Line),
+            ("a", Tool::Arrow),
+            ("r", Tool::Rectangle),
+            ("e", Tool::Ellipse),
+            ("h", Tool::Highlighter),
+            ("t", Tool::Text),
+            ("m", Tool::Mosaic),
+            ("b", Tool::Blur),
+        ] {
+            assert_eq!(Tool::from_key(key), Some(tool));
+        }
+        assert_eq!(Tool::from_key("x"), None);
+    }
+
+    fn tile(w: u32, h: u32, color: [u8; 4]) -> SourceTile {
+        let mut bytes = Vec::with_capacity((w * h * 4) as usize);
+        for _ in 0..w * h {
+            bytes.extend_from_slice(&color);
+        }
+        SourceTile {
+            rect: (0.0, 0.0, w as f64, h as f64),
+            px_width: w,
+            px_height: h,
+            pixels: TilePixels::Cpu(Arc::new(bytes)),
+        }
+    }
+
+    #[test]
+    fn compose_without_annotations_cropts_source_tile() {
+        // BGRA: (0xAA, 0xBB, 0xCC) -> RGB (0xCC, 0xBB, 0xAA)
+        let tiles = vec![tile(4, 4, [0xAA, 0xBB, 0xCC, 0xFF])];
+        let out = compose_selection(&tiles, (1.0, 1.0, 2.0, 2.0), &[], false).unwrap();
+        assert_eq!(out.len(), 2 * 2 * 4);
+        assert_eq!(&out[0..4], &[0xAA, 0xBB, 0xCC, 0xFF]);
+    }
+
+    #[test]
+    fn rectangle_layer_draws_outline_and_composites() {
+        let mut engine = TextEngine::new();
+        let style = Style {
+            color: [0xFF, 0x00, 0x00],
+            stroke_width: 2.0,
+            ..Default::default()
+        };
+        let mut a = Annotation::new(Tool::Rectangle, (10.0, 10.0), &style);
+        a.end = (40.0, 40.0);
+        let layer = a.build_layer(&|_, _| [0, 0, 0], &mut engine);
+        assert!(layer.width >= 32 && layer.height >= 32);
+        // 边线上有红色像素（BGRA 中 R 在偏移 2），中心是透明的
+        let mid_row = layer.height / 2;
+        let row_start = mid_row as usize * layer.width as usize * 4;
+        let edge_has_red = layer.pixels[row_start..row_start + layer.width as usize * 4]
+            .chunks_exact(4)
+            .any(|px| px[2] > 200 && px[3] > 0);
+        assert!(edge_has_red, "edge should have red");
+        let center_i =
+            (mid_row as usize * layer.width as usize + (layer.width / 2) as usize) * 4;
+        assert_eq!(layer.pixels[center_i + 3], 0, "center should be transparent");
+
+        let tiles = vec![tile(64, 64, [0x20, 0x20, 0x20, 0xFF])];
+        let out = compose_selection(&tiles, (0.0, 0.0, 64.0, 64.0), &[layer.clone()], true).unwrap();
+        // 边线附近被染红
+        let mut painted = false;
+        for y in 0..64usize {
+            for x in 0..64usize {
+                let i = (y * 64 + x) * 4;
+                if out[i + 2] > 0xC0 && out[i] < 0x40 {
+                    painted = true;
+                }
+            }
+        }
+        assert!(painted, "composite should contain red pixels");
+    }
+
+    #[test]
+    fn mosaic_samples_source_block_center() {
+        let mut engine = TextEngine::new();
+        let style = Style::default();
+        let mut a = Annotation::new(Tool::Mosaic, (12.0, 0.0), &style);
+        a.end = (24.0, 12.0);
+        let layer = a.build_layer(&|x, _| if x < 12.0 { [1, 2, 3] } else { [9, 8, 7] }, &mut engine);
+        assert!(layer.pixels[0..4].iter().any(|&v| v != 0));
+        // RGB (9,8,7) -> BGRA (7,8,9,255)
+        assert_eq!(&layer.pixels[0..3], &[7, 8, 9]);
+    }
+
+    #[test]
+    fn text_layer_renders_nonempty_pixels() {
+        let mut engine = TextEngine::new();
+        let style = Style::default();
+        let mut a = Annotation::new(Tool::Text, (5.0, 5.0), &style);
+        a.text = "A中".to_string();
+        let layer = a.build_layer(&|_, _| [0, 0, 0], &mut engine);
+        assert!(layer.width > 4 && layer.height > 4);
+        assert!(layer.pixels.chunks_exact(4).any(|px| px[3] > 0));
+    }
+
+    #[test]
+    fn highlighter_is_translucent_and_wider() {
+        let style = Style::default();
+        let highlighter = Annotation::new(Tool::Highlighter, (0.0, 0.0), &style);
+        assert!(highlighter.effective_stroke() >= 20.0);
+        assert!(highlighter.alpha() < 1.0);
+    }
+}

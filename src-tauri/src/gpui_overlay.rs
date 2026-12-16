@@ -1,8 +1,9 @@
-use crate::{finish_instant_ocr, teardown_session, timing_log, SnipasteMode};
+use crate::{teardown_session, timing_log, SnipasteMode};
 use once_cell::sync::Lazy;
+use base64::Engine;
 use overlay_proto::{
-    read_msg, write_msg, Action, FrameShm, MainToRenderer, Mode, MonitorFrame, RendererToMain,
-    SessionId,
+    read_msg, write_msg, Action, FrameShm, MainToRenderer, Mode, MonitorFrame, Rect,
+    RendererToMain, SessionId, SharedImage,
 };
 use std::io::{BufReader, Write};
 use std::path::PathBuf;
@@ -20,6 +21,8 @@ struct Host {
     stdin: ChildStdin,
     session_id: Option<SessionId>,
     frames: Vec<FrameShm>,
+    history_frames: Vec<FrameShm>,
+    action_pending: bool,
     ready: bool,
     started_at: Option<Instant>,
 }
@@ -27,8 +30,7 @@ struct Host {
 static HOST: Lazy<Mutex<Option<Host>>> = Lazy::new(|| Mutex::new(None));
 static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
 
-/// instant 模式默认走 GPUI 覆盖层；设置 MOMENTOCR_OVERLAY=webview 可回退旧实现。
-/// toolbar 模式在 M2 之前仍由旧 WebView 覆盖层承载。
+/// instant 与 toolbar 模式默认走 GPUI 覆盖层；设置 MOMENTOCR_OVERLAY=webview 可回退旧实现。
 pub fn enabled_for(mode: SnipasteMode) -> bool {
     mode_supported(mode)
         && std::env::var("MOMENTOCR_OVERLAY")
@@ -37,8 +39,8 @@ pub fn enabled_for(mode: SnipasteMode) -> bool {
         && renderer_binary().is_ok()
 }
 
-fn mode_supported(mode: SnipasteMode) -> bool {
-    mode == SnipasteMode::Instant
+fn mode_supported(_mode: SnipasteMode) -> bool {
+    true
 }
 
 fn renderer_binary() -> Result<PathBuf, String> {
@@ -116,6 +118,8 @@ fn ensure_host(app: &AppHandle) -> Result<(), String> {
         stdin,
         session_id: None,
         frames: Vec::new(),
+        history_frames: Vec::new(),
+        action_pending: false,
         ready: false,
         started_at: None,
     });
@@ -126,6 +130,8 @@ fn clear_host_session(host: &mut Host) {
     host.session_id = None;
     host.ready = false;
     host.frames.clear();
+    host.history_frames.clear();
+    host.action_pending = false;
     host.started_at = None;
 }
 
@@ -220,8 +226,12 @@ fn handle_renderer_msg(app: &AppHandle, generation: u64, msg: RendererToMain) {
                 crate::snipaste::touch_activity();
             }
         }
-        RendererToMain::Action { session_id, action } => {
-            let (valid, started_at) = {
+        RendererToMain::History {
+            session_id,
+            request_id,
+            delta,
+        } => {
+            let reply = {
                 let Ok(mut guard) = HOST.lock() else {
                     return;
                 };
@@ -229,40 +239,88 @@ fn handle_renderer_msg(app: &AppHandle, generation: u64, msg: RendererToMain) {
                     return;
                 };
                 if host.generation != generation || host.session_id != Some(session_id) {
-                    (false, None)
-                } else {
-                    let started_at = host.started_at;
-                    clear_host_session(host);
-                    (true, started_at)
+                    return;
                 }
+                host.history_frames.clear();
+                load_history_frame(delta)
             };
-            if !valid {
-                return;
+            let msg = match reply {
+                Ok((frame, shm)) => {
+                    if let Ok(mut guard) = HOST.lock() {
+                        if let Some(host) = guard.as_mut() {
+                            if host.generation == generation
+                                && host.session_id == Some(session_id)
+                            {
+                                host.history_frames.push(shm);
+                            }
+                        }
+                    }
+                    MainToRenderer::HistoryFrame {
+                        session_id,
+                        request_id,
+                        frame: Some(frame),
+                    }
+                }
+                Err(_) => MainToRenderer::HistoryFrame {
+                    session_id,
+                    request_id,
+                    frame: None,
+                },
+            };
+            if let Ok(mut guard) = HOST.lock() {
+                if let Some(host) = guard.as_mut() {
+                    if host.generation == generation && host.session_id == Some(session_id) {
+                        let _ = write_msg(&mut host.stdin, &msg);
+                    }
+                }
             }
-            if let Some(t0) = started_at {
-                let label = match &action {
-                    Action::Ocr(rect) => format!(
-                        "gpui overlay action ocr {}x{}",
-                        rect.width.round() as i32,
-                        rect.height.round() as i32
-                    ),
-                    Action::Cancel => "gpui overlay action cancel".to_string(),
+        }
+        RendererToMain::Action { session_id, action } => {
+            let started_at = {
+                let Ok(mut guard) = HOST.lock() else {
+                    return;
                 };
-                timing_log(t0, &label);
+                let Some(host) = guard.as_mut() else {
+                    return;
+                };
+                if host.generation != generation
+                    || host.session_id != Some(session_id)
+                    || host.action_pending
+                {
+                    return;
+                }
+                host.action_pending = true;
+                host.started_at
+            };
+            if let Some(t0) = started_at {
+                timing_log(t0, &action_label(&action));
             }
             let app = app.clone();
             tauri::async_runtime::spawn(async move {
-                match action {
-                    Action::Ocr(rect) => {
-                        if let Err(err) =
-                            finish_instant_ocr(&app, (rect.x, rect.y, rect.width, rect.height))
-                        {
-                            teardown_session(&app);
-                            let _ = app.emit("snipaste-error", format!("截图识别失败: {err}"));
-                        }
-                    }
-                    Action::Cancel => {
-                        crate::cancel_session(&app);
+                if let Err(message) = handle_action(&app, session_id, action).await {
+                    let delivered = {
+                        let Ok(mut guard) = HOST.lock() else {
+                            return;
+                        };
+                        guard
+                            .as_mut()
+                            .filter(|h| h.generation == generation && h.session_id == Some(session_id))
+                            .map(|host| {
+                                host.action_pending = false;
+                                write_msg(
+                                    &mut host.stdin,
+                                    &MainToRenderer::ActionFailed {
+                                        session_id,
+                                        message: message.clone(),
+                                    },
+                                )
+                                .is_ok()
+                            })
+                            .unwrap_or(false)
+                    };
+                    if !delivered {
+                        teardown_session(&app);
+                        let _ = app.emit("snipaste-error", message);
                     }
                 }
             });
@@ -305,6 +363,185 @@ fn handle_renderer_msg(app: &AppHandle, generation: u64, msg: RendererToMain) {
     }
 }
 
+fn action_label(action: &Action) -> String {
+    match action {
+        Action::Cancel => "gpui overlay action cancel".to_string(),
+        Action::Ocr { rect, .. } => format!(
+            "gpui overlay action ocr {}x{}",
+            rect.width.round() as i32,
+            rect.height.round() as i32
+        ),
+        Action::Copy { rect, .. } => format!(
+            "gpui overlay action copy {}x{}",
+            rect.width.round() as i32,
+            rect.height.round() as i32
+        ),
+        Action::Save { rect, .. } => format!(
+            "gpui overlay action save {}x{}",
+            rect.width.round() as i32,
+            rect.height.round() as i32
+        ),
+        Action::Pin { rect, .. } => format!(
+            "gpui overlay action pin {}x{}",
+            rect.width.round() as i32,
+            rect.height.round() as i32
+        ),
+        Action::LongScreenshot { rect } => format!(
+            "gpui overlay action long screenshot {}x{}",
+            rect.width.round() as i32,
+            rect.height.round() as i32
+        ),
+    }
+}
+
+/// 历史回放帧：按需解码最近截图环形缓冲中的一张，BGRA 载入共享内存
+fn load_history_frame(delta: i32) -> Result<(MonitorFrame, FrameShm), String> {
+    let path = crate::snipaste::history_step(delta as isize).ok_or("没有截图历史".to_string())?;
+    let data = std::fs::read(&path).map_err(|e| format!("读取历史截图失败: {e}"))?;
+    let img = screenshots::image::load_from_memory(&data)
+        .map_err(|e| format!("解码历史截图失败: {e}"))?;
+    let rgba = img.to_rgba8();
+    let (width, height) = rgba.dimensions();
+    if width == 0 || height == 0 || width > 16384 || height > 16384 {
+        return Err("历史截图尺寸非法".to_string());
+    }
+    let mut bgra = rgba.into_raw();
+    for px in bgra.chunks_exact_mut(4) {
+        px.swap(0, 2);
+    }
+    let (shm, shm_id) = FrameShm::create(&bgra)?;
+    Ok((
+        MonitorFrame {
+            index: 0,
+            x: 0,
+            y: 0,
+            width,
+            height,
+            scale: 1.0,
+            shm_id,
+            byte_len: bgra.len(),
+        },
+        shm,
+    ))
+}
+
+/// 打开并校验渲染器回传的合图，返回校验过的 BGRA 像素
+fn composite_bytes(rect: &Rect, img: &SharedImage) -> Result<Vec<u8>, String> {
+    if !rect.x.is_finite()
+        || !rect.y.is_finite()
+        || !rect.width.is_finite()
+        || !rect.height.is_finite()
+        || rect.width < 1.0
+        || rect.height < 1.0
+    {
+        return Err("无效的选区尺寸".to_string());
+    }
+    let expect_w = rect.width.round() as u32;
+    let expect_h = rect.height.round() as u32;
+    if img.width == 0 || img.height == 0 || img.width > 16384 || img.height > 16384 {
+        return Err("合图尺寸非法".to_string());
+    }
+    let expect_len = (img.width as usize)
+        .checked_mul(img.height as usize)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or_else(|| "合图尺寸溢出".to_string())?;
+    if img.byte_len != expect_len {
+        return Err(format!("合图长度不匹配: {} != {expect_len}", img.byte_len));
+    }
+    if expect_len > 256 * 1024 * 1024 {
+        return Err("合图过大".to_string());
+    }
+    if img.width != expect_w || img.height != expect_h {
+        return Err(format!(
+            "合图尺寸与选区不一致: {}x{} != {expect_w}x{expect_h}",
+            img.width, img.height
+        ));
+    }
+    let shm = FrameShm::open(&img.shm_id, img.byte_len)?;
+    Ok(shm.bytes().to_vec())
+}
+
+fn composite_png(rect: &Rect, img: &SharedImage) -> Result<Vec<u8>, String> {
+    let bytes = composite_bytes(rect, img)?;
+    let frame = crate::snipaste::Frame::from_bgra(img.width, img.height, bytes)
+        .ok_or_else(|| "合图缓冲区尺寸不匹配".to_string())?;
+    crate::snipaste::encode_png(&frame).map_err(|e| e.to_string())
+}
+
+async fn handle_action(app: &AppHandle, session_id: SessionId, action: Action) -> Result<(), String> {
+    match action {
+        Action::Cancel => {
+            crate::cancel_session(app);
+            Ok(())
+        }
+        Action::Ocr { rect, composite } => match composite {
+            None => finish_live_ocr(app, rect),
+            Some(img) => {
+                let png = composite_png(&rect, &img)?;
+                let path = crate::snipaste::SnipasteManager::generate_temp_path("crop");
+                crate::snipaste::SnipasteManager::save_to_file(&png, &path)
+                    .map_err(|e| e.to_string())?;
+                teardown_session(app);
+                let _ = app.emit(
+                    "snipaste-ocr",
+                    serde_json::json!({ "path": path.to_string_lossy() }),
+                );
+                Ok(())
+            }
+        },
+        Action::Copy { rect, composite } => {
+            let png = composite_png(&rect, &composite)?;
+            crate::snipaste_copy_to_clipboard(png)?;
+            teardown_session(app);
+            Ok(())
+        }
+        Action::Save { rect, composite } => {
+            let png = composite_png(&rect, &composite)?;
+            crate::snipaste_save_screenshot(png)?;
+            teardown_session(app);
+            Ok(())
+        }
+        Action::Pin { rect, composite } => {
+            let png = composite_png(&rect, &composite)?;
+            let image_data = base64::engine::general_purpose::STANDARD.encode(&png);
+            crate::snipaste_create_pin(
+                app.clone(),
+                image_data,
+                rect.x,
+                rect.y,
+                rect.width.max(40.0),
+                rect.height.max(40.0),
+            )
+            .await?;
+            crate::teardown_session_hidden(app);
+            Ok(())
+        }
+        Action::LongScreenshot { rect } => {
+            let x = rect.x.round() as i32;
+            let y = rect.y.round() as i32;
+            let width = rect.width.round().max(1.0) as u32;
+            let height = rect.height.round().max(1.0) as u32;
+            crate::scroll_capture::start_session(app, (x, y, width, height)).await?;
+            let _ = session_id;
+            Ok(())
+        }
+    }
+}
+
+fn finish_live_ocr(app: &AppHandle, rect: Rect) -> Result<(), String> {
+    let png = crate::snipaste::crop_session_region((rect.x, rect.y, rect.width, rect.height))
+        .map_err(|e: anyhow::Error| e.to_string())?;
+    let path = crate::snipaste::SnipasteManager::generate_temp_path("crop");
+    crate::snipaste::SnipasteManager::save_to_file(&png, &path)
+        .map_err(|e: anyhow::Error| e.to_string())?;
+    teardown_session(app);
+    let _ = app.emit(
+        "snipaste-ocr",
+        serde_json::json!({ "path": path.to_string_lossy() }),
+    );
+    Ok(())
+}
+
 pub fn start(
     app: &AppHandle,
     session_id: SessionId,
@@ -342,6 +579,7 @@ pub fn start(
         SnipasteMode::Toolbar => Mode::Toolbar,
     };
     host.session_id = Some(session_id);
+    host.action_pending = false;
     host.ready = false;
     host.started_at = Some(t0);
     host.frames = shms;
@@ -428,8 +666,46 @@ mod tests {
     use super::*;
 
     #[test]
-    fn enabled_only_for_instant_and_can_fallback() {
+    fn supports_instant_and_toolbar_modes() {
         assert!(mode_supported(SnipasteMode::Instant));
-        assert!(!mode_supported(SnipasteMode::Toolbar));
+        assert!(mode_supported(SnipasteMode::Toolbar));
+    }
+
+    #[test]
+    fn composite_validation_rejects_bad_dimensions_and_lengths() {
+        let rect = Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 4.0,
+            height: 3.0,
+        };
+        let img = SharedImage {
+            shm_id: "missing".to_string(),
+            byte_len: 48,
+            width: 4,
+            height: 3,
+        };
+        assert!(composite_bytes(&rect, &img).is_err());
+        let bad_len = SharedImage {
+            shm_id: "missing".to_string(),
+            byte_len: 47,
+            width: 4,
+            height: 3,
+        };
+        assert!(composite_bytes(&rect, &bad_len).unwrap_err().contains("长度"));
+        let bad_dims = SharedImage {
+            shm_id: "missing".to_string(),
+            byte_len: 60,
+            width: 5,
+            height: 3,
+        };
+        assert!(composite_bytes(&rect, &bad_dims).unwrap_err().contains("不一致"));
+        let overflow = SharedImage {
+            shm_id: "missing".to_string(),
+            byte_len: usize::MAX,
+            width: u32::MAX,
+            height: u32::MAX,
+        };
+        assert!(composite_bytes(&rect, &overflow).is_err());
     }
 }
