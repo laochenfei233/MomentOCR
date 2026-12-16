@@ -1,4 +1,5 @@
 mod annotate;
+mod main_window;
 mod pin;
 mod scroll;
 mod text;
@@ -2456,6 +2457,10 @@ fn main() {
     }
     if args.get(1).map(|s| s.as_str()) == Some("scroll") {
         scroll::run(args);
+        return;
+    }
+    if args.get(1).map(|s| s.as_str()) == Some("main") {
+        main_window::run();
         return;
     }
     let (tx, rx) = smol::channel::unbounded::<Incoming>();

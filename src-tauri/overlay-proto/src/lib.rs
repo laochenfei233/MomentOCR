@@ -179,6 +179,271 @@ pub enum ScrollToMain {
     Cancel,
 }
 
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct StartupSettings {
+    #[serde(default)]
+    pub auto_start: bool,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct LanguageSettings {
+    #[serde(default = "default_translate_target")]
+    pub translate_target: String,
+    #[serde(default = "default_translate_layout")]
+    pub translate_layout: String,
+}
+
+fn default_translate_target() -> String {
+    "中文".to_string()
+}
+fn default_translate_layout() -> String {
+    "下方".to_string()
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct AfterRecognizeSettings {
+    #[serde(default)]
+    pub auto_copy: bool,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct StyleSettings {
+    #[serde(default = "default_font_size")]
+    pub font_size: String,
+    #[serde(default = "default_font_style")]
+    pub font_style: String,
+    #[serde(default = "default_true")]
+    pub first_line_indent: bool,
+    #[serde(default = "default_align")]
+    pub paragraph_align: String,
+}
+
+fn default_font_size() -> String {
+    "小四".to_string()
+}
+fn default_font_style() -> String {
+    "新罗马".to_string()
+}
+fn default_true() -> bool {
+    true
+}
+fn default_align() -> String {
+    "左对齐".to_string()
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ConfigSettings {
+    #[serde(default = "default_word_count")]
+    pub word_count_mode: String,
+}
+
+fn default_word_count() -> String {
+    "Word模式".to_string()
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct QuickActionSettings {
+    #[serde(default = "default_close_action")]
+    pub close_action: String,
+    #[serde(default = "default_tray_click")]
+    pub tray_click: String,
+    #[serde(default = "default_dock_icon")]
+    pub dock_icon: String,
+}
+
+fn default_close_action() -> String {
+    "最小化到托盘".to_string()
+}
+fn default_tray_click() -> String {
+    "显示窗口".to_string()
+}
+fn default_dock_icon() -> String {
+    "驻留".to_string()
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ShortcutSettings {
+    #[serde(default = "default_shortcut_screenshot")]
+    pub screenshot: String,
+    #[serde(default = "default_shortcut_copy")]
+    pub copy: String,
+    #[serde(default = "default_shortcut_translate")]
+    pub translate: String,
+}
+
+fn default_shortcut_screenshot() -> String {
+    "CmdOrCtrl+Shift+S".to_string()
+}
+fn default_shortcut_copy() -> String {
+    "CmdOrCtrl+Shift+C".to_string()
+}
+fn default_shortcut_translate() -> String {
+    "CmdOrCtrl+Shift+T".to_string()
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ScreenshotSettings {
+    #[serde(default = "default_true")]
+    pub hide_main_window: bool,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct MainSettings {
+    pub active_ocr_plugin: String,
+    pub active_translation_plugin: String,
+    #[serde(default)]
+    pub plugin_settings: serde_json::Map<String, serde_json::Value>,
+    pub startup: StartupSettings,
+    pub language: LanguageSettings,
+    pub after_recognize: AfterRecognizeSettings,
+    pub style: StyleSettings,
+    pub config: ConfigSettings,
+    pub quick_action: QuickActionSettings,
+    pub shortcuts: ShortcutSettings,
+    pub screenshot: ScreenshotSettings,
+    pub translate_split: f64,
+}
+
+impl Default for MainSettings {
+    fn default() -> Self {
+        Self {
+            active_ocr_plugin: "rapid-ocr".to_string(),
+            active_translation_plugin: "google-translate".to_string(),
+            plugin_settings: serde_json::Map::new(),
+            startup: StartupSettings { auto_start: false },
+            language: LanguageSettings {
+                translate_target: "中文".to_string(),
+                translate_layout: "下方".to_string(),
+            },
+            after_recognize: AfterRecognizeSettings { auto_copy: false },
+            style: StyleSettings {
+                font_size: "小四".to_string(),
+                font_style: "新罗马".to_string(),
+                first_line_indent: true,
+                paragraph_align: "左对齐".to_string(),
+            },
+            config: ConfigSettings {
+                word_count_mode: "Word模式".to_string(),
+            },
+            quick_action: QuickActionSettings {
+                close_action: "最小化到托盘".to_string(),
+                tray_click: "显示窗口".to_string(),
+                dock_icon: "驻留".to_string(),
+            },
+            shortcuts: ShortcutSettings {
+                screenshot: "CmdOrCtrl+Shift+S".to_string(),
+                copy: "CmdOrCtrl+Shift+C".to_string(),
+                translate: "CmdOrCtrl+Shift+T".to_string(),
+            },
+            screenshot: ScreenshotSettings {
+                hide_main_window: true,
+            },
+            translate_split: 42.0,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct HistoryEntry {
+    pub id: String,
+    pub timestamp: i64,
+    pub data: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginMeta {
+    pub id: String,
+    pub name: String,
+    pub kind: String,
+    pub default_base_url: Option<String>,
+    pub default_model: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct LongResultInfo {
+    pub width: u32,
+    pub height: u32,
+    pub frames: u32,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct Feedback {
+    pub ok: bool,
+    pub message: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct MainSnapshot {
+    pub settings: MainSettings,
+    pub configured_keys: Vec<String>,
+    pub history: Vec<HistoryEntry>,
+    pub processing: bool,
+    pub result_text: String,
+    pub result_rev: u64,
+    pub result_error: Option<String>,
+    pub result_language: String,
+    pub result_confidence: f64,
+    pub translation: String,
+    pub translation_feedback: Option<Feedback>,
+    pub files: Vec<String>,
+    pub update_phase: String,
+    pub update_version: Option<String>,
+    pub update_percent: i32,
+    pub update_message: Option<String>,
+    pub last_shot_path: Option<String>,
+    pub long_result: Option<LongResultInfo>,
+    pub ocr_plugins: Vec<PluginMeta>,
+    pub translation_plugins: Vec<PluginMeta>,
+    pub shortcut_issues: Vec<Feedback>,
+    pub banner: Option<Feedback>,
+}
+
+#[derive(Serialize, Deserialize, Debug, PartialEq)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum MainToApp {
+    Snapshot { snapshot: MainSnapshot },
+    HideForCapture { seq: u64 },
+    SetSharing { readonly: bool },
+    RestoreWindow,
+    Shutdown,
+}
+
+#[derive(Serialize, Deserialize, Debug, PartialEq)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum AppToMain {
+    Ready,
+    HiddenAck { seq: u64 },
+    SaveSettings { settings: MainSettings },
+    RecognizeFile { index: usize },
+    PickFiles,
+    RemoveFile { index: usize },
+    Translate { text: String, target: String },
+    CopyText { text: String },
+    RestoreHistory { id: String },
+    ClearHistory,
+    CheckUpdate,
+    InstallUpdate,
+    DismissUpdate,
+    StartScreenshot { mode: String },
+    ShotAction { target: String, action: String },
+    HideWindow,
+    Quit,
+}
+
 pub fn write_msg<T: Serialize>(out: &mut impl Write, msg: &T) -> io::Result<()> {
     let mut line = serde_json::to_vec(msg).map_err(io::Error::other)?;
     line.push(b'\n');

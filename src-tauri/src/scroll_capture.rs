@@ -1128,8 +1128,10 @@ pub fn ocr_result(app: &tauri::AppHandle) -> Result<(), String> {
         };
         r.path.clone()
     };
-    crate::restore_main_window(app);
-    let _ = app.emit("snipaste-ocr", serde_json::json!({ "path": path }));
+    if !crate::gpui_main::active() {
+        crate::restore_main_window(app);
+    }
+    crate::deliver_ocr_request(app, path);
     Ok(())
 }
 

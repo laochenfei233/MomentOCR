@@ -1,7 +1,7 @@
 ---
 feature: gpui-main-window
-status: designed
-updated: 2026-12-16
+status: in-progress
+updated: 2026-12-17
 branch: feat/native-ui
 base: origin/master@9fb03c1
 worktree: .worktrees/native-ui
@@ -13,6 +13,10 @@ commits: null
 ## Report
 
 规划稿，待确认，未实施。依赖 feat/native-ui 上的 instant 渲染器提交 ca651c7，单独检出 9fb03c1 不包含该能力。建议先验证中文输入和跨进程隐藏，再交付 [截图工具栏](gpui-screenshot-overlay.md#toolbar-m2)，最后切换主窗口。两条线通过宿主的截图请求和结果事件连接，不要求同时切换。
+
+## Report
+
+进展（2026-12-17，T2–T6 部分实现）：新增 `overlay-proto` 的 `MainSettings`/`MainSnapshot`/`MainToApp`/`AppToMain` 协议与插件元数据；宿主新增 `main_state.rs`（设置/历史 JSON 持久化于应用数据目录 `gpui-main/`，文件权限 0600；旧 WebView localStorage 经 `gpui_legacy_state_needed` / `gpui_import_legacy_state` 一次性迁移并写 `migrated.flag`；快照对 `apiKey` 脱敏并保留已配置标记，保存时保留旧非空密钥；OCR 11 个引擎与翻译 10 个服务按原前端规则分派，复用既有 Rust 命令与文件读取白名单）和 `gpui_main.rs`（长驻 `renderer main` 子进程、快照广播、文件选择/识别/翻译/复制/历史/更新检查与安装/截图动作回主窗口/隐藏采集窗口确认与恢复、托盘与二次启动路由到 GPUI 主窗口、`MOMENTOCR_MAIN=webview` 回退）。`lib.rs` 在 macOS 且渲染器存在时默认切换到 GPUI 主窗口（先隐藏旧 WebView，需迁移时留作一次性导出后销毁），`snipaste-ocr` 与 `snipaste-error` 在 GPUI 主窗口模式下直接进入宿主编排。渲染器新增 `main_window.rs`（固定 920×700 窗口：四入口顶栏与菜单、更新横幅与快捷键告警、截图/文件/截图工具页、原文可编辑区与译文分栏及可拖动分割线、历史分页弹窗与恢复/清空、设置四页[通用/OCR/翻译/快捷键]与即时保存、中文输入法接入、标题栏拖动、截图前隐藏/恢复共享类型）。已通过：`overlay-proto` 3、`moment-renderer` 22、`moment-ocr --lib` 47（2 ignored）项测试，`cargo check --workspace --all-targets`，`npm run build`。已知简化/偏差：窗口不可缩放且编辑区无滚动条；设置中未纳入本地组件（Python 运行时/OCR/本地翻译模型）安装与模型列表拉取，仅保留插件参数与引擎切换；快捷键以文本组合串编辑而非按键录制；API Key 存于受应用数据权限保护的 JSON 文件而非系统钥匙串；迁移依赖旧 WebView 隐藏加载 120ms 后导出；GPU/WebView 主界面真机切换、托盘/快捷键/隐藏采集、输入法与更新安装均未实机验证；Windows/Linux 仍走 WebView 主窗口；独立评审与性能对比未做。
 
 ## [S1] Problem
 

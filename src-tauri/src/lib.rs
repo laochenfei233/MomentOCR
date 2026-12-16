@@ -4,6 +4,8 @@ mod dxgi_capture;
 mod gpui_overlay;
 mod gpui_pin;
 mod gpui_scroll;
+mod gpui_main;
+mod main_state;
 mod local_engine;
 mod overlay;
 mod recognizer;
@@ -80,6 +82,10 @@ fn is_newer(started: Option<std::time::SystemTime>, now: Option<std::time::Syste
 }
 
 fn show_main_window(app: &tauri::AppHandle) {
+    if gpui_main::active() {
+        gpui_main::present(app);
+        return;
+    }
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.show();
         let _ = window.unminimize();
@@ -149,7 +155,7 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
                 let handle = app.clone();
                 tauri::async_runtime::spawn(async move {
                     if let Err(e) = start_overlay_session(&handle, SnipasteMode::Instant) {
-                        let _ = handle.emit("snipaste-error", e);
+                        emit_snipaste_error(&handle, e);
                     }
                 });
             }
@@ -214,6 +220,54 @@ fn ensure_image_readable(app: &tauri::AppHandle, image_path: &str) -> Result<(),
         return Ok(());
     }
     Err("仅允许识别用户选择的文件或本次会话的截图".to_string())
+}
+
+
+pub(crate) fn allow_image_path(app: &tauri::AppHandle, path: &str) -> Result<(), String> {
+    let canon = std::path::PathBuf::from(path)
+        .canonicalize()
+        .map_err(|_| format!("文件不存在或不可读：{path}"))?;
+    let state = app.state::<AppState>();
+    state.allowed_image_paths.lock().unwrap().insert(canon);
+    Ok(())
+}
+
+pub(crate) fn start_snipaste_by_mode(app: &tauri::AppHandle, mode: &str) -> Result<(), String> {
+    let mode = match mode {
+        "instant" => SnipasteMode::Instant,
+        _ => SnipasteMode::Toolbar,
+    };
+    start_overlay_session(app, mode)
+}
+
+pub(crate) fn emit_snipaste_error(app: &tauri::AppHandle, message: String) {
+    if gpui_main::active() {
+        gpui_main::set_banner(overlay_proto::Feedback {
+            ok: false,
+            message: message.clone(),
+        });
+        gpui_main::broadcast(app);
+        gpui_main::present(app);
+    }
+    let _ = app.emit("snipaste-error", message);
+}
+
+pub(crate) fn deliver_ocr_request(app: &tauri::AppHandle, path: String) {
+    if gpui_main::active() {
+        gpui_main::ocr_path(app, path);
+    } else {
+        let _ = app.emit("snipaste-ocr", serde_json::json!({ "path": path }));
+    }
+}
+
+#[tauri::command]
+fn gpui_legacy_state_needed(app: tauri::AppHandle) -> bool {
+    gpui_main::legacy_import_needed(&app)
+}
+
+#[tauri::command]
+fn gpui_import_legacy_state(app: tauri::AppHandle, payload: String) -> Result<(), String> {
+    gpui_main::import_legacy_and_launch(&app, &payload)
 }
 
 #[tauri::command]
@@ -452,7 +506,7 @@ fn register_shortcuts(app: tauri::AppHandle, shortcuts: HashMap<String, String>)
                             if let Err(e) = start_overlay_session(&handle, mode) {
                                 // 连按热键的「已在进行中」不用弹错误横幅
                                 if !e.contains("已在进行中") {
-                                    let _ = handle.emit("snipaste-error", e);
+                                    emit_snipaste_error(&handle, e);
                                 }
                             }
                         });
@@ -735,6 +789,10 @@ fn verify_overlay_geometry(app: &tauri::AppHandle, monitors: Vec<snipaste::Monit
 
 /// 收尾兜底：任何退出路径都要把主窗口还回来（build 失败等异常场景）
 fn restore_main_window(app: &tauri::AppHandle) {
+    if gpui_main::active() {
+        gpui_main::present(app);
+        return;
+    }
     #[cfg(windows)]
     set_main_window_cloaked(app, false);
     if let Some(main_window) = app.get_webview_window("main") {
@@ -944,6 +1002,9 @@ fn hide_main_window_for_capture(app: &tauri::AppHandle) -> Result<(), String> {
 /// macOS：同步在主线程把主窗口排除出屏幕捕获并收起，避免抓屏抢在 hide() 主线程队列之前。
 #[cfg(target_os = "macos")]
 fn hide_main_window_for_capture(app: &tauri::AppHandle) -> Result<(), String> {
+    if gpui_main::active() {
+        return gpui_main::hide_for_capture(app);
+    }
     let Some(win) = app.get_webview_window("main") else {
         return Ok(());
     };
@@ -972,6 +1033,10 @@ fn hide_main_window_for_capture(app: &tauri::AppHandle) -> Result<(), String> {
 /// macOS：恢复主窗口可被正常截图（NSWindowSharingReadOnly = 1）。
 #[cfg(target_os = "macos")]
 fn restore_main_window_sharing(app: &tauri::AppHandle) {
+    if gpui_main::active() {
+        gpui_main::set_sharing_readonly(app, true);
+        return;
+    }
     let Some(win) = app.get_webview_window("main") else {
         return;
     };
@@ -1257,7 +1322,7 @@ fn start_overlay_session_inner(app: &tauri::AppHandle, mode: SnipasteMode) -> Re
             tokio::time::sleep(gpui_overlay::ready_timeout()).await;
             if gpui_overlay::timeout_if_pending(session_id) {
                 teardown_session(&app_timeout);
-                let _ = app_timeout.emit("snipaste-error", "截图渲染超时，请重试".to_string());
+                emit_snipaste_error(&app_timeout, "截图渲染超时，请重试".to_string());
             }
         });
         timing_log(t0, "gpui overlay prepared");
@@ -1361,9 +1426,9 @@ fn finish_instant_ocr(app: &tauri::AppHandle, rect: (f64, f64, f64, f64)) -> Res
     let path = snipaste::SnipasteManager::generate_temp_path("crop");
     snipaste::SnipasteManager::save_to_file(&png, &path)
         .map_err(|e: anyhow::Error| e.to_string())?;
-    let payload = serde_json::json!({ "path": path.to_string_lossy() });
+    let path_str = path.to_string_lossy().to_string();
     teardown_session(app);
-    let _ = app.emit("snipaste-ocr", payload);
+    deliver_ocr_request(app, path_str);
     Ok(())
 }
 
@@ -1380,7 +1445,7 @@ async fn start_snipaste(app: tauri::AppHandle, mode: Option<String>) -> Result<(
     // 失败统一广播给主窗口（App.tsx 的 snipaste-error 监听负责让用户看见），
     // 别让热键这类不过工具栏的入口静默失败
     if let Err(e) = start_overlay_session(&app, mode) {
-        let _ = app.emit("snipaste-error", e.clone());
+        emit_snipaste_error(&app, e.clone());
         return Err(e);
     }
     Ok(())
@@ -2084,6 +2149,7 @@ pub fn run() {
             snipaste_toggle_mouse_through, snipaste_detect_window, snipaste_history_step,
             snipaste_get_monitor_display_base64, snipaste_get_monitors, snipaste_select_event,
             snipaste_session_snapshot, snipaste_report_viewport,
+            gpui_legacy_state_needed, gpui_import_legacy_state,
             snipaste_crop_session, snipaste_cancel,
             scroll_capture_start, scroll_capture_get_state, scroll_capture_set_auto,
             scroll_capture_finish_save, scroll_capture_finish_copy,
@@ -2134,6 +2200,20 @@ pub fn run() {
                 }
             }
             setup_tray(app)?;
+            main_state::init(app.handle());
+            if gpui_main::enabled() {
+                if let Some(win) = app.get_webview_window("main") {
+                    let _ = win.hide();
+                }
+                if !main_state::legacy_needed(app.handle()) {
+                    if let Some(win) = app.get_webview_window("main") {
+                        let _ = win.destroy();
+                    }
+                    if let Err(e) = gpui_main::start(app.handle()) {
+                        eprintln!("[gpui-main] 启动失败: {e}");
+                    }
+                }
+            }
 
             // 启动后延迟预创建覆盖层窗口（隐藏）。WebView2 实例创建 ~200ms/窗且
             // 必须走主线程，按键后再建就白等这 200–400ms；提前建好让截图秒开。
@@ -2178,6 +2258,7 @@ pub fn run() {
                 let _ = translate_engine::shutdown();
                 gpui_overlay::shutdown();
                 gpui_pin::shutdown_all();
+                gpui_main::shutdown();
                 // 截图覆盖层窗口虽在主进程内、会随进程消失，这里显式关一遍兜底
                 for w in overlay_windows(app) {
                     let _ = w.close();

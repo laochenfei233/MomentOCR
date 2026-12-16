@@ -190,7 +190,7 @@ fn handle_renderer_exit(app: &AppHandle, generation: u64, reason: Option<String>
         let app = app.clone();
         tauri::async_runtime::spawn(async move {
             teardown_session(&app);
-            let _ = app.emit("snipaste-error", "截图渲染器意外退出，请重试".to_string());
+            crate::emit_snipaste_error(&app, "截图渲染器意外退出，请重试".to_string());
         });
     }
 }
@@ -320,7 +320,7 @@ fn handle_renderer_msg(app: &AppHandle, generation: u64, msg: RendererToMain) {
                     };
                     if !delivered {
                         teardown_session(&app);
-                        let _ = app.emit("snipaste-error", message);
+                        crate::emit_snipaste_error(&app, message);
                     }
                 }
             });
@@ -357,7 +357,7 @@ fn handle_renderer_msg(app: &AppHandle, generation: u64, msg: RendererToMain) {
             let app = app.clone();
             tauri::async_runtime::spawn(async move {
                 teardown_session(&app);
-                let _ = app.emit("snipaste-error", message);
+                crate::emit_snipaste_error(&app, message);
             });
         }
     }
@@ -482,10 +482,7 @@ async fn handle_action(app: &AppHandle, session_id: SessionId, action: Action) -
                 crate::snipaste::SnipasteManager::save_to_file(&png, &path)
                     .map_err(|e| e.to_string())?;
                 teardown_session(app);
-                let _ = app.emit(
-                    "snipaste-ocr",
-                    serde_json::json!({ "path": path.to_string_lossy() }),
-                );
+                crate::deliver_ocr_request(app, path.to_string_lossy().to_string());
                 Ok(())
             }
         },
@@ -535,10 +532,7 @@ fn finish_live_ocr(app: &AppHandle, rect: Rect) -> Result<(), String> {
     crate::snipaste::SnipasteManager::save_to_file(&png, &path)
         .map_err(|e: anyhow::Error| e.to_string())?;
     teardown_session(app);
-    let _ = app.emit(
-        "snipaste-ocr",
-        serde_json::json!({ "path": path.to_string_lossy() }),
-    );
+    crate::deliver_ocr_request(app, path.to_string_lossy().to_string());
     Ok(())
 }
 

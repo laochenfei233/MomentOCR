@@ -32,6 +32,38 @@ function App() {
     setTimeout(() => setTranslateFeedback(null), 4000);
   };
 
+  // GPUI 主窗口首次切换：把旧 WebView localStorage 里的设置与历史一次性迁移给宿主
+  useEffect(() => {
+    const timer = window.setTimeout(async () => {
+      try {
+        const needed = await invoke<boolean>('gpui_legacy_state_needed');
+        if (!needed) return;
+        const s = useSettingsStore.getState() as any;
+        const history = useOcrStore.getState().history;
+        const settings = {
+          activeOcrPlugin: s.activeOcrPlugin,
+          activeTranslationPlugin: s.activeTranslationPlugin,
+          pluginSettings: s.pluginSettings,
+          startup: s.startup,
+          language: s.language,
+          afterRecognize: s.afterRecognize,
+          style: s.style,
+          config: s.config,
+          quickAction: s.quickAction,
+          shortcuts: s.shortcuts,
+          screenshot: s.screenshot,
+          translateSplit: s.translateSplit,
+        };
+        await invoke('gpui_import_legacy_state', {
+          payload: JSON.stringify({ settings, history }),
+        });
+      } catch (err) {
+        console.error('[gpui-migrate] failed:', err);
+      }
+    }, 120);
+    return () => window.clearTimeout(timer);
+  }, []);
+
   // 新识别结果（或从历史恢复）到达时，清空上一次的译文
   useEffect(() => { setTranslation(''); }, [storeResult]);
 
