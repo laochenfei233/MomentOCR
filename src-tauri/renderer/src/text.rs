@@ -320,13 +320,14 @@ mod mac {
             // 翻转为左上原点、y 向下，与标注坐标一致
             CGContextTranslateCTM(ctx, 0.0, height as f64);
             CGContextScaleCTM(ctx, 1.0, -1.0);
+            // 上下文已翻转为 y 向下；文本矩阵再把 y 翻一次，字形才正立且从基线向上展开
             CGContextSetTextMatrix(
                 ctx,
                 CGAffineTransform {
                     a: 1.0,
                     b: 0.0,
                     c: 0.0,
-                    d: 1.0,
+                    d: -1.0,
                     tx: 0.0,
                     ty: 0.0,
                 },
@@ -346,6 +347,61 @@ mod mac {
                 CFRelease(line);
             }
             CGContextRelease(ctx);
+        }
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::*;
+
+    fn ink_bounds(text: &str, font_size: f32) -> (u32, u32, u32, u32, u32, u32) {
+        let mut engine = TextEngine::new();
+        let (w, h, pixels) =
+            engine.rasterize(text, font_size, FontFamily::Sans, false, false, [0, 0, 0], 1.0);
+        let (mut min_x, mut min_y, mut max_x, mut max_y) = (u32::MAX, u32::MAX, 0, 0);
+        let mut any = false;
+        for y in 0..h {
+            for x in 0..w {
+                if pixels[((y * w + x) * 4 + 3) as usize] > 0 {
+                    any = true;
+                    min_x = min_x.min(x);
+                    min_y = min_y.min(y);
+                    max_x = max_x.max(x);
+                    max_y = max_y.max(y);
+                }
+            }
+        }
+        assert!(any, "文字没有像素输出");
+        (w, h, min_x, min_y, max_x, max_y)
+    }
+
+    #[test]
+    fn glyph_is_upright_and_not_clipped() {
+        // "F" 正立时顶部横笔更宽、底部只剩竖笔；被翻转或裁切都会破坏这个特征
+        let (w, h, x0, y0, x1, y1) = ink_bounds("F", 32.0);
+        assert!(y0 >= 1, "顶部不应紧贴边界: y0={y0}");
+        assert!(y1 + 1 < h, "底部被裁切: y1={y1} h={h}");
+        assert!(x0 >= 1 && x1 + 1 < w, "左右被裁切: x0={x0} x1={x1} w={w}");
+        let row_width = |y: u32| -> u32 {
+            let mut engine = TextEngine::new();
+            let (ww, _hh, pixels) =
+                engine.rasterize("F", 32.0, FontFamily::Sans, false, false, [0, 0, 0], 1.0);
+            (0..ww)
+                .filter(|&x| pixels[((y * ww + x) * 4 + 3) as usize] > 0)
+                .count() as u32
+        };
+        let top_w = row_width(y0 + 2);
+        let bottom_w = row_width(y1 - 2);
+        assert!(top_w > bottom_w, "字形应正立: top_w={top_w} bottom_w={bottom_w}");
+    }
+
+    #[test]
+    fn chinese_and_multiline_fit_inside_layer() {
+        for text in ["截", "你好Ag", "1\n2\n3", "中文English😀"] {
+            let (w, h, x0, y0, x1, y1) = ink_bounds(text, 32.0);
+            assert!(x0 >= 1 && x1 + 1 < w, "{text:?} 横向裁切 x={x0}..{x1} w={w}");
+            assert!(y0 >= 1 && y1 + 1 < h, "{text:?} 纵向裁切 y={y0}..{y1} h={h}");
         }
     }
 }
