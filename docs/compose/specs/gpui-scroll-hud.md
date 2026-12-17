@@ -12,7 +12,9 @@ commits: null
 
 ## Report
 
-待确认。接替 [辅助窗口](gpui-auxiliary-windows.md) S2.3 的长截图任务。以 `src-tauri/src/scroll_capture.rs:932` 当前完成路径为准，区分采集中实时缩略预览和完成后主窗口「长截图」页。旧设计中的独立 `scroll-preview` 已不符合当前页面，不恢复。
+接替 [辅助窗口](gpui-auxiliary-windows.md) S2.3 的长截图任务。以 `src-tauri/src/scroll_capture.rs:932` 当前完成路径为准，区分采集中实时缩略预览和完成后主窗口「长截图」页。旧设计中的独立 `scroll-preview` 已不符合当前页面，不恢复。
+
+进度（2026-12-17）：修复抓帧避让未确认也继续抓帧的问题——`hide_hud_for_capture` 改为区分无需隐藏/已确认/超时，超时清理 ACK 并让采集循环跳过本帧；渲染器按版本号跳过重复或过期缩略图并处理解码失败提示；缩略图按旧版 6px 内边距、208 宽绘制，长图底部对齐露出最新接缝、短图顶部对齐，补预览占位与状态行分隔线/字重/旧版状态色；避让后重新显示 HUD 时恢复键盘焦点。`moment-renderer` 37 项测试通过（新增缩略图几何与模式色）；`cargo check -p moment-ocr --lib` 通过。尚未完成：固定条纹样本真机抓帧避让、乱序/迟到回执与重复点击实测、跨平台窗口行为、移除旧宿主。
 
 ## [S1] Problem
 

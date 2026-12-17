@@ -134,11 +134,29 @@ fn order_window(ptr: *mut objc2::runtime::AnyObject, visible: bool) {
     // SAFETY: ptr 来自存活窗口
     unsafe {
         if visible {
-            let _: () = msg_send![ptr, orderFront: std::ptr::null_mut::<AnyObject>()];
+            // 避让抓帧后会 orderOut，重新显示时需恢复键盘焦点以便 Enter/Esc 继续生效
+            let _: () = msg_send![ptr, makeKeyAndOrderFront: std::ptr::null_mut::<AnyObject>()];
         } else {
             let _: () = msg_send![ptr, orderOut: std::ptr::null_mut::<AnyObject>()];
         }
     }
+}
+
+/// 缩略预览几何：内边距 6px，内容宽 208；内容超出时贴底显示最新接缝（尾部），未超出时顶部对齐。
+fn preview_image_rect(img_w: f32, img_h: f32) -> (f32, f32, f32, f32) {
+    let box_x = 10.0f32;
+    let box_y = 56.0f32;
+    let inner_x = box_x + 6.0;
+    let inner_y = box_y + 6.0;
+    let inner_w = 208.0f32;
+    let inner_h = 210.0f32;
+    let w = img_w.max(1.0);
+    let h = img_h.max(1.0);
+    let scale = inner_w / w;
+    let scaled_h = h * scale;
+    // 超出时负偏移，露出底部最新内容；未超出时 0，顶部对齐
+    let offset_y = (inner_h - scaled_h).min(0.0);
+    (inner_x, inner_y + offset_y, inner_w, scaled_h)
 }
 
 struct FrameView {
@@ -286,11 +304,12 @@ impl Render for HudView {
         .size_full();
 
         let st = shared.borrow();
-        let mode_color = mode_color(&st.mode);
-        let mode_rgb = rgb(
-            ((mode_color[0] as u32) << 16) | ((mode_color[1] as u32) << 8) | mode_color[2] as u32,
-        );
         let is_auto = st.mode == "auto";
+        let mode_rgb = if is_auto {
+            rgb(0x34C759)
+        } else {
+            rgb(0x1C1C1E)
+        };
         let mut root = div()
             .size_full()
             .relative()
@@ -312,6 +331,7 @@ impl Render for HudView {
                 .child(
                     div()
                         .text_color(mode_rgb)
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
                         .child(st.mode_label().to_string()),
                 )
                 .child(
@@ -324,6 +344,37 @@ impl Render for HudView {
                         )),
                 ),
         );
+        // 状态行分隔线
+        root = root.child(
+            div()
+                .absolute()
+                .left(px(10.0))
+                .top(px(27.0))
+                .w(px(220.0))
+                .h(px(1.0))
+                .bg(rgba(0x0000000F)),
+        );
+        // 预览占位
+        if st.preview.is_none() {
+            let placeholder = st
+                .local_error
+                .clone()
+                .unwrap_or_else(|| "正在生成预览…".to_string());
+            root = root.child(
+                div()
+                    .absolute()
+                    .left(px(16.0))
+                    .top(px(62.0))
+                    .w(px(208.0))
+                    .h(px(210.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(11.5))
+                    .text_color(rgb(0x8E8E93))
+                    .child(placeholder),
+            );
+        }
         // 提示行
         let (tip, tip_color) = if let Some(err) = &st.local_error {
             (err.clone(), rgb(0xB3261E))
@@ -427,15 +478,10 @@ fn paint_hud_canvas(bounds: Bounds<gpui::Pixels>, shared: &Rc<RefCell<ScrollUi>>
         let img_size = preview.size(0);
         let img_w = img_size.width.0.max(1) as f32;
         let img_h = img_size.height.0.max(1) as f32;
-        let scale = 220.0 / img_w;
-        let scaled_h = img_h * scale;
-        let img_origin = point(
-            box_bounds.origin.x,
-            box_bounds.origin.y + px((222.0 - scaled_h).max(0.0)),
-        );
+        let (ix, iy, iw, ih) = preview_image_rect(img_w, img_h);
         let image_bounds = Bounds {
-            origin: img_origin,
-            size: size(px(220.0), px(scaled_h)),
+            origin: point(o.x + px(ix), o.y + px(iy)),
+            size: size(px(iw), px(ih)),
         };
         let _ = window.paint_image(
             box_bounds,
@@ -649,21 +695,31 @@ pub fn run(args: Vec<String>) {
                             s.note = state.note.clone();
                             s.local_error = None;
                             s.inset_color = mode_color(&state.mode);
-                            if let Some(path) = preview_path {
-                                if let Ok(img) = image::open(&path) {
-                                    let rgba = img.to_rgba8();
-                                    let (w, h) = rgba.dimensions();
-                                    let mut bgra = rgba.into_raw();
-                                    for px in bgra.chunks_exact_mut(4) {
-                                        px.swap(0, 2);
-                                    }
-                                    if let Some(buf) = image::RgbaImage::from_raw(w, h, bgra) {
-                                        s.preview = Some(std::sync::Arc::new(RenderImage::new(
-                                            smallvec::SmallVec::from_vec(vec![image::Frame::new(
-                                                buf,
-                                            )]),
-                                        )));
-                                        s.preview_version = state.preview_version;
+                            // 仅当版本前进时解码新缩略图；重复/过期版本不覆盖
+                            if state.preview_version > s.preview_version {
+                                if let Some(path) = preview_path {
+                                    match image::open(&path) {
+                                        Ok(img) => {
+                                            let rgba = img.to_rgba8();
+                                            let (w, h) = rgba.dimensions();
+                                            let mut bgra = rgba.into_raw();
+                                            for p in bgra.chunks_exact_mut(4) {
+                                                p.swap(0, 2);
+                                            }
+                                            if let Some(buf) = image::RgbaImage::from_raw(w, h, bgra) {
+                                                s.preview = Some(std::sync::Arc::new(RenderImage::new(
+                                                    smallvec::SmallVec::from_vec(vec![
+                                                        image::Frame::new(buf),
+                                                    ]),
+                                                )));
+                                                s.preview_version = state.preview_version;
+                                            } else {
+                                                s.local_error = Some("预览生成失败".to_string());
+                                            }
+                                        }
+                                        Err(_) => {
+                                            s.local_error = Some("预览生成失败".to_string());
+                                        }
                                     }
                                 }
                             }
@@ -678,18 +734,24 @@ pub fn run(args: Vec<String>) {
                             }
                         }
                         MainToScroll::HideHud { seq } => {
-                            let s = st.borrow();
-                            #[cfg(target_os = "macos")]
-                            if let Some(ptr) = s.hud_ptr {
-                                order_window(ptr, false);
+                            let mut s = st.borrow_mut();
+                            if !s.hidden {
+                                #[cfg(target_os = "macos")]
+                                if let Some(ptr) = s.hud_ptr {
+                                    order_window(ptr, false);
+                                }
+                                s.hidden = true;
                             }
                             s.send(&ScrollToMain::HudHidden { seq });
                         }
                         MainToScroll::ShowHud => {
-                            let s = st.borrow();
-                            #[cfg(target_os = "macos")]
-                            if let Some(ptr) = s.hud_ptr {
-                                order_window(ptr, true);
+                            let mut s = st.borrow_mut();
+                            if s.hidden {
+                                #[cfg(target_os = "macos")]
+                                if let Some(ptr) = s.hud_ptr {
+                                    order_window(ptr, true);
+                                }
+                                s.hidden = false;
                             }
                             if let Some(view) = s.hud_view.clone() {
                                 view.update(cx, |_, cx| cx.notify());
@@ -706,4 +768,31 @@ pub fn run(args: Vec<String>) {
         })
         .detach();
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preview_anchors_tail_when_taller_and_top_when_shorter() {
+        // 短图：内容小于 210 高，顶部对齐在预览盒内边距内
+        let (x, y, w, h) = preview_image_rect(200.0, 200.0);
+        assert_eq!(x, 16.0);
+        assert!((w - 208.0).abs() < 0.01);
+        assert!((h - 208.0).abs() < 0.01);
+        assert!((y - 62.0).abs() < 0.01);
+        // 长图：超出预览盒，底部对齐露出最新接缝
+        let (_, y2, _, h2) = preview_image_rect(200.0, 1000.0);
+        assert!(h2 > 210.0);
+        assert!((y2 + h2 - 272.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn mode_colors_match_legacy() {
+        assert_eq!(mode_color("auto"), [0x34, 0xC7, 0x59]);
+        assert_eq!(mode_color("bottom"), [0xFF, 0x95, 0x00]);
+        assert_eq!(mode_color("max_height"), [0xFF, 0x95, 0x00]);
+        assert_eq!(mode_color("manual"), [0x00, 0x7A, 0xFF]);
+    }
 }

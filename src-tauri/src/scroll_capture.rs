@@ -438,16 +438,19 @@ mod platform {
 }
 
 /// 若 HUD 当前外框（含 4px 阴影边距）与选区相交，则抓帧前临时隐藏并在抓完恢复；
-/// 不相交时零动作、零闪烁。
-fn conceal_hud_if_overlapping(app: &tauri::AppHandle, rect: (i32, i32, u32, u32)) -> bool {
+/// 不相交时零动作、零闪烁。返回值：Some(true) 已隐藏、Some(false) 无需隐藏、None 隐藏未确认（跳过本帧）。
+fn conceal_hud_if_overlapping(
+    app: &tauri::AppHandle,
+    rect: (i32, i32, u32, u32),
+) -> Option<bool> {
     if crate::gpui_scroll::active() {
-        return crate::gpui_scroll::hide_hud_for_capture(rect);
+        return crate::gpui_scroll::hide_hud_for_capture(rect).ok();
     }
     let Some(win) = app.get_webview_window(SCROLL_HUD_LABEL) else {
-        return false;
+        return Some(false);
     };
     let (Ok(pos), Ok(size)) = (win.outer_position(), win.outer_size()) else {
-        return false;
+        return Some(false);
     };
     let (rx, ry, rw, rh) = rect;
     const SHADOW_PAD: i32 = 4;
@@ -456,7 +459,7 @@ fn conceal_hud_if_overlapping(app: &tauri::AppHandle, rect: (i32, i32, u32, u32)
         && (pos.y - SHADOW_PAD) < ry + rh as i32
         && (pos.y + size.height as i32 + SHADOW_PAD) > ry;
     if !intersects {
-        return false;
+        return Some(false);
     }
     #[cfg(windows)]
     {
@@ -468,7 +471,7 @@ fn conceal_hud_if_overlapping(app: &tauri::AppHandle, rect: (i32, i32, u32, u32)
         let _ = win.hide();
         std::thread::sleep(Duration::from_millis(35));
     }
-    true
+    Some(true)
 }
 
 fn reveal_hud(app: &tauri::AppHandle) {
@@ -838,8 +841,11 @@ async fn capture_loop(app: tauri::AppHandle, gen: u64) {
             }
         }
 
-        // 抓选区帧（HUD 与选区相交时临时隐身避让）
-        let concealed = conceal_hud_if_overlapping(&app, rect);
+        // 抓选区帧（HUD 与选区相交时临时隐身避让；未确认隐藏则跳过本帧不推进拼接）
+        let concealed = match conceal_hud_if_overlapping(&app, rect) {
+            Some(v) => v,
+            None => continue,
+        };
         let mon_grab = monitor.clone();
         let grabbed =
             tauri::async_runtime::spawn_blocking(move || capture_region(&mon_grab, rect)).await;

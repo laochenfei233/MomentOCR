@@ -232,11 +232,12 @@ fn hud_intersects(rect: (i32, i32, u32, u32)) -> Option<bool> {
     )
 }
 
-/// 抓帧前如 HUD 与选区相交则请渲染器隐藏 HUD 并等待确认
-pub fn hide_hud_for_capture(rect: (i32, i32, u32, u32)) -> bool {
+/// 抓帧前如 HUD 与选区相交则请渲染器隐藏 HUD 并等待确认。
+/// 返回 Ok(true) 已确认隐藏、Ok(false) 无需隐藏、Err(()) 隐藏未确认（应跳过本帧）。
+pub fn hide_hud_for_capture(rect: (i32, i32, u32, u32)) -> Result<bool, ()> {
     match hud_intersects(rect) {
         Some(true) => {}
-        _ => return false,
+        _ => return Ok(false),
     }
     let seq = NEXT_HIDE_SEQ.fetch_add(1, Ordering::SeqCst);
     let (tx, rx) = mpsc::channel();
@@ -245,10 +246,16 @@ pub fn hide_hud_for_capture(rect: (i32, i32, u32, u32)) -> bool {
     }
     let sent = {
         let Ok(mut guard) = HOST.lock() else {
-            return false;
+            if let Ok(mut acks) = ACKS.lock() {
+                acks.remove(&seq);
+            }
+            return Err(());
         };
         let Some(host) = guard.as_mut() else {
-            return false;
+            if let Ok(mut acks) = ACKS.lock() {
+                acks.remove(&seq);
+            }
+            return Err(());
         };
         write_msg(&mut host.stdin, &MainToScroll::HideHud { seq }).is_ok()
     };
@@ -256,11 +263,20 @@ pub fn hide_hud_for_capture(rect: (i32, i32, u32, u32)) -> bool {
         if let Ok(mut acks) = ACKS.lock() {
             acks.remove(&seq);
         }
-        return false;
+        return Err(());
     }
-    let _ = rx.recv_timeout(Duration::from_millis(400));
-    std::thread::sleep(Duration::from_millis(25));
-    true
+    match rx.recv_timeout(Duration::from_millis(400)) {
+        Ok(()) => {
+            std::thread::sleep(Duration::from_millis(25));
+            Ok(true)
+        }
+        Err(_) => {
+            if let Ok(mut acks) = ACKS.lock() {
+                acks.remove(&seq);
+            }
+            Err(())
+        }
+    }
 }
 
 pub fn show_hud() {
