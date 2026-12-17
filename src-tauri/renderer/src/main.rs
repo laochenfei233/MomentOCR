@@ -964,78 +964,209 @@ fn handle_dismiss(shared: &Rc<Shared>, cx: &mut App) {
     end_session(shared, cx);
 }
 
-fn text_box_drag_for_edit(session: &mut Session, frame: &MonitorFrame, pos_f: (f32, f32)) -> bool {
-    let scale = frame.scale.max(0.01) as f32;
-    let Some(edit) = session.toolbar.text_edit.as_ref() else {
-        return false;
-    };
-    let anchor = edit.anchor;
-    let font = edit.style.font_size;
-    let mut eng = annotate::TextEngine::new();
-    let (w, h) = edit.text_size(&mut eng);
-    let lx = (anchor.0 - frame.x as f64) as f32 / scale;
-    let ly = (anchor.1 - frame.y as f64) as f32 / scale;
-    let Some(corner) = text_edit::text_handle_hit((lx, ly, w, h), pos_f) else {
-        return false;
-    };
-    let size_phys = (w as f64 * scale as f64, h as f64 * scale as f64);
-    let fixed = text_edit::text_box_fixed_corner(anchor, size_phys, corner);
-    let diag = size_phys.0.hypot(size_phys.1).max(1.0);
-    session.toolbar.text_box_drag = Some(toolbar::TextBoxDrag {
-        idx: None,
-        corner,
-        fixed,
-        start_diag: diag,
-        start_font: font,
-        min_font: 6.0,
-        max_font: 400.0,
-        edit_scale: scale,
-        before: None,
-    });
-    true
+struct ActiveTextBox {
+    idx: Option<usize>,
+    frame: text_edit::TextBoxFrame,
+    anchor_phys: (f64, f64),
+    size_phys: (f64, f64),
+    rotation: f64,
 }
 
-fn text_box_drag_for_selected(
+fn active_text_box(session: &mut Session, frame: &MonitorFrame) -> Option<ActiveTextBox> {
+    let scale = frame.scale.max(0.01) as f64;
+    let mut eng = annotate::TextEngine::new();
+    if let Some(edit) = session.toolbar.text_edit.as_ref() {
+        let anchor = edit.anchor;
+        let (w, h) = edit.text_size(&mut eng);
+        let lx = (anchor.0 - frame.x as f64) / scale;
+        let ly = (anchor.1 - frame.y as f64) / scale;
+        let tf = text_edit::TextBoxFrame::new((lx, ly), (w as f64, h as f64), edit.rotation);
+        return Some(ActiveTextBox {
+            idx: None,
+            frame: tf,
+            anchor_phys: anchor,
+            size_phys: (w as f64 * scale, h as f64 * scale),
+            rotation: edit.rotation,
+        });
+    }
+    if session.toolbar.active_tool.is_none() {
+        if let Some(idx) = session.toolbar.selected {
+            if let Some(item) = session.toolbar.annotations.get(idx) {
+                let a = &item.annotation;
+                if a.tool == annotate::Tool::Text {
+                    let (wp, hp) = eng.measure(
+                        &a.text,
+                        a.font_size,
+                        a.font_family,
+                        a.bold,
+                        a.italic,
+                    );
+                    let wp = wp.max(1.0);
+                    let hp = hp.max(1.0);
+                    let lx = (a.start.0 - frame.x as f64) / scale;
+                    let ly = (a.start.1 - frame.y as f64) / scale;
+                    let tf = text_edit::TextBoxFrame::new(
+                        (lx, ly),
+                        (wp / scale, hp / scale),
+                        a.rotation,
+                    );
+                    return Some(ActiveTextBox {
+                        idx: Some(idx),
+                        frame: tf,
+                        anchor_phys: a.start,
+                        size_phys: (wp, hp),
+                        rotation: a.rotation,
+                    });
+                }
+            }
+        }
+    }
+    None
+}
+
+fn active_text_frame_immutable(
+    session: &Session,
+    frame: &MonitorFrame,
+) -> Option<text_edit::TextBoxFrame> {
+    let scale = frame.scale.max(0.01) as f64;
+    let mut eng = annotate::TextEngine::new();
+    if let Some(edit) = session.toolbar.text_edit.as_ref() {
+        let lx = (edit.anchor.0 - frame.x as f64) / scale;
+        let ly = (edit.anchor.1 - frame.y as f64) / scale;
+        let (w, h) = edit.text_size(&mut eng);
+        return Some(text_edit::TextBoxFrame::new(
+            (lx, ly),
+            (w as f64, h as f64),
+            edit.rotation,
+        ));
+    }
+    if session.toolbar.active_tool.is_none() {
+        if let Some(idx) = session.toolbar.selected {
+            if let Some(item) = session.toolbar.annotations.get(idx) {
+                let a = &item.annotation;
+                if a.tool == annotate::Tool::Text {
+                    let (wp, hp) = eng.measure(
+                        &a.text,
+                        a.font_size,
+                        a.font_family,
+                        a.bold,
+                        a.italic,
+                    );
+                    let lx = (a.start.0 - frame.x as f64) / scale;
+                    let ly = (a.start.1 - frame.y as f64) / scale;
+                    return Some(text_edit::TextBoxFrame::new(
+                        (lx, ly),
+                        (wp.max(1.0) / scale, hp.max(1.0) / scale),
+                        a.rotation,
+                    ));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn try_text_box_mouse_down(
     session: &mut Session,
     frame: &MonitorFrame,
     pos_f: (f32, f32),
+    g: (f64, f64),
+    extend_selection: bool,
 ) -> bool {
-    if session.toolbar.active_tool.is_some() || session.toolbar.text_edit.is_some() {
+    let Some(active) = active_text_box(session, frame) else {
         return false;
+    };
+    let scale = frame.scale.max(0.01) as f64;
+    if let Some(hit) = active.frame.hit(pos_f) {
+        match hit {
+            text_edit::TextBoxHit::Rotate => {
+                let center_phys = (
+                    frame.x as f64 + active.frame.center.0 * scale,
+                    frame.y as f64 + active.frame.center.1 * scale,
+                );
+                let start_angle = (g.1 - center_phys.1).atan2(g.0 - center_phys.0);
+                let before = active
+                    .idx
+                    .and_then(|i| session.toolbar.annotations.get(i).map(|it| it.annotation.clone()));
+                session.toolbar.text_rotate_drag = Some(toolbar::TextRotateDrag {
+                    idx: active.idx,
+                    center: center_phys,
+                    start_angle,
+                    start_rotation: active.rotation,
+                    start_pointer: g,
+                    moved: false,
+                    before,
+                });
+                return true;
+            }
+            text_edit::TextBoxHit::FlipH | text_edit::TextBoxHit::FlipV => {
+                let horizontal = matches!(hit, text_edit::TextBoxHit::FlipH);
+                if let Some(idx) = active.idx {
+                    let tiles = tiles_for(session);
+                    session.toolbar.toggle_text_flip(idx, horizontal, &tiles);
+                } else {
+                    session.toolbar.toggle_text_edit_flip(horizontal);
+                }
+                return true;
+            }
+            text_edit::TextBoxHit::Corner(corner) => {
+                let fixed = text_edit::text_box_corner_world(
+                    active.anchor_phys,
+                    active.size_phys,
+                    corner,
+                    active.rotation,
+                );
+                let diag = active.size_phys.0.hypot(active.size_phys.1).max(1.0);
+                let (start_font, min_font, max_font, before) = match active.idx {
+                    Some(idx) => {
+                        let a = session.toolbar.annotations[idx].annotation.clone();
+                        let f = a.font_size;
+                        (f, 6.0 * scale as f32, 400.0 * scale as f32, Some(a))
+                    }
+                    None => {
+                        let f = session
+                            .toolbar
+                            .text_edit
+                            .as_ref()
+                            .map(|e| e.style.font_size)
+                            .unwrap_or(16.0);
+                        (f, 6.0, 400.0, None)
+                    }
+                };
+                session.toolbar.text_box_drag = Some(toolbar::TextBoxDrag {
+                    idx: active.idx,
+                    corner,
+                    fixed,
+                    start_diag: diag,
+                    start_font,
+                    min_font,
+                    max_font,
+                    edit_scale: scale as f32,
+                    before,
+                });
+                return true;
+            }
+        }
     }
-    let Some(idx) = session.toolbar.selected else {
-        return false;
-    };
-    let Some(item) = session.toolbar.annotations.get(idx) else {
-        return false;
-    };
-    let a = item.annotation.clone();
-    if a.tool != annotate::Tool::Text {
-        return false;
+    if active.idx.is_none() && active.frame.contains(pos_f) {
+        let lx = active.frame.center.0 - active.frame.width / 2.0;
+        let ly = active.frame.center.1 - active.frame.height / 2.0;
+        let anchor = session
+            .toolbar
+            .text_edit
+            .as_ref()
+            .map(|e| e.anchor)
+            .unwrap_or(active.anchor_phys);
+        session.toolbar.edit_drag = Some(toolbar::TextEditDrag {
+            start_pointer: g,
+            start_anchor: anchor,
+            local: (pos_f.0 - lx as f32, pos_f.1 - ly as f32),
+            extend: extend_selection,
+            moved: false,
+        });
+        return true;
     }
-    let scale = frame.scale.max(0.01) as f32;
-    let mut eng = annotate::TextEngine::new();
-    let (bx, by, bw, bh) = a.bounds(&mut eng);
-    let lx = (bx - frame.x as f64) as f32 / scale;
-    let ly = (by - frame.y as f64) as f32 / scale;
-    let (w, h) = (bw as f32 / scale, bh as f32 / scale);
-    let Some(corner) = text_edit::text_handle_hit((lx, ly, w, h), pos_f) else {
-        return false;
-    };
-    let fixed = text_edit::text_box_fixed_corner(a.start, (bw, bh), corner);
-    let diag = bw.hypot(bh).max(1.0);
-    session.toolbar.text_box_drag = Some(toolbar::TextBoxDrag {
-        idx: Some(idx),
-        corner,
-        fixed,
-        start_diag: diag,
-        start_font: a.font_size,
-        min_font: 6.0 * scale,
-        max_font: 400.0 * scale,
-        edit_scale: scale,
-        before: Some(a),
-    });
-    true
+    false
 }
 
 fn apply_text_box_drag(t: &mut ToolbarState, tiles: &[annotate::SourceTile], pointer: (f64, f64)) {
@@ -1130,33 +1261,11 @@ fn handle_mouse_down(
                 session.toolbar.show_style_panel = false;
             } else if session.toolbar.action_pending {
                 // 动作提交中：等待宿主回复，不接受新操作
-            } else if text_box_drag_for_edit(session, &frame, pos_f)
-                || text_box_drag_for_selected(session, &frame, pos_f)
-            {
-                // 拖拽文字控制框角点：调整字号
+            } else if try_text_box_mouse_down(session, &frame, pos_f, g, extend_selection) {
+                // 已开始文字控制框操作（旋转/翻转/缩放/编辑中拖动或待定光标）
             } else if session.toolbar.text_edit.is_some() {
-                let scale = frame.scale.max(0.01) as f32;
-                let mut placed = false;
-                if let Some(edit) = session.toolbar.text_edit.as_mut() {
-                    let lx = (edit.anchor.0 - frame.x as f64) as f32 / scale;
-                    let ly = (edit.anchor.1 - frame.y as f64) as f32 / scale;
-                    let rx = pos_f.0 - lx;
-                    let ry = pos_f.1 - ly;
-                    let (tw, th) = edit.text_size(&mut session.toolbar.engine);
-                    if rx >= -4.0 && ry >= -2.0 && rx <= tw + 4.0 && ry <= th + 2.0 {
-                        edit.place_cursor_from_point(
-                            &mut session.toolbar.engine,
-                            rx,
-                            ry,
-                            extend_selection,
-                        );
-                        placed = true;
-                    }
-                }
-                if !placed {
-                    let tiles = tiles_for(session);
-                    session.toolbar.finish_text_edit(&tiles);
-                }
+                let tiles = tiles_for(session);
+                session.toolbar.finish_text_edit(&tiles);
             } else if session.toolbar.picking {
                 let tiles = tiles_for(session);
                 let rgb = annotate::sample_source(&tiles, g.0, g.1);
@@ -1283,7 +1392,35 @@ fn handle_mouse_move(
             let bounds = toolbar_bounds(session);
             let tiles = tiles_for(session);
             let t = &mut session.toolbar;
-            if t.text_box_drag.is_some() {
+            if let Some(drag) = t.text_rotate_drag.clone() {
+                let scale = frame.scale.max(0.01) as f64;
+                let moved = drag.moved
+                    || (gg.0 - drag.start_pointer.0).hypot(gg.1 - drag.start_pointer.1) > 3.0 * scale;
+                if moved {
+                    let angle = (gg.1 - drag.center.1).atan2(gg.0 - drag.center.0);
+                    let rotation = drag.start_rotation + (angle - drag.start_angle).to_degrees();
+                    if let Some(idx) = drag.idx {
+                        t.rotate_text_annotation(idx, rotation, &tiles);
+                    } else {
+                        t.rotate_text_edit(rotation);
+                    }
+                    if let Some(d) = t.text_rotate_drag.as_mut() {
+                        d.moved = true;
+                    }
+                }
+            } else if let Some(drag) = t.edit_drag.clone() {
+                let scale = frame.scale.max(0.01) as f64;
+                let dist = (gg.0 - drag.start_pointer.0).hypot(gg.1 - drag.start_pointer.1);
+                if drag.moved || dist > 3.0 * scale {
+                    let d = (gg.0 - drag.start_pointer.0, gg.1 - drag.start_pointer.1);
+                    if let Some(edit) = t.text_edit.as_mut() {
+                        edit.anchor = (drag.start_anchor.0 + d.0, drag.start_anchor.1 + d.1);
+                    }
+                    if let Some(dr) = t.edit_drag.as_mut() {
+                        dr.moved = true;
+                    }
+                }
+            } else if t.text_box_drag.is_some() {
                 apply_text_box_drag(t, &tiles, gg);
             } else if let Some(draft) = t.draft.as_mut() {
                 draft.end = gg;
@@ -1406,7 +1543,56 @@ fn handle_mouse_up(shared: &Rc<Shared>, idx: usize, pos: gpui::Point<gpui::Pixel
                 clamp_rect(rect, bounds)
             });
             let t = &mut session.toolbar;
-            if let Some(drag) = t.text_box_drag.take() {
+            if let Some(drag) = t.text_rotate_drag.take() {
+                if !drag.moved {
+                    let rotation = drag.start_rotation + 90.0;
+                    if let Some(idx) = drag.idx {
+                        t.rotate_text_annotation(idx, rotation, &tiles);
+                    } else {
+                        t.rotate_text_edit(rotation);
+                    }
+                }
+                if let (Some(idx), Some(before)) = (drag.idx, drag.before) {
+                    t.commit_text_resize_history(idx, before);
+                }
+                changed = true;
+            } else if let Some(drag) = t.edit_drag.take() {
+                if !drag.moved {
+                    let ToolbarState {
+                        text_edit, engine, ..
+                    } = t;
+                    let click_local = {
+                        let Some(edit) = text_edit.as_ref() else {
+                            return;
+                        };
+                        let (bw, bh) = edit.text_size(engine);
+                        let r = edit.rotation.to_radians();
+                        let (s, c) = (r.sin(), r.cos());
+                        let cx = bw as f64 / 2.0;
+                        let cy = bh as f64 / 2.0;
+                        let dx = drag.local.0 as f64 - cx;
+                        let dy = drag.local.1 as f64 - cy;
+                        let mut ux = dx * c + dy * s;
+                        let mut uy = -dx * s + dy * c;
+                        if edit.flip_h {
+                            ux = -ux;
+                        }
+                        if edit.flip_v {
+                            uy = -uy;
+                        }
+                        (cx + ux, cy + uy)
+                    };
+                    if let Some(edit) = text_edit.as_mut() {
+                        edit.place_cursor_from_point(
+                            engine,
+                            click_local.0 as f32,
+                            click_local.1 as f32,
+                            drag.extend,
+                        );
+                    }
+                }
+                changed = true;
+            } else if let Some(drag) = t.text_box_drag.take() {
                 if let (Some(idx), Some(before)) = (drag.idx, drag.before) {
                     t.commit_text_resize_history(idx, before);
                 }
@@ -2216,31 +2402,9 @@ fn paint_canvas(bounds: Bounds<gpui::Pixels>, shared: &Shared, idx: usize, windo
         if let Some(draft) = &session.toolbar.draft {
             paint_draft_preview(window, origin, frame, draft);
         }
-        // 文字控制框：编辑中的文字或已选中的文字标注
-        if let Some(edit) = &session.toolbar.text_edit {
-            let mut eng = annotate::TextEngine::new();
-            let (w, h) = edit.text_size(&mut eng);
-            let lx = (edit.anchor.0 - frame.x as f64) as f32 / scale;
-            let ly = (edit.anchor.1 - frame.y as f64) as f32 / scale;
-            toolbar::paint_text_resize_box(window, origin, lx, ly, w, h);
-        } else if let Some(idx) = session.toolbar.selected {
-            if let Some(item) = session.toolbar.annotations.get(idx) {
-                let a = &item.annotation;
-                if a.tool == annotate::Tool::Text {
-                    let mut eng = annotate::TextEngine::new();
-                    let (bx, by, bw, bh) = a.bounds(&mut eng);
-                    let lx = (bx - frame.x as f64) as f32 / scale;
-                    let ly = (by - frame.y as f64) as f32 / scale;
-                    toolbar::paint_text_resize_box(
-                        window,
-                        origin,
-                        lx,
-                        ly,
-                        bw as f32 / scale,
-                        bh as f32 / scale,
-                    );
-                }
-            }
+        // 文字控制框：编辑中的文字或已选中的文字标注（支持旋转）
+        if let Some(tf) = active_text_frame_immutable(session, frame) {
+            toolbar::paint_text_frame(window, origin, &tf);
         }
     }
 
@@ -2317,9 +2481,6 @@ struct TextOverlay {
     image: Arc<RenderImage>,
     w: f32,
     h: f32,
-    caret: (f32, f32, f32, f32),
-    caret_color: [u8; 3],
-    caret_opacity: f32,
 }
 
 fn text_edit_overlay(shared: &Shared, idx: usize) -> Option<TextOverlay> {
@@ -2327,18 +2488,26 @@ fn text_edit_overlay(shared: &Shared, idx: usize) -> Option<TextOverlay> {
     let session = guard.as_mut()?;
     let frame = session.monitors.get(idx)?.frame.clone();
     let scale = frame.scale.max(0.01) as f32;
-    let (lx, ly, style, cursor, text) = {
+    let (lx, ly, style, text, rotation, flip_h, flip_v) = {
         let edit = session.toolbar.text_edit.as_ref()?;
         let lx = (edit.anchor.0 - frame.x as f64) as f32 / scale;
         let ly = (edit.anchor.1 - frame.y as f64) as f32 / scale;
         let logical_w = frame.width as f32 / scale;
         let logical_h = frame.height as f32 / scale;
-        if lx < 0.0 || ly < 0.0 || lx > logical_w || ly > logical_h {
+        if lx < -logical_w || ly < -logical_h || lx > logical_w * 2.0 || ly > logical_h * 2.0 {
             return None;
         }
-        (lx, ly, edit.style, edit.cursor, edit.text.clone())
+        (
+            lx,
+            ly,
+            edit.style,
+            edit.text.clone(),
+            edit.rotation,
+            edit.flip_h,
+            edit.flip_v,
+        )
     };
-    // 预览直接用与合图相同的栅格化路径（物理字号），保证编辑中与提交后排版一致
+    // 预览直接用与合图相同的栅格化路径（物理字号），再应用旋转与镜像
     let physical_fs = style.font_size * scale;
     let (tw, th, pixels) = session.toolbar.engine.rasterize(
         &text,
@@ -2349,6 +2518,8 @@ fn text_edit_overlay(shared: &Shared, idx: usize) -> Option<TextOverlay> {
         style.color,
         style.opacity,
     );
+    let (pixels, tw, th, dx, dy) =
+        annotate::transform_text_bitmap(&pixels, tw, th, rotation, flip_h, flip_v);
     let image = annotate::Layer {
         x: 0.0,
         y: 0.0,
@@ -2357,22 +2528,75 @@ fn text_edit_overlay(shared: &Shared, idx: usize) -> Option<TextOverlay> {
         pixels,
     }
     .to_image();
-    let caret = session
-        .toolbar
-        .text_edit
-        .as_ref()
-        .map(|e| e.caret_rect_at(&mut session.toolbar.engine, cursor))
-        .unwrap_or((0.0, 0.0, 2.0, style.font_size * 1.25));
     Some(TextOverlay {
-        lx,
-        ly,
+        lx: lx + dx as f32 / scale,
+        ly: ly + dy as f32 / scale,
         image,
         w: tw as f32 / scale,
         h: th as f32 / scale,
-        caret,
-        caret_color: style.color,
-        caret_opacity: style.opacity,
     })
+}
+
+fn text_frame_ui(shared: &Shared, idx: usize) -> Option<text_edit::TextBoxFrame> {
+    let guard = shared.session.borrow();
+    let session = guard.as_ref()?;
+    let monitor = session.monitors.get(idx)?;
+    active_text_frame_immutable(session, &monitor.frame)
+}
+
+fn paint_text_caret(
+    bounds: Bounds<gpui::Pixels>,
+    shared: &Shared,
+    idx: usize,
+    window: &mut Window,
+) {
+    let guard = shared.session.borrow();
+    let Some(session) = guard.as_ref() else {
+        return;
+    };
+    let Some(edit) = session.toolbar.text_edit.as_ref() else {
+        return;
+    };
+    let Some(monitor) = session.monitors.get(idx) else {
+        return;
+    };
+    let frame = &monitor.frame;
+    let scale = frame.scale.max(0.01) as f32;
+    let mut eng = annotate::TextEngine::new();
+    let (cx, cy, _, ch) = edit.caret_rect_at(&mut eng, edit.cursor);
+    let (bw, bh) = edit.text_size(&mut eng);
+    let lx = (edit.anchor.0 - frame.x as f64) as f32 / scale;
+    let ly = (edit.anchor.1 - frame.y as f64) as f32 / scale;
+    let size = (bw as f64, bh as f64);
+    let p0 = text_edit::transform_text_local(
+        (cx as f64, cy as f64 + 1.0),
+        size,
+        edit.rotation,
+        edit.flip_h,
+        edit.flip_v,
+    );
+    let p1 = text_edit::transform_text_local(
+        (cx as f64, cy as f64 + ch as f64 - 1.0),
+        size,
+        edit.rotation,
+        edit.flip_h,
+        edit.flip_v,
+    );
+    let a = point(
+        bounds.origin.x + px(lx + p0.0 as f32),
+        bounds.origin.y + px(ly + p0.1 as f32),
+    );
+    let b = point(
+        bounds.origin.x + px(lx + p1.0 as f32),
+        bounds.origin.y + px(ly + p1.1 as f32),
+    );
+    let mut pb = PathBuilder::stroke(px(1.5));
+    pb.move_to(a);
+    pb.line_to(b);
+    let color = rgba_color(edit.style.color, edit.style.opacity.clamp(0.05, 1.0));
+    if let Ok(path) = pb.build() {
+        window.paint_path(path, color);
+    }
 }
 
 fn toast_text(shared: &Shared) -> Option<String> {
@@ -2422,6 +2646,7 @@ impl Render for MonitorView {
 
         let snap = snapshot_for(&shared, idx);
         let ui = toolbar_ui(&shared, idx);
+        let text_frame = text_frame_ui(&shared, idx);
 
         let shared_paint = shared.clone();
         let shared_input = shared.clone();
@@ -2670,15 +2895,6 @@ impl Render for MonitorView {
                 }
             }
             if let Some(ov) = ui.text_edit {
-                let text_color = rgba_color(ov.caret_color, ov.caret_opacity.clamp(0.05, 1.0));
-                let (cx, cy, _, ch) = ov.caret;
-                let caret = div()
-                    .absolute()
-                    .left(px(cx))
-                    .top(px(cy + 1.0))
-                    .w(px(1.5))
-                    .h(px((ch - 2.0).max(2.0)))
-                    .bg(text_color);
                 root = root.child(
                     div()
                         .absolute()
@@ -2691,8 +2907,7 @@ impl Render for MonitorView {
                                 .top(px(0.0))
                                 .w(px(ov.w))
                                 .h(px(ov.h)),
-                        )
-                        .child(caret),
+                        ),
                 );
             }
             if let Some(toast) = ui.toast {
@@ -2710,6 +2925,49 @@ impl Render for MonitorView {
                 );
             }
         }
+        if let Some(tf) = &text_frame {
+            let mk = |p: (f64, f64), sym: &str, round: bool| -> gpui::AnyElement {
+                let mut el = div()
+                    .absolute()
+                    .left(px(p.0 as f32 - 10.0))
+                    .top(px(p.1 as f32 - 10.0))
+                    .w(px(20.0))
+                    .h(px(20.0))
+                    .bg(rgb(0xFFFFFF))
+                    .border_1()
+                    .border_color(rgb(0x007AFF))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(11.0))
+                    .text_color(rgb(0x007AFF))
+                    .child(sym.to_string());
+                if round {
+                    el = el.rounded(px(10.0));
+                } else {
+                    el = el.rounded(px(5.0));
+                }
+                el.into_any_element()
+            };
+            root = root
+                .child(mk(tf.knob, "↻", true))
+                .child(mk(tf.flip_h_pos, "⇋", false))
+                .child(mk(tf.flip_v_pos, "⇅", false));
+        }
+        // 光标画在文字预览之上，支持旋转后的斜向绘制
+        let shared_caret = shared.clone();
+        root = root.child(
+            canvas(
+                move |bounds, _window, _cx| bounds,
+                move |bounds, _prepaint, window, _cx| {
+                    paint_text_caret(bounds, &shared_caret, idx, window);
+                },
+            )
+            .absolute()
+            .left(px(0.0))
+            .top(px(0.0))
+            .size_full(),
+        );
         let _ = &mut **cx;
         root
     }
@@ -2810,10 +3068,21 @@ impl EntityInputHandler for MonitorView {
         let lx = (edit.anchor.0 - frame_x) as f32 / scale;
         let ly = (edit.anchor.1 - frame_y) as f32 / scale;
         let rect = edit.range_rect(&mut session.toolbar.engine, range_utf16);
+        let (bw, bh) = edit.text_size(&mut session.toolbar.engine);
+        let center = text_edit::transform_text_local(
+            (
+                rect.0 as f64 + rect.2 as f64 / 2.0,
+                rect.1 as f64 + rect.3 as f64 / 2.0,
+            ),
+            (bw as f64, bh as f64),
+            edit.rotation,
+            edit.flip_h,
+            edit.flip_v,
+        );
         Some(Bounds {
             origin: point(
-                element_bounds.origin.x + px(lx + rect.0),
-                element_bounds.origin.y + px(ly + rect.1),
+                element_bounds.origin.x + px(lx + center.0 as f32 - rect.2 / 2.0),
+                element_bounds.origin.y + px(ly + center.1 as f32 - rect.3 / 2.0),
             ),
             size: size(px(rect.2), px(rect.3)),
         })
@@ -2840,7 +3109,26 @@ impl EntityInputHandler for MonitorView {
         let ly = (edit.anchor.1 - frame_y) as f32 / scale;
         let rx = point.x.as_f32() - lx;
         let ry = point.y.as_f32() - ly;
-        Some(edit.point_to_utf16(&mut session.toolbar.engine, rx, ry))
+        let (bw, bh) = edit.text_size(&mut session.toolbar.engine);
+        let r = edit.rotation.to_radians();
+        let (sn, cs) = (r.sin(), r.cos());
+        let cx = bw as f64 / 2.0;
+        let cy = bh as f64 / 2.0;
+        let dx = rx as f64 - cx;
+        let dy = ry as f64 - cy;
+        let mut ux = dx * cs + dy * sn;
+        let mut uy = -dx * sn + dy * cs;
+        if edit.flip_h {
+            ux = -ux;
+        }
+        if edit.flip_v {
+            uy = -uy;
+        }
+        Some(edit.point_to_utf16(
+            &mut session.toolbar.engine,
+            (cx + ux) as f32,
+            (cy + uy) as f32,
+        ))
     }
 
     fn set_selected_text_range(

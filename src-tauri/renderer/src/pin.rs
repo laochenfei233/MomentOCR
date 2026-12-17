@@ -114,6 +114,8 @@ struct PinState {
     draft: Option<Annotation>,
     text_edit: Option<crate::toolbar::TextEdit>,
     text_box_drag: Option<TextBoxDrag>,
+    text_rotate_drag: Option<crate::toolbar::TextRotateDrag>,
+    edit_drag: Option<crate::toolbar::TextEditDrag>,
     menu: Option<(f32, f32)>,
     toast: Option<(String, u64)>,
     hidden: bool,
@@ -303,7 +305,20 @@ impl PinState {
     }
 
     fn begin_text_edit(&mut self, anchor: (f64, f64), factor: f32) {
+        self.text_box_drag = None;
+        self.text_rotate_drag = None;
+        self.edit_drag = None;
         self.text_edit = Some(crate::toolbar::TextEdit::new(anchor, factor, self.style, None));
+    }
+
+    fn toggle_edit_flip(&mut self, horizontal: bool) {
+        if let Some(edit) = self.text_edit.as_mut() {
+            if horizontal {
+                edit.flip_h = !edit.flip_h;
+            } else {
+                edit.flip_v = !edit.flip_v;
+            }
+        }
     }
 
     fn begin_text_reedit(&mut self, idx: usize, factor: f32) -> bool {
@@ -323,13 +338,20 @@ impl PinState {
         logical.font_family = a.font_family;
         logical.bold = a.bold;
         logical.italic = a.italic;
-        self.text_edit = Some(crate::toolbar::TextEdit::from_existing(
+        self.text_box_drag = None;
+        self.text_rotate_drag = None;
+        self.edit_drag = None;
+        let mut te = crate::toolbar::TextEdit::from_existing(
             a.start,
             factor,
             logical,
             Some(idx),
             a.text.clone(),
-        ));
+        );
+        te.rotation = a.rotation;
+        te.flip_h = a.flip_h;
+        te.flip_v = a.flip_v;
+        self.text_edit = Some(te);
         true
     }
 
@@ -370,6 +392,8 @@ impl PinState {
 
     fn finish_text_edit(&mut self) {
         self.text_box_drag = None;
+        self.text_rotate_drag = None;
+        self.edit_drag = None;
         let Some(edit) = self.text_edit.take() else {
             return;
         };
@@ -387,6 +411,9 @@ impl PinState {
         let mut a = Annotation::new(Tool::Text, edit.anchor, &physical);
         a.text = text;
         a.end = edit.anchor;
+        a.rotation = edit.rotation.rem_euclid(360.0);
+        a.flip_h = edit.flip_h;
+        a.flip_v = edit.flip_v;
         match existing {
             Some(idx) => self.replace_annotation(idx, a),
             None => self.add_annotation(a),
@@ -1038,14 +1065,8 @@ fn paint_pin_canvas(bounds: Bounds<gpui::Pixels>, shared: &Rc<RefCell<PinState>>
     if let Some(draft) = &st.draft {
         paint_pin_draft(window, bounds, &st, draft);
     }
-    if let Some(edit) = &st.text_edit {
-        let mut eng = TextEngine::new();
-        let (w, h) = edit.text_size(&mut eng);
-        let base_w = st.base_w.max(1) as f32;
-        let base_h = st.base_h.max(1) as f32;
-        let x = edit.anchor.0 as f32 / base_w * win_w;
-        let y = edit.anchor.1 as f32 / base_h * win_h;
-        crate::toolbar::paint_text_resize_box(window, bounds.origin, x, y, w, h);
+    if let Some(tf) = pin_edit_frame(&st, win_w, win_h) {
+        crate::toolbar::paint_text_frame(window, bounds.origin, &tf);
     }
 }
 
@@ -1132,11 +1153,11 @@ impl Render for PinView {
             }
         }
         if let Some(edit) = &st.text_edit {
-            let (win_w, win_h) = win_size(window);
+            let (rwin_w, rwin_h) = win_size(window);
             let base_w = st.base_w.max(1) as f32;
             let base_h = st.base_h.max(1) as f32;
-            let x = edit.anchor.0 as f32 / base_w * win_w;
-            let y = edit.anchor.1 as f32 / base_h * win_h;
+            let x = edit.anchor.0 as f32 / base_w * rwin_w;
+            let y = edit.anchor.1 as f32 / base_h * rwin_h;
             let mut text_engine = TextEngine::new();
             let style = edit.style;
             let factor = edit.scale.max(0.01);
@@ -1149,6 +1170,14 @@ impl Render for PinView {
                 style.color,
                 style.opacity,
             );
+            let (pixels, tw, th, dx, dy) = annotate::transform_text_bitmap(
+                &pixels,
+                tw,
+                th,
+                edit.rotation,
+                edit.flip_h,
+                edit.flip_v,
+            );
             let image = Layer {
                 x: 0.0,
                 y: 0.0,
@@ -1157,22 +1186,13 @@ impl Render for PinView {
                 pixels,
             }
             .to_image();
-            let caret = edit.caret_rect_at(&mut text_engine, edit.cursor);
             let w_logical = tw as f32 / factor;
             let h_logical = th as f32 / factor;
-            let alpha = (style.opacity.clamp(0.05, 1.0) * 255.0).round() as u32;
-            let text_color = rgba(
-                ((style.color[0] as u32) << 24)
-                    | ((style.color[1] as u32) << 16)
-                    | ((style.color[2] as u32) << 8)
-                    | alpha,
-            );
-            let (cx, cy, _, ch) = caret;
             root = root.child(
                 div()
                     .absolute()
-                    .left(px(x))
-                    .top(px(y))
+                    .left(px(x + dx as f32 / factor))
+                    .top(px(y + dy as f32 / factor))
                     .child(
                         gpui::img(image)
                             .absolute()
@@ -1180,15 +1200,6 @@ impl Render for PinView {
                             .top(px(0.0))
                             .w(px(w_logical))
                             .h(px(h_logical)),
-                    )
-                    .child(
-                        div()
-                            .absolute()
-                            .left(px(cx))
-                            .top(px(cy + 1.0))
-                            .w(px(1.5))
-                            .h(px((ch - 2.0).max(2.0)))
-                            .bg(text_color),
                     ),
             );
         }
@@ -1312,7 +1323,50 @@ impl Render for PinView {
                     .rounded_sm(),
             );
         }
+        let (frame_win_w, frame_win_h) = win_size(window);
+        if let Some(tf) = pin_edit_frame(&st, frame_win_w, frame_win_h) {
+            let mk = |p: (f64, f64), sym: &str, round: bool| -> gpui::AnyElement {
+                let mut el = div()
+                    .absolute()
+                    .left(px(p.0 as f32 - 10.0))
+                    .top(px(p.1 as f32 - 10.0))
+                    .w(px(20.0))
+                    .h(px(20.0))
+                    .bg(rgb(0xFFFFFF))
+                    .border_1()
+                    .border_color(rgb(0x007AFF))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(11.0))
+                    .text_color(rgb(0x007AFF))
+                    .child(sym.to_string());
+                if round {
+                    el = el.rounded(px(10.0));
+                } else {
+                    el = el.rounded(px(5.0));
+                }
+                el.into_any_element()
+            };
+            root = root
+                .child(mk(tf.knob, "↻", true))
+                .child(mk(tf.flip_h_pos, "⇋", false))
+                .child(mk(tf.flip_v_pos, "⇅", false));
+        }
         drop(st);
+        let shared_caret = self.shared.clone();
+        root = root.child(
+            canvas(
+                move |bounds, _window, _cx| bounds,
+                move |bounds, _prepaint, window, _cx| {
+                    paint_pin_caret(bounds, &shared_caret, window);
+                },
+            )
+            .absolute()
+            .left(px(0.0))
+            .top(px(0.0))
+            .size_full(),
+        );
         let _ = &mut **cx;
         root
     }
@@ -1505,36 +1559,145 @@ fn win_size(window: &Window) -> (f32, f32) {
     (sz.width.as_f32().max(1.0), sz.height.as_f32().max(1.0))
 }
 
-fn try_start_pin_text_box(st: &mut PinState, pos: (f32, f32), win_w: f32, win_h: f32) -> bool {
-    let Some(edit) = st.text_edit.as_ref() else {
-        return false;
-    };
-    let factor = edit.scale.max(0.01) as f32;
+fn pin_edit_frame(st: &PinState, win_w: f32, win_h: f32) -> Option<crate::text_edit::TextBoxFrame> {
+    let edit = st.text_edit.as_ref()?;
     let base_w = st.base_w.max(1) as f32;
     let base_h = st.base_h.max(1) as f32;
     let x = edit.anchor.0 as f32 / base_w * win_w;
     let y = edit.anchor.1 as f32 / base_h * win_h;
     let mut eng = TextEngine::new();
     let (w, h) = edit.text_size(&mut eng);
-    let Some(corner) = crate::text_edit::text_handle_hit((x, y, w, h), pos) else {
+    Some(crate::text_edit::TextBoxFrame::new(
+        (x as f64, y as f64),
+        (w as f64, h as f64),
+        edit.rotation,
+    ))
+}
+
+fn try_pin_text_box_mouse_down(
+    st: &mut PinState,
+    pos: (f32, f32),
+    win_w: f32,
+    win_h: f32,
+    extend: bool,
+) -> bool {
+    let Some(tf) = pin_edit_frame(st, win_w, win_h) else {
         return false;
     };
-    let size_phys = (w as f64 * factor as f64, h as f64 * factor as f64);
-    let fixed = crate::text_edit::text_box_fixed_corner(edit.anchor, size_phys, corner);
-    let diag = size_phys.0.hypot(size_phys.1).max(1.0);
-    let font = edit.style.font_size;
-    st.text_box_drag = Some(TextBoxDrag {
-        idx: None,
-        corner,
-        fixed,
-        start_diag: diag,
-        start_font: font,
-        min_font: 6.0,
-        max_font: 400.0,
-        edit_scale: factor,
-        before: None,
-    });
-    true
+    let factor = st.base_w.max(1) as f32 / win_w;
+    if let Some(hit) = tf.hit(pos) {
+        match hit {
+            crate::text_edit::TextBoxHit::Rotate => {
+                let start_angle =
+                    (pos.1 as f64 - tf.center.1).atan2(pos.0 as f64 - tf.center.0);
+                let rotation = st.text_edit.as_ref().map(|e| e.rotation).unwrap_or(0.0);
+                st.text_rotate_drag = Some(crate::toolbar::TextRotateDrag {
+                    idx: None,
+                    center: tf.center,
+                    start_angle,
+                    start_rotation: rotation,
+                    start_pointer: (pos.0 as f64, pos.1 as f64),
+                    moved: false,
+                    before: None,
+                });
+                return true;
+            }
+            crate::text_edit::TextBoxHit::FlipH | crate::text_edit::TextBoxHit::FlipV => {
+                st.toggle_edit_flip(matches!(hit, crate::text_edit::TextBoxHit::FlipH));
+                return true;
+            }
+            crate::text_edit::TextBoxHit::Corner(corner) => {
+                let size_phys = (tf.width * factor as f64, tf.height * factor as f64);
+                let (anchor, font, rotation) = {
+                    let Some(edit) = st.text_edit.as_ref() else {
+                        return false;
+                    };
+                    (edit.anchor, edit.style.font_size, edit.rotation)
+                };
+                let fixed =
+                    crate::text_edit::text_box_corner_world(anchor, size_phys, corner, rotation);
+                let diag = size_phys.0.hypot(size_phys.1).max(1.0);
+                st.text_box_drag = Some(TextBoxDrag {
+                    idx: None,
+                    corner,
+                    fixed,
+                    start_diag: diag,
+                    start_font: font,
+                    min_font: 6.0,
+                    max_font: 400.0,
+                    edit_scale: factor,
+                    before: None,
+                });
+                return true;
+            }
+        }
+    }
+    if tf.contains(pos) {
+        if let Some(edit) = st.text_edit.as_ref() {
+            let lx = tf.center.0 - tf.width / 2.0;
+            let ly = tf.center.1 - tf.height / 2.0;
+            st.edit_drag = Some(crate::toolbar::TextEditDrag {
+                start_pointer: (pos.0 as f64, pos.1 as f64),
+                start_anchor: edit.anchor,
+                local: (pos.0 - lx as f32, pos.1 - ly as f32),
+                extend,
+                moved: false,
+            });
+            return true;
+        }
+    }
+    false
+}
+
+fn paint_pin_caret(bounds: Bounds<gpui::Pixels>, shared: &Rc<RefCell<PinState>>, window: &mut Window) {
+    use gpui::PathBuilder;
+    let st = shared.borrow();
+    let Some(edit) = st.text_edit.as_ref() else {
+        return;
+    };
+    let mut eng = TextEngine::new();
+    let (cx, cy, _, ch) = edit.caret_rect_at(&mut eng, edit.cursor);
+    let (bw, bh) = edit.text_size(&mut eng);
+    let win_w = bounds.size.width.as_f32().max(1.0);
+    let win_h = bounds.size.height.as_f32().max(1.0);
+    let x = edit.anchor.0 as f32 / st.base_w.max(1) as f32 * win_w;
+    let y = edit.anchor.1 as f32 / st.base_h.max(1) as f32 * win_h;
+    let size = (bw as f64, bh as f64);
+    let p0 = crate::text_edit::transform_text_local(
+        (cx as f64, cy as f64 + 1.0),
+        size,
+        edit.rotation,
+        edit.flip_h,
+        edit.flip_v,
+    );
+    let p1 = crate::text_edit::transform_text_local(
+        (cx as f64, cy as f64 + ch as f64 - 1.0),
+        size,
+        edit.rotation,
+        edit.flip_h,
+        edit.flip_v,
+    );
+    let a = point(
+        bounds.origin.x + px(x + p0.0 as f32),
+        bounds.origin.y + px(y + p0.1 as f32),
+    );
+    let b = point(
+        bounds.origin.x + px(x + p1.0 as f32),
+        bounds.origin.y + px(y + p1.1 as f32),
+    );
+    let mut pb = PathBuilder::stroke(px(1.5));
+    pb.move_to(a);
+    pb.line_to(b);
+    let alpha = (edit.style.opacity.clamp(0.05, 1.0) * 255.0).round() as u32;
+    let color = rgba(
+        ((edit.style.color[0] as u32) << 24)
+            | ((edit.style.color[1] as u32) << 16)
+            | ((edit.style.color[2] as u32) << 8)
+            | alpha,
+    );
+    if let Ok(path) = pb.build() {
+        window.paint_path(path, color);
+    }
 }
 
 fn handle_pin_mouse_down(
@@ -1577,34 +1740,16 @@ fn handle_pin_mouse_down(
             });
             if let Some(b) = hit {
                 action = Some(b.btn);
-            } else if try_start_pin_text_box(&mut st, pos, win_w, win_h) {
-                // 拖拽文字控制框角点
+            } else if try_pin_text_box_mouse_down(
+                &mut st,
+                pos,
+                win_w,
+                win_h,
+                event.modifiers.shift,
+            ) {
+                // 已开始文字控制框操作（旋转/翻转/缩放/编辑中拖动或待定光标）
             } else if st.text_edit.is_some() {
-                let base_w = st.base_w as f32;
-                let base_h = st.base_h as f32;
-                let mut placed = false;
-                {
-                    let PinState { text_edit, engine, .. } = &mut *st;
-                    if let Some(edit) = text_edit.as_mut() {
-                        let lx = edit.anchor.0 as f32 / base_w * win_w;
-                        let ly = edit.anchor.1 as f32 / base_h * win_h;
-                        let rx = pos.0 - lx;
-                        let ry = pos.1 - ly;
-                        let (tw, th) = edit.text_size(engine);
-                        if rx >= -4.0 && ry >= -2.0 && rx <= tw + 4.0 && ry <= th + 2.0 {
-                            edit.place_cursor_from_point(
-                                engine,
-                                rx,
-                                ry,
-                                event.modifiers.shift,
-                            );
-                            placed = true;
-                        }
-                    }
-                }
-                if !placed {
-                    st.finish_text_edit();
-                }
+                st.finish_text_edit();
             } else {
                 let c = st.content_pixel(pos, (win_w, win_h));
                 if let Some(tool) = st.active_tool {
@@ -1682,7 +1827,38 @@ fn handle_pin_mouse_move(
     let new_size = {
         let mut st = shared.borrow_mut();
         let c = st.content_pixel(pos, (win_w, win_h));
-        if st.text_box_drag.is_some() {
+        let factor_move = st.base_w.max(1) as f64 / win_w as f64;
+        if let Some(drag) = st.text_rotate_drag.clone() {
+            let p = (pos.0 as f64, pos.1 as f64);
+            let moved = drag.moved
+                || (p.0 - drag.start_pointer.0).hypot(p.1 - drag.start_pointer.1) > 3.0;
+            if moved {
+                let angle = (p.1 - drag.center.1).atan2(p.0 - drag.center.0);
+                let rotation = drag.start_rotation + (angle - drag.start_angle).to_degrees();
+                if let Some(edit) = st.text_edit.as_mut() {
+                    edit.rotation = rotation.rem_euclid(360.0);
+                }
+                if let Some(d) = st.text_rotate_drag.as_mut() {
+                    d.moved = true;
+                }
+            }
+            None
+        } else if let Some(drag) = st.edit_drag.clone() {
+            let p = (pos.0 as f64, pos.1 as f64);
+            let moved = drag.moved
+                || (p.0 - drag.start_pointer.0).hypot(p.1 - drag.start_pointer.1) > 3.0;
+            if moved {
+                let dx = (p.0 - drag.start_pointer.0) * factor_move;
+                let dy = (p.1 - drag.start_pointer.1) * factor_move;
+                if let Some(edit) = st.text_edit.as_mut() {
+                    edit.anchor = (drag.start_anchor.0 + dx, drag.start_anchor.1 + dy);
+                }
+                if let Some(d) = st.edit_drag.as_mut() {
+                    d.moved = true;
+                }
+            }
+            None
+        } else if st.text_box_drag.is_some() {
             let base_w = st.base_w.max(1) as f64;
             let base_h = st.base_h.max(1) as f64;
             let pb = (
@@ -1696,14 +1872,19 @@ fn handle_pin_mouse_move(
                 text_edit, engine, ..
             } = &mut *st;
             if let Some(edit) = text_edit.as_mut() {
+                let rotation = edit.rotation;
                 let (lw, lh) = edit.measure_with_font(engine, font);
                 let size_phys = (
                     lw as f64 * drag.edit_scale as f64,
                     lh as f64 * drag.edit_scale as f64,
                 );
                 edit.style.font_size = font;
-                edit.anchor =
-                    crate::text_edit::text_box_anchor_from_fixed(drag.fixed, size_phys, drag.corner);
+                edit.anchor = crate::text_edit::text_box_resize_anchor(
+                    drag.fixed,
+                    drag.corner,
+                    size_phys,
+                    rotation,
+                );
             }
             None
         } else if let Some(draft) = st.draft.as_mut() {
@@ -1740,6 +1921,49 @@ fn handle_pin_mouse_up(
     {
         let mut st = shared.borrow_mut();
         if st.resizing.take().is_some() {}
+        if let Some(drag) = st.text_rotate_drag.take() {
+            if !drag.moved {
+                if let Some(edit) = st.text_edit.as_mut() {
+                    edit.rotation = (drag.start_rotation + 90.0).rem_euclid(360.0);
+                }
+            }
+        }
+        if let Some(drag) = st.edit_drag.take() {
+            if !drag.moved {
+                let PinState {
+                    text_edit, engine, ..
+                } = &mut *st;
+                let click_local = {
+                    let Some(edit) = text_edit.as_ref() else {
+                        return;
+                    };
+                    let (bw, bh) = edit.text_size(engine);
+                    let r = edit.rotation.to_radians();
+                    let (sn, cs) = (r.sin(), r.cos());
+                    let cx = bw as f64 / 2.0;
+                    let cy = bh as f64 / 2.0;
+                    let dx = drag.local.0 as f64 - cx;
+                    let dy = drag.local.1 as f64 - cy;
+                    let mut ux = dx * cs + dy * sn;
+                    let mut uy = -dx * sn + dy * cs;
+                    if edit.flip_h {
+                        ux = -ux;
+                    }
+                    if edit.flip_v {
+                        uy = -uy;
+                    }
+                    (cx + ux, cy + uy)
+                };
+                if let Some(edit) = text_edit.as_mut() {
+                    edit.place_cursor_from_point(
+                        engine,
+                        click_local.0 as f32,
+                        click_local.1 as f32,
+                        drag.extend,
+                    );
+                }
+            }
+        }
         st.text_box_drag = None;
         if let Some(mut draft) = st.draft.take() {
             let commit = if matches!(draft.tool, Tool::Pen | Tool::Highlighter) {
@@ -1797,7 +2021,12 @@ fn handle_pin_key(shared: &Rc<RefCell<PinState>>, event: &KeyDownEvent, window: 
             };
             match outcome {
                 crate::text_edit::KeyOutcome::Commit => st.finish_text_edit(),
-                crate::text_edit::KeyOutcome::Cancel => st.text_edit = None,
+                crate::text_edit::KeyOutcome::Cancel => {
+                    st.text_edit = None;
+                    st.text_box_drag = None;
+                    st.text_rotate_drag = None;
+                    st.edit_drag = None;
+                }
                 crate::text_edit::KeyOutcome::Copy(s) => {
                     cx.write_to_clipboard(ClipboardItem::new_string(s));
                 }
@@ -1968,10 +2197,21 @@ impl EntityInputHandler for PinView {
         let (lx, ly) = Self::edit_origin(&st, edit, win_w, win_h);
         let mut engine = TextEngine::new();
         let rect = edit.range_rect(&mut engine, range_utf16);
+        let (bw, bh) = edit.text_size(&mut engine);
+        let center = crate::text_edit::transform_text_local(
+            (
+                rect.0 as f64 + rect.2 as f64 / 2.0,
+                rect.1 as f64 + rect.3 as f64 / 2.0,
+            ),
+            (bw as f64, bh as f64),
+            edit.rotation,
+            edit.flip_h,
+            edit.flip_v,
+        );
         Some(Bounds {
             origin: point(
-                element_bounds.origin.x + px(lx + rect.0),
-                element_bounds.origin.y + px(ly + rect.1),
+                element_bounds.origin.x + px(lx + center.0 as f32 - rect.2 / 2.0),
+                element_bounds.origin.y + px(ly + center.1 as f32 - rect.3 / 2.0),
             ),
             size: size(px(rect.2), px(rect.3)),
         })
@@ -1988,10 +2228,27 @@ impl EntityInputHandler for PinView {
         let edit = st.text_edit.as_ref()?;
         let (lx, ly) = Self::edit_origin(&st, edit, win_w, win_h);
         let mut engine = TextEngine::new();
+        let rx = point.x.as_f32() - lx;
+        let ry = point.y.as_f32() - ly;
+        let (bw, bh) = edit.text_size(&mut engine);
+        let r = edit.rotation.to_radians();
+        let (sn, cs) = (r.sin(), r.cos());
+        let cx = bw as f64 / 2.0;
+        let cy = bh as f64 / 2.0;
+        let dx = rx as f64 - cx;
+        let dy = ry as f64 - cy;
+        let mut ux = dx * cs + dy * sn;
+        let mut uy = -dx * sn + dy * cs;
+        if edit.flip_h {
+            ux = -ux;
+        }
+        if edit.flip_v {
+            uy = -uy;
+        }
         Some(edit.point_to_utf16(
             &mut engine,
-            point.x.as_f32() - lx,
-            point.y.as_f32() - ly,
+            (cx + ux) as f32,
+            (cy + uy) as f32,
         ))
     }
 
@@ -2080,6 +2337,8 @@ pub fn run(args: Vec<String>) {
         draft: None,
         text_edit: None,
         text_box_drag: None,
+        text_rotate_drag: None,
+        edit_drag: None,
         menu: None,
         toast: None,
         hidden: false,
@@ -2248,6 +2507,8 @@ mod tests {
             draft: None,
             text_edit: None,
             text_box_drag: None,
+            text_rotate_drag: None,
+            edit_drag: None,
             menu: None,
             toast: None,
             hidden: false,

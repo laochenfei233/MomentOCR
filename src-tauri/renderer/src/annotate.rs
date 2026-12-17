@@ -122,6 +122,11 @@ pub struct Annotation {
     pub font_family: FontFamily,
     pub bold: bool,
     pub italic: bool,
+    /// 文字标注旋转角度（度，顺时针为正），绕文本框中心旋转
+    pub rotation: f64,
+    /// 文字标注水平/垂直镜像（在文本框局部坐标系内翻转）
+    pub flip_h: bool,
+    pub flip_v: bool,
 }
 
 impl Annotation {
@@ -143,6 +148,9 @@ impl Annotation {
             font_family: style.font_family,
             bold: style.bold,
             italic: style.italic,
+            rotation: 0.0,
+            flip_h: false,
+            flip_v: false,
         }
     }
 
@@ -209,12 +217,38 @@ impl Annotation {
                     self.bold,
                     self.italic,
                 );
-                (self.start.0, self.start.1, w.max(1.0), h.max(1.0))
+                let (tw, th, ox, oy) = text_bitmap_geometry(w.max(1.0), h.max(1.0), self.rotation);
+                (
+                    self.start.0 + ox,
+                    self.start.1 + oy,
+                    tw as f64,
+                    th as f64,
+                )
             }
         }
     }
 
     pub fn contains(&self, p: (f64, f64), engine: &mut TextEngine) -> bool {
+        if self.tool == Tool::Text {
+            let (w, h) = engine.measure(
+                &self.text,
+                self.font_size,
+                self.font_family,
+                self.bold,
+                self.italic,
+            );
+            let (w, h) = (w.max(1.0), h.max(1.0));
+            let cx = self.start.0 + w / 2.0;
+            let cy = self.start.1 + h / 2.0;
+            let r = self.rotation.to_radians();
+            let (s, c) = (r.sin(), r.cos());
+            let dx = p.0 - cx;
+            let dy = p.1 - cy;
+            // 逆旋转到文本局部坐标后再加命中容差
+            let lx = dx * c + dy * s;
+            let ly = -dx * s + dy * c;
+            return lx.abs() <= w / 2.0 + 5.0 && ly.abs() <= h / 2.0 + 5.0;
+        }
         let (bx, by, bw, bh) = self.bounds(engine);
         let padding = 5.0;
         p.0 >= bx - padding
@@ -240,6 +274,32 @@ impl Annotation {
         source: &dyn Fn(f64, f64) -> [u8; 3],
         engine: &mut TextEngine,
     ) -> Layer {
+        if self.tool == Tool::Text {
+            let (tw, th, text_px) = engine.rasterize(
+                &self.text,
+                self.font_size,
+                self.font_family,
+                self.bold,
+                self.italic,
+                self.color,
+                self.opacity,
+            );
+            let (pixels, lw, lh, dx, dy) = transform_text_bitmap(
+                &text_px,
+                tw,
+                th,
+                self.rotation,
+                self.flip_h,
+                self.flip_v,
+            );
+            return Layer {
+                x: self.start.0 + dx,
+                y: self.start.1 + dy,
+                width: lw,
+                height: lh,
+                pixels,
+            };
+        }
         let (bx, by, bw, bh) = self.bounds(engine);
         let w = bw.ceil().max(1.0) as u32;
         let h = bh.ceil().max(1.0) as u32;
@@ -335,35 +395,7 @@ impl Annotation {
                     }
                 }
             }
-            Tool::Text => {
-                let (tw, th, text_px) = engine.rasterize(
-                    &self.text,
-                    self.font_size,
-                    self.font_family,
-                    self.bold,
-                    self.italic,
-                    self.color,
-                    self.opacity,
-                );
-                let copy_w = tw.min(w);
-                let copy_h = th.min(h);
-                for py in 0..copy_h {
-                    for px in 0..copy_w {
-                        let src_i = (py * tw + px) as usize * 4;
-                        let dst_i = (py * w + px) as usize * 4;
-                        let sa = text_px[src_i + 3] as u32;
-                        if sa == 0 {
-                            continue;
-                        }
-                        let inv = 255 - sa;
-                        for c in 0..4 {
-                            let s = text_px[src_i + c] as u32;
-                            let d = pixels[dst_i + c] as u32;
-                            pixels[dst_i + c] = (s + (d * inv + 127) / 255).min(255) as u8;
-                        }
-                    }
-                }
-            }
+            Tool::Text => {}
         }
         Layer {
             x: ox,
@@ -373,6 +405,149 @@ impl Annotation {
             pixels,
         }
     }
+}
+
+fn round_extent(v: f64) -> f64 {
+    let r = v.round();
+    if (v - r).abs() < 1e-6 {
+        r
+    } else {
+        v
+    }
+}
+
+/// 文字位图绕中心旋转后的整数尺寸与相对锚点偏移（保持文本框中心不变）
+pub fn text_bitmap_geometry(w: f64, h: f64, rotation_deg: f64) -> (u32, u32, f64, f64) {
+    let deg = rotation_deg.rem_euclid(360.0);
+    let rounded = deg.round();
+    let (sw, sh) = if (deg - rounded).abs() < 1e-6 && (rounded as i64) % 90 == 0 {
+        match (rounded as i64 / 90).rem_euclid(4) {
+            0 | 2 => (w, h),
+            _ => (h, w),
+        }
+    } else {
+        let r = deg.to_radians();
+        let (s, c) = (r.sin().abs(), r.cos().abs());
+        (w * c + h * s, w * s + h * c)
+    };
+    let tw = round_extent(sw).ceil().max(1.0) as u32;
+    let th = round_extent(sh).ceil().max(1.0) as u32;
+    let ox = (w - tw as f64) / 2.0;
+    let oy = (h - th as f64) / 2.0;
+    (tw, th, ox, oy)
+}
+
+fn flip_bitmap(src: &[u8], w: u32, h: u32, flip_h: bool, flip_v: bool) -> Vec<u8> {
+    if !flip_h && !flip_v {
+        return src.to_vec();
+    }
+    let mut out = vec![0u8; src.len()];
+    for y in 0..h {
+        for x in 0..w {
+            let sx = if flip_h { w - 1 - x } else { x };
+            let sy = if flip_v { h - 1 - y } else { y };
+            let si = ((sy * w + sx) * 4) as usize;
+            let di = ((y * w + x) * 4) as usize;
+            out[di..di + 4].copy_from_slice(&src[si..si + 4]);
+        }
+    }
+    out
+}
+
+fn rotate_cw(src: &[u8], w: u32, h: u32) -> Vec<u8> {
+    let mut out = vec![0u8; src.len()];
+    let (dw, dh) = (h, w);
+    for yd in 0..dh {
+        for xd in 0..dw {
+            let xs = yd;
+            let ys = h - 1 - xd;
+            let si = ((ys * w + xs) * 4) as usize;
+            let di = ((yd * dw + xd) * 4) as usize;
+            out[di..di + 4].copy_from_slice(&src[si..si + 4]);
+        }
+    }
+    out
+}
+
+/// 对文字像素图层应用镜像与绕中心旋转（度，顺时针）。
+/// 返回 (像素, 宽, 高, 相对原锚点的层左上角偏移 dx, dy)。
+pub fn transform_text_bitmap(
+    src: &[u8],
+    w: u32,
+    h: u32,
+    rotation_deg: f64,
+    flip_h: bool,
+    flip_v: bool,
+) -> (Vec<u8>, u32, u32, f64, f64) {
+    if w == 0 || h == 0 || src.len() < (w as usize * h as usize * 4) {
+        return (vec![0u8; 4], 1, 1, 0.0, 0.0);
+    }
+    let deg = rotation_deg.rem_euclid(360.0);
+    let rounded = deg.round();
+    let quadrant = (deg - rounded).abs() < 1e-6 && (rounded as i64) % 90 == 0;
+    let (tw, th, ox, oy) = text_bitmap_geometry(w as f64, h as f64, rotation_deg);
+    if quadrant {
+        let mut pixels = flip_bitmap(src, w, h, flip_h, flip_v);
+        let steps = (rounded as i64).rem_euclid(360) / 90;
+        let (mut cw, mut ch) = (w, h);
+        for _ in 0..steps {
+            pixels = rotate_cw(&pixels, cw, ch);
+            std::mem::swap(&mut cw, &mut ch);
+        }
+        return (pixels, tw, th, ox, oy);
+    }
+    // 任意角度：按输出像素中心做逆变换双线性采样（预乘 BGRA）
+    let theta = deg.to_radians();
+    let (sin_t, cos_t) = (theta.sin(), theta.cos());
+    let (w_f, h_f) = (w as f64, h as f64);
+    let (cx, cy) = (w_f / 2.0, h_f / 2.0);
+    let mut out = vec![0u8; tw as usize * th as usize * 4];
+    let sample = |x: i32, y: i32| -> [f64; 4] {
+        if x < 0 || y < 0 || x >= w as i32 || y >= h as i32 {
+            return [0.0; 4];
+        }
+        let i = ((y as u32 * w + x as u32) * 4) as usize;
+        [
+            src[i] as f64,
+            src[i + 1] as f64,
+            src[i + 2] as f64,
+            src[i + 3] as f64,
+        ]
+    };
+    for j in 0..th {
+        for i in 0..tw {
+            let qx = ox + i as f64 + 0.5 - cx;
+            let qy = oy + j as f64 + 0.5 - cy;
+            let mut ux = qx * cos_t + qy * sin_t;
+            let mut uy = -qx * sin_t + qy * cos_t;
+            if flip_h {
+                ux = -ux;
+            }
+            if flip_v {
+                uy = -uy;
+            }
+            let sx = cx + ux - 0.5;
+            let sy = cy + uy - 0.5;
+            if sx < -0.5 || sy < -0.5 || sx > w_f - 0.5 || sy > h_f - 0.5 {
+                continue;
+            }
+            let x0 = sx.floor() as i32;
+            let y0 = sy.floor() as i32;
+            let fx = sx - x0 as f64;
+            let fy = sy - y0 as f64;
+            let p00 = sample(x0, y0);
+            let p10 = sample(x0 + 1, y0);
+            let p01 = sample(x0, y0 + 1);
+            let p11 = sample(x0 + 1, y0 + 1);
+            let di = ((j * tw + i) * 4) as usize;
+            for c in 0..4 {
+                let top = p00[c] * (1.0 - fx) + p10[c] * fx;
+                let bot = p01[c] * (1.0 - fx) + p11[c] * fx;
+                out[di + c] = (top * (1.0 - fy) + bot * fy).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+    (out, tw, th, ox, oy)
 }
 
 #[derive(Clone)]
@@ -757,6 +932,56 @@ mod tests {
         let highlighter = Annotation::new(Tool::Highlighter, (0.0, 0.0), &style);
         assert!(highlighter.effective_stroke() >= 20.0);
         assert!(highlighter.alpha() < 1.0);
+    }
+
+    #[test]
+    fn transform_text_bitmap_rotates_and_flips_exactly() {
+        // 2x1: [A][B] 两像素，BGRA 各不同
+        let a = [10u8, 0, 0, 255];
+        let b = [20u8, 0, 0, 255];
+        let src = [a.as_slice(), b.as_slice()].concat();
+        // 顺时针 90°：变成 1x2，A 在上 B 在下
+        let (out, w, h, ox, oy) = transform_text_bitmap(&src, 2, 1, 90.0, false, false);
+        assert_eq!((w, h), (1, 2));
+        // 绕中心旋转，层原点偏移保持框中心不变
+        assert!((ox - 0.5).abs() < 1e-9 && (oy + 0.5).abs() < 1e-9);
+        assert_eq!(&out[0..4], &a);
+        assert_eq!(&out[4..8], &b);
+        // 180°：B 在左 A 在右
+        let (out, w, h, _, _) = transform_text_bitmap(&src, 2, 1, 180.0, false, false);
+        assert_eq!((w, h), (2, 1));
+        assert_eq!(&out[0..4], &b);
+        assert_eq!(&out[4..8], &a);
+        // 水平镜像：交换左右
+        let (out, w, h, _, _) = transform_text_bitmap(&src, 2, 1, 0.0, true, false);
+        assert_eq!((w, h), (2, 1));
+        assert_eq!(&out[0..4], &b);
+        assert_eq!(&out[4..8], &a);
+        // 垂直镜像：1x2 且上下交换
+        let (out, w, h, _, _) = transform_text_bitmap(&src, 2, 1, 270.0, false, false);
+        assert_eq!((w, h), (1, 2));
+        assert_eq!(&out[0..4], &b);
+        assert_eq!(&out[4..8], &a);
+    }
+
+    #[test]
+    fn rotated_text_bounds_and_contains_follow_rotation() {
+        let mut engine = TextEngine::new();
+        let style = Style::default();
+        let mut a = Annotation::new(Tool::Text, (100.0, 100.0), &style);
+        a.font_size = 32.0;
+        a.text = "AB".to_string();
+        let (mw, mh) = engine.measure(&a.text, a.font_size, a.font_family, a.bold, a.italic);
+        let center = (a.start.0 + mw / 2.0, a.start.1 + mh / 2.0);
+        assert!(a.contains(center, &mut engine));
+        a.rotation = 90.0;
+        // 中心点始终在旋转后的文字框内
+        assert!(a.contains(center, &mut engine));
+        // 旋转 90° 后横向超出未旋转框但仍在旋转框内的点
+        let far_x = (center.0 + mh * 0.45, center.1);
+        assert!(a.contains(far_x, &mut engine));
+        let (bx, by, bw, bh) = a.bounds(&mut engine);
+        assert!(bx <= far_x.0 && far_x.0 <= bx + bw && by <= far_x.1 && far_x.1 <= by + bh);
     }
 
     #[test]

@@ -21,6 +21,10 @@ pub struct TextEdit {
     pub selection_anchor: usize,
     /// Some(idx) 表示重编辑已有文字标注
     pub edit_index: Option<usize>,
+    /// 文字旋转角度（度，顺时针），编辑中实时应用到预览
+    pub rotation: f64,
+    pub flip_h: bool,
+    pub flip_v: bool,
     undo: Vec<Snapshot>,
     redo: Vec<Snapshot>,
 }
@@ -71,6 +75,9 @@ impl TextEdit {
             cursor: 0,
             selection_anchor: 0,
             edit_index,
+            rotation: 0.0,
+            flip_h: false,
+            flip_v: false,
             undo: Vec::new(),
             redo: Vec::new(),
         }
@@ -93,6 +100,9 @@ impl TextEdit {
             cursor: len,
             selection_anchor: len,
             edit_index,
+            rotation: 0.0,
+            flip_h: false,
+            flip_v: false,
             undo: Vec::new(),
             redo: Vec::new(),
         }
@@ -608,6 +618,153 @@ pub fn byte_to_utf16(s: &str, byte_idx: usize) -> usize {
         .sum()
 }
 
+/// 文字框四角与旋转/翻转按钮的几何（逻辑坐标，角度为顺时针度数）
+#[derive(Clone, Copy, Debug)]
+pub struct TextBoxFrame {
+    pub center: (f64, f64),
+    pub width: f64,
+    pub height: f64,
+    pub rotation: f64,
+    /// 顺序：0=左上 1=右上 2=左下 3=右下（均已旋转）
+    pub corners: [(f64, f64); 4],
+    pub top_mid: (f64, f64),
+    pub knob: (f64, f64),
+    pub flip_h_pos: (f64, f64),
+    pub flip_v_pos: (f64, f64),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TextBoxHit {
+    Corner(usize),
+    Rotate,
+    FlipH,
+    FlipV,
+}
+
+const ROTATE_KNOB_OFFSET: f64 = 26.0;
+const FLIP_BTN_OFFSET_X: f64 = 26.0;
+const FLIP_BTN_OFFSET_Y: f64 = 22.0;
+
+impl TextBoxFrame {
+    pub fn new(anchor: (f64, f64), size: (f64, f64), rotation: f64) -> Self {
+        let (w, h) = (size.0.max(1.0), size.1.max(1.0));
+        let center = (anchor.0 + w / 2.0, anchor.1 + h / 2.0);
+        let r = rotation.to_radians();
+        let (s, c) = (r.sin(), r.cos());
+        let local = |lx: f64, ly: f64| -> (f64, f64) {
+            (center.0 + lx * c - ly * s, center.1 + lx * s + ly * c)
+        };
+        let corners = [
+            local(-w / 2.0, -h / 2.0),
+            local(w / 2.0, -h / 2.0),
+            local(-w / 2.0, h / 2.0),
+            local(w / 2.0, h / 2.0),
+        ];
+        let top_mid = local(0.0, -h / 2.0);
+        let knob = local(0.0, -h / 2.0 - ROTATE_KNOB_OFFSET);
+        let flip_h_pos = local(-FLIP_BTN_OFFSET_X, -h / 2.0 - FLIP_BTN_OFFSET_Y);
+        let flip_v_pos = local(FLIP_BTN_OFFSET_X, -h / 2.0 - FLIP_BTN_OFFSET_Y);
+        Self {
+            center,
+            width: w,
+            height: h,
+            rotation,
+            corners,
+            top_mid,
+            knob,
+            flip_h_pos,
+            flip_v_pos,
+        }
+    }
+
+    pub fn hit(&self, pos: (f32, f32)) -> Option<TextBoxHit> {
+        let p = (pos.0 as f64, pos.1 as f64);
+        let dist = |q: (f64, f64)| ((p.0 - q.0).powi(2) + (p.1 - q.1).powi(2)).sqrt();
+        if dist(self.knob) <= 11.0 {
+            return Some(TextBoxHit::Rotate);
+        }
+        if dist(self.flip_h_pos) <= 11.0 {
+            return Some(TextBoxHit::FlipH);
+        }
+        if dist(self.flip_v_pos) <= 11.0 {
+            return Some(TextBoxHit::FlipV);
+        }
+        for (i, c) in self.corners.iter().enumerate() {
+            if dist(*c) <= 9.0 {
+                return Some(TextBoxHit::Corner(i));
+            }
+        }
+        None
+    }
+
+    pub fn contains(&self, pos: (f32, f32)) -> bool {
+        let p = (pos.0 as f64, pos.1 as f64);
+        let dx = p.0 - self.center.0;
+        let dy = p.1 - self.center.1;
+        let r = self.rotation.to_radians();
+        let lx = dx * r.cos() + dy * r.sin();
+        let ly = -dx * r.sin() + dy * r.cos();
+        lx.abs() <= self.width / 2.0 + 4.0 && ly.abs() <= self.height / 2.0 + 2.0
+    }
+}
+
+/// 旋转后的指定角点世界坐标
+pub fn text_box_corner_world(
+    anchor: (f64, f64),
+    size: (f64, f64),
+    corner: usize,
+    rotation_deg: f64,
+) -> (f64, f64) {
+    TextBoxFrame::new(anchor, size, rotation_deg).corners[corner.min(3)]
+}
+
+/// 拖动角点缩放后，保持对角固定时的新锚点（支持任意旋转角度）
+pub fn text_box_resize_anchor(
+    fixed: (f64, f64),
+    corner: usize,
+    new_size: (f64, f64),
+    rotation_deg: f64,
+) -> (f64, f64) {
+    let r = rotation_deg.to_radians();
+    let (s, c) = (r.sin(), r.cos());
+    let vx = match corner {
+        0 | 2 => -new_size.0 / 2.0,
+        _ => new_size.0 / 2.0,
+    };
+    let vy = match corner {
+        0 | 1 => -new_size.1 / 2.0,
+        _ => new_size.1 / 2.0,
+    };
+    let rx = vx * c - vy * s;
+    let ry = vx * s + vy * c;
+    let cx = fixed.0 + rx;
+    let cy = fixed.1 + ry;
+    (cx - new_size.0 / 2.0, cy - new_size.1 / 2.0)
+}
+
+/// 将相对锚点的未旋转文字局部点按镜像与顺时针旋转映射到同一锚点坐标
+pub fn transform_text_local(
+    point: (f64, f64),
+    size: (f64, f64),
+    rotation_deg: f64,
+    flip_h: bool,
+    flip_v: bool,
+) -> (f64, f64) {
+    let cx = size.0 / 2.0;
+    let cy = size.1 / 2.0;
+    let mut lx = point.0 - cx;
+    let mut ly = point.1 - cy;
+    if flip_h {
+        lx = -lx;
+    }
+    if flip_v {
+        ly = -ly;
+    }
+    let r = rotation_deg.to_radians();
+    let (s, c) = (r.sin(), r.cos());
+    (cx + lx * c - ly * s, cy + lx * s + ly * c)
+}
+
 /// 文字框角点：0=左上 1=右上 2=左下 3=右下。返回被拖角对角（固定角）的坐标。
 pub fn text_box_fixed_corner(anchor: (f64, f64), size: (f64, f64), corner: usize) -> (f64, f64) {
     match corner {
@@ -861,6 +1018,64 @@ mod tests {
         let fixed = text_box_fixed_corner(anchor, size, 2);
         assert_eq!(fixed, (180.0, 50.0));
         assert_eq!(text_box_anchor_from_fixed(fixed, (160.0, 80.0), 2), (20.0, 50.0));
+    }
+
+    #[test]
+    fn rotated_text_box_geometry_and_hits() {
+        // 100x40 框，绕中心 (150,120) 顺时针 90°
+        let tf = TextBoxFrame::new((100.0, 100.0), (100.0, 40.0), 90.0);
+        assert!((tf.center.0 - 150.0).abs() < 1e-9);
+        assert!((tf.center.1 - 120.0).abs() < 1e-9);
+        // 左上角转到右上位置
+        assert!((tf.corners[0].0 - 170.0).abs() < 1e-6);
+        assert!((tf.corners[0].1 - 70.0).abs() < 1e-6);
+        // 旋转按钮在顶部边中点外 26px：顶部边 mid 原为 (150,100) 旋转后 (170,120)，法线向右 -> knob (196,120)
+        assert!((tf.knob.0 - 196.0).abs() < 1e-6);
+        assert!((tf.knob.1 - 120.0).abs() < 1e-6);
+        assert_eq!(tf.hit((tf.knob.0 as f32, tf.knob.1 as f32)), Some(TextBoxHit::Rotate));
+        assert_eq!(
+            tf.hit((tf.flip_h_pos.0 as f32, tf.flip_h_pos.1 as f32)),
+            Some(TextBoxHit::FlipH)
+        );
+        assert_eq!(
+            tf.hit((tf.flip_v_pos.0 as f32, tf.flip_v_pos.1 as f32)),
+            Some(TextBoxHit::FlipV)
+        );
+        let c = tf.corners[3];
+        assert_eq!(tf.hit((c.0 as f32, c.1 as f32)), Some(TextBoxHit::Corner(3)));
+        assert!(tf.contains((150.0, 120.0)));
+    }
+
+    #[test]
+    fn rotated_resize_keeps_fixed_corner() {
+        let anchor = (100.0, 100.0);
+        let size = (100.0, 40.0);
+        let rotation = 37.0;
+        for corner in 0..4 {
+            let fixed = text_box_corner_world(anchor, size, corner, rotation);
+            let opposite = corner ^ 3; // 0<->3, 1<->2
+            let new_size = (140.0, 56.0);
+            let new_anchor = text_box_resize_anchor(fixed, corner, new_size, rotation);
+            let fixed_after = text_box_corner_world(new_anchor, new_size, opposite, rotation);
+            assert!(
+                (fixed.0 - fixed_after.0).abs() < 1e-6 && (fixed.1 - fixed_after.1).abs() < 1e-6,
+                "corner {corner} fixed moved: {fixed:?} -> {fixed_after:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn transform_text_local_maps_corners() {
+        let size = (100.0, 40.0);
+        // 0° 不变
+        let p = transform_text_local((10.0, 5.0), size, 0.0, false, false);
+        assert!((p.0 - 10.0).abs() < 1e-9 && (p.1 - 5.0).abs() < 1e-9);
+        // 水平镜像：x 关于中心对称
+        let p = transform_text_local((10.0, 5.0), size, 0.0, true, false);
+        assert!((p.0 - 90.0).abs() < 1e-9 && (p.1 - 5.0).abs() < 1e-9);
+        // 90° 旋转：原锚点（左上）不再固定，中心保持 (50,20)
+        let p = transform_text_local((50.0, 20.0), size, 90.0, false, true);
+        assert!((p.0 - 50.0).abs() < 1e-9 && (p.1 - 20.0).abs() < 1e-9);
     }
 
     #[test]

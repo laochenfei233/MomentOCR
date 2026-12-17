@@ -132,6 +132,30 @@ pub enum HistoryOp {
     Replace { index: usize, before: Annotation, after: Annotation },
 }
 
+/// 旋转按钮拖拽状态：点击不拖动时旋转 90°，拖动时按指针角度任意旋转
+#[derive(Clone)]
+pub struct TextRotateDrag {
+    pub idx: Option<usize>,
+    /// 文本框中心（物理坐标）
+    pub center: (f64, f64),
+    pub start_angle: f64,
+    pub start_rotation: f64,
+    pub start_pointer: (f64, f64),
+    pub moved: bool,
+    pub before: Option<Annotation>,
+}
+
+/// 编辑中文字内部按下：未移动则放光标，移动超过阈值则拖动整段文字
+#[derive(Clone)]
+pub struct TextEditDrag {
+    pub start_pointer: (f64, f64),
+    pub start_anchor: (f64, f64),
+    /// 按下点相对文字锚点的逻辑坐标（用于抬起时放置光标）
+    pub local: (f32, f32),
+    pub extend: bool,
+    pub moved: bool,
+}
+
 /// 编辑中文字框或已选中文字标注的角点缩放状态
 #[derive(Clone)]
 pub struct TextBoxDrag {
@@ -171,6 +195,8 @@ pub struct ToolbarState {
     pub confirm_history: Option<i32>,
     pub text_edit: Option<TextEdit>,
     pub text_box_drag: Option<TextBoxDrag>,
+    pub text_rotate_drag: Option<TextRotateDrag>,
+    pub edit_drag: Option<TextEditDrag>,
     pub sel_drag: Option<SelDrag>,
     pub annot_drag: Option<(usize, (f64, f64))>,
     pub action_pending: bool,
@@ -209,6 +235,8 @@ impl ToolbarState {
             confirm_history: None,
             text_edit: None,
             text_box_drag: None,
+            text_rotate_drag: None,
+            edit_drag: None,
             sel_drag: None,
             annot_drag: None,
             action_pending: false,
@@ -238,6 +266,8 @@ impl ToolbarState {
         self.selected = None;
         self.text_edit = None;
         self.text_box_drag = None;
+        self.text_rotate_drag = None;
+        self.edit_drag = None;
         self.picking = false;
         self.sel_drag = None;
         self.annot_drag = None;
@@ -395,6 +425,8 @@ impl ToolbarState {
 
     pub fn begin_text_edit(&mut self, anchor: (f64, f64), scale: f32) {
         self.text_box_drag = None;
+        self.text_rotate_drag = None;
+        self.edit_drag = None;
         self.text_edit = Some(TextEdit::new(anchor, scale, self.style, None));
     }
 
@@ -428,13 +460,19 @@ impl ToolbarState {
         logical.bold = a.bold;
         logical.italic = a.italic;
         self.text_box_drag = None;
-        self.text_edit = Some(TextEdit::from_existing(
+        self.text_rotate_drag = None;
+        self.edit_drag = None;
+        let mut te = TextEdit::from_existing(
             a.start,
             scale,
             logical,
             Some(idx),
             a.text.clone(),
-        ));
+        );
+        te.rotation = a.rotation;
+        te.flip_h = a.flip_h;
+        te.flip_v = a.flip_v;
+        self.text_edit = Some(te);
         self.selected = None;
         true
     }
@@ -442,6 +480,8 @@ impl ToolbarState {
     pub fn cancel_text_edit(&mut self) {
         self.text_edit = None;
         self.text_box_drag = None;
+        self.text_rotate_drag = None;
+        self.edit_drag = None;
     }
 
     /// 按新字号重排文字标注，固定对角点不动
@@ -456,13 +496,16 @@ impl ToolbarState {
         if idx >= self.annotations.len() {
             return false;
         }
-        if self.annotations[idx].annotation.tool != Tool::Text {
-            return false;
-        }
-        let mut probe = self.annotations[idx].annotation.clone();
-        probe.font_size = font;
-        let (_, _, w, h) = probe.bounds(&mut self.engine);
-        let anchor = crate::text_edit::text_box_anchor_from_fixed(fixed, (w, h), corner);
+        let (w, h, rotation) = {
+            let a = &self.annotations[idx].annotation;
+            if a.tool != Tool::Text {
+                return false;
+            }
+            let (w, h) = self.engine.measure(&a.text, font, a.font_family, a.bold, a.italic);
+            (w.max(1.0), h.max(1.0), a.rotation)
+        };
+        let anchor =
+            crate::text_edit::text_box_resize_anchor(fixed, corner, (w, h), rotation);
         let a = &mut self.annotations[idx].annotation;
         a.font_size = font;
         a.start = anchor;
@@ -471,14 +514,78 @@ impl ToolbarState {
         true
     }
 
-    /// 拖拽结束后把本次缩放记成一条可撤销历史
+    /// 按角度设置文字标注旋转（绕文本框中心）
+    pub fn rotate_text_annotation(
+        &mut self,
+        idx: usize,
+        rotation: f64,
+        tiles: &[annotate::SourceTile],
+    ) -> bool {
+        if idx >= self.annotations.len() || self.annotations[idx].annotation.tool != Tool::Text {
+            return false;
+        }
+        self.annotations[idx].annotation.rotation = rotation.rem_euclid(360.0);
+        self.refresh_item(idx, tiles);
+        true
+    }
+
+    pub fn rotate_text_edit(&mut self, rotation: f64) {
+        if let Some(edit) = self.text_edit.as_mut() {
+            edit.rotation = rotation.rem_euclid(360.0);
+        }
+    }
+
+    /// 镜像翻转已提交文字标注，并立即记一条可撤销历史
+    pub fn toggle_text_flip(
+        &mut self,
+        idx: usize,
+        horizontal: bool,
+        tiles: &[annotate::SourceTile],
+    ) -> bool {
+        if idx >= self.annotations.len() || self.annotations[idx].annotation.tool != Tool::Text {
+            return false;
+        }
+        let before = self.annotations[idx].annotation.clone();
+        {
+            let a = &mut self.annotations[idx].annotation;
+            if horizontal {
+                a.flip_h = !a.flip_h;
+            } else {
+                a.flip_v = !a.flip_v;
+            }
+        }
+        self.refresh_item(idx, tiles);
+        let after = self.annotations[idx].annotation.clone();
+        self.undone.clear();
+        self.undo_ops.push(HistoryOp::Replace {
+            index: idx,
+            before,
+            after,
+        });
+        true
+    }
+
+    pub fn toggle_text_edit_flip(&mut self, horizontal: bool) {
+        if let Some(edit) = self.text_edit.as_mut() {
+            if horizontal {
+                edit.flip_h = !edit.flip_h;
+            } else {
+                edit.flip_v = !edit.flip_v;
+            }
+        }
+    }
+
+    /// 拖拽结束后把本次缩放/旋转/翻转记成一条可撤销历史
     pub fn commit_text_resize_history(&mut self, idx: usize, before: Annotation) {
         if idx >= self.annotations.len() {
             return;
         }
         let after = self.annotations[idx].annotation.clone();
-        let changed =
-            (after.font_size - before.font_size).abs() > 1e-6 || after.start != before.start;
+        let changed = (after.font_size - before.font_size).abs() > 1e-6
+            || after.start != before.start
+            || (after.rotation - before.rotation).abs() > 1e-6
+            || after.flip_h != before.flip_h
+            || after.flip_v != before.flip_v;
         if !changed {
             return;
         }
@@ -509,12 +616,14 @@ impl ToolbarState {
         let Some(edit) = text_edit.as_mut() else {
             return false;
         };
+        let rotation = edit.rotation;
         let (lw, lh) = edit.measure_with_font(engine, font);
         let size_phys = (
             lw as f64 * edit_scale as f64,
             lh as f64 * edit_scale as f64,
         );
-        let anchor = crate::text_edit::text_box_anchor_from_fixed(fixed, size_phys, corner);
+        let anchor =
+            crate::text_edit::text_box_resize_anchor(fixed, corner, size_phys, rotation);
         edit.style.font_size = font;
         edit.anchor = anchor;
         true
@@ -522,6 +631,8 @@ impl ToolbarState {
 
     pub fn finish_text_edit(&mut self, tiles: &[annotate::SourceTile]) -> bool {
         self.text_box_drag = None;
+        self.text_rotate_drag = None;
+        self.edit_drag = None;
         let Some(edit) = self.text_edit.take() else {
             return false;
         };
@@ -539,6 +650,9 @@ impl ToolbarState {
         let mut a = Annotation::new(Tool::Text, edit.anchor, &physical);
         a.text = text;
         a.end = edit.anchor;
+        a.rotation = edit.rotation.rem_euclid(360.0);
+        a.flip_h = edit.flip_h;
+        a.flip_v = edit.flip_v;
         match existing {
             Some(idx) => self.replace_annotation(idx, a, tiles),
             None => self.add_annotation(a, tiles),
@@ -922,39 +1036,43 @@ pub fn layout(
 
 pub use crate::text_edit::{text_replace, utf16_to_byte};
 
-/// 绘制文字控制框（蓝色边框 + 四角白色方形手柄），供覆盖层与贴图共用
-pub fn paint_text_resize_box(
+/// 绘制旋转文字控制框（蓝色边框 + 四角方形手柄 + 旋转按钮连杆）
+pub fn paint_text_frame(
     window: &mut gpui::Window,
     origin: gpui::Point<gpui::Pixels>,
-    x: f32,
-    y: f32,
-    w: f32,
-    h: f32,
+    frame: &crate::text_edit::TextBoxFrame,
 ) {
-    use gpui::{fill, outline, point, px, rgb, size, BorderStyle, Bounds};
-    let pad = 2.0f32;
-    let (x, y, w, h) = (x - pad, y - pad, w + pad * 2.0, h + pad * 2.0);
+    use gpui::{fill, outline, point, px, rgb, size, BorderStyle, Bounds, PathBuilder};
     let border = rgb(0x007AFF);
-    let t = 1.5f32;
-    let mut line = |lx: f32, ly: f32, lw: f32, lh: f32| {
-        if lw > 0.0 && lh > 0.0 {
-            window.paint_quad(fill(
-                Bounds {
-                    origin: point(origin.x + px(lx), origin.y + px(ly)),
-                    size: size(px(lw), px(lh)),
-                },
-                border,
-            ));
-        }
+    let to_pt = |p: (f64, f64)| {
+        point(
+            origin.x + px(p.0 as f32),
+            origin.y + px(p.1 as f32),
+        )
     };
-    line(x, y - t / 2.0, w, t);
-    line(x, y + h - t / 2.0, w, t);
-    line(x - t / 2.0, y, t, h);
-    line(x + w - t / 2.0, y, t, h);
+    let mut pb = PathBuilder::stroke(px(1.5));
+    let order = [0usize, 1, 3, 2];
+    pb.move_to(to_pt(frame.corners[order[0]]));
+    for idx in &order[1..] {
+        pb.line_to(to_pt(frame.corners[*idx]));
+    }
+    pb.close();
+    if let Ok(path) = pb.build() {
+        window.paint_path(path, border);
+    }
+    let mut stem = PathBuilder::stroke(px(1.2));
+    stem.move_to(to_pt(frame.top_mid));
+    stem.line_to(to_pt(frame.knob));
+    if let Ok(path) = stem.build() {
+        window.paint_path(path, border);
+    }
     let hs = 8.0f32;
-    for (cx, cy) in [(x, y), (x + w, y), (x, y + h), (x + w, y + h)] {
+    for c in frame.corners {
         let b = Bounds {
-            origin: point(origin.x + px(cx - hs / 2.0), origin.y + px(cy - hs / 2.0)),
+            origin: point(
+                origin.x + px(c.0 as f32 - hs / 2.0),
+                origin.y + px(c.1 as f32 - hs / 2.0),
+            ),
             size: size(px(hs), px(hs)),
         };
         window.paint_quad(fill(b, rgb(0xFFFFFF)));
@@ -1135,6 +1253,41 @@ mod tests {
         let edit = state.text_edit.as_ref().unwrap();
         assert!((edit.style.font_size - (font0 * ratio)).abs() < 0.01);
         assert_eq!(edit.anchor, fixed);
+    }
+
+    #[test]
+    fn rotate_and_flip_text_annotation_with_undo() {
+        let mut state = ToolbarState::new(true);
+        let tiles: Vec<annotate::SourceTile> = Vec::new();
+        state.begin_text_edit((100.0, 100.0), 1.0);
+        state.text_edit.as_mut().unwrap().replace(None, "A", None);
+        assert!(state.finish_text_edit(&tiles));
+        let before = state.annotations[0].annotation.clone();
+        assert!(state.rotate_text_annotation(0, 90.0, &tiles));
+        state.commit_text_resize_history(0, before.clone());
+        assert!((state.annotations[0].annotation.rotation - 90.0).abs() < 1e-6);
+        // 旋转后 bounds 为交换后的宽高
+        let (w0, h0) = state.engine.measure(
+            "A",
+            before.font_size,
+            before.font_family,
+            before.bold,
+            before.italic,
+        );
+        let (_, _, bw, bh) = state.annotations[0].annotation.bounds(&mut state.engine);
+        assert!((bw - h0.ceil()).abs() < 1.5, "rotated width should follow original height: {bw} vs {h0}");
+        assert!((bh - w0.ceil()).abs() < 1.5);
+        assert!(state.undo(&tiles));
+        assert!((state.annotations[0].annotation.rotation).abs() < 1e-6);
+        assert!(state.redo(&tiles));
+        assert!((state.annotations[0].annotation.rotation - 90.0).abs() < 1e-6);
+        // 镜像翻转（不可撤销单步内部处理）
+        assert!(state.toggle_text_flip(0, true, &tiles));
+        assert!(state.annotations[0].annotation.flip_h);
+        assert!(state.toggle_text_flip(0, false, &tiles));
+        assert!(state.annotations[0].annotation.flip_v);
+        assert!(state.undo(&tiles));
+        assert!(!state.annotations[0].annotation.flip_v);
     }
 
     #[test]
