@@ -2222,15 +2222,18 @@ impl Render for MonitorView {
                     .w(px(l.w))
                     .h(px(l.h))
                     .bg(rgb(0x1c1c1e))
-                    .rounded_sm(),
+                    .rounded(px(10.0))
+                    .border_1()
+                    .border_color(rgba(0xffffff1f)),
             );
             for b in &l.boxes {
-                let bg = if b.active {
-                    rgb(0x0a84ff)
-                } else if let Some(c) = b.swatch {
+                let is_swatch = b.swatch.is_some();
+                let bg = if let Some(c) = b.swatch {
                     rgb(((c[0] as u32) << 16) | ((c[1] as u32) << 8) | c[2] as u32)
+                } else if b.active {
+                    rgb(0x0a84ff)
                 } else {
-                    rgb(0x2c2c2e)
+                    rgb(0x3a3a3c)
                 };
                 let mut btn = div()
                     .absolute()
@@ -2239,13 +2242,16 @@ impl Render for MonitorView {
                     .w(px(b.w))
                     .h(px(b.h))
                     .bg(bg)
-                    .rounded_sm()
+                    .rounded(px(6.0))
                     .flex()
                     .items_center()
                     .justify_center()
                     .text_color(rgb(0xffffff))
                     .text_size(px(11.0));
-                if !b.label.is_empty() {
+                if is_swatch && b.active {
+                    btn = btn.border_2().border_color(rgb(0xffffff));
+                }
+                if !is_swatch && !b.label.is_empty() {
                     btn = btn.child(b.label.clone());
                 }
                 root = root.child(btn);

@@ -34,10 +34,11 @@ function App() {
 
   // GPUI 主窗口首次切换：把旧 WebView localStorage 里的设置与历史一次性迁移给宿主
   useEffect(() => {
-    const timer = window.setTimeout(async () => {
+    let cancelled = false;
+    const run = async () => {
       try {
         const needed = await invoke<boolean>('gpui_legacy_state_needed');
-        if (!needed) return;
+        if (!needed || cancelled) return;
         const s = useSettingsStore.getState() as any;
         const history = useOcrStore.getState().history;
         const settings = {
@@ -60,8 +61,13 @@ function App() {
       } catch (err) {
         console.error('[gpui-migrate] failed:', err);
       }
-    }, 120);
-    return () => window.clearTimeout(timer);
+    };
+    // 等 zustand persist 完成 hydration 再导出
+    const timer = window.setTimeout(run, 300);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
   }, []);
 
   // 新识别结果（或从历史恢复）到达时，清空上一次的译文

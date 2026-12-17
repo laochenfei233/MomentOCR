@@ -366,19 +366,16 @@ pub fn layout(
         {
             let mut row: Vec<(Btn, f32, String, Option<[u8; 3]>)> = Vec::new();
             for (i, c) in PALETTE.iter().enumerate() {
-                row.push((Btn::Color(i), 22.0, String::new(), Some(*c)));
+                row.push((Btn::Color(i), 20.0, String::new(), Some(*c)));
             }
             for (i, w) in STROKE_WIDTHS.iter().enumerate() {
-                row.push((Btn::Width(i), 26.0, format!("{w:.0}"), None));
-            }
-            for (i, _) in OPACITIES.iter().enumerate() {
-                row.push((Btn::Opacity(i), 30.0, format!("{:.0}%", OPACITIES[i] * 100.0), None));
+                row.push((Btn::Width(i), 22.0, format!("{w:.0}"), None));
             }
             for (i, _) in FONT_SIZES.iter().enumerate() {
-                row.push((Btn::FontSize(i), 28.0, format!("{:.0}", FONT_SIZES[i]), None));
+                row.push((Btn::FontSize(i), 26.0, format!("{:.0}", FONT_SIZES[i]), None));
             }
-            row.push((Btn::Bold, 26.0, "B".to_string(), None));
-            row.push((Btn::Italic, 26.0, "I".to_string(), None));
+            row.push((Btn::Bold, 24.0, "B".to_string(), None));
+            row.push((Btn::Italic, 24.0, "I".to_string(), None));
             row
         },
     ];
@@ -404,9 +401,25 @@ pub fn layout(
     let mut boxes = Vec::new();
     let mut y = py + PAD;
     for (row_i, row) in rows.iter().enumerate() {
-        let row_gap = if row_i == 2 { 2.0 } else { gap };
+        let row_gap = 2.0;
         let mut x = px + PAD;
+        let mut last_group: Option<u8> = None;
         for (btn, w, label, swatch) in row {
+            let group = match btn {
+                Btn::Color(_) => 0,
+                Btn::Width(_) => 1,
+                Btn::FontSize(_) => 2,
+                Btn::Bold | Btn::Italic => 3,
+                _ => 4,
+            };
+            if row_i == 2 {
+                if let Some(last) = last_group {
+                    if last != group {
+                        x += 4.0;
+                    }
+                }
+                last_group = Some(group);
+            }
             let active = match btn {
                 Btn::Tool(t) => state.active_tool == Some(*t),
                 Btn::Undo => false,

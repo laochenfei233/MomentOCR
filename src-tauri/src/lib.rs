@@ -2201,19 +2201,16 @@ pub fn run() {
             }
             setup_tray(app)?;
             main_state::init(app.handle());
-            if gpui_main::enabled() {
-                if let Some(win) = app.get_webview_window("main") {
+            if gpui_main::enabled() && !main_state::legacy_needed(app.handle()) {
+                // 已迁移：先拉起 GPUI 主窗口，再销毁旧 WebView（避免无窗口退出）
+                if let Err(e) = gpui_main::start(app.handle()) {
+                    eprintln!("[gpui-main] 启动失败: {e}");
+                } else if let Some(win) = app.get_webview_window("main") {
                     let _ = win.hide();
-                }
-                if !main_state::legacy_needed(app.handle()) {
-                    if let Some(win) = app.get_webview_window("main") {
-                        let _ = win.destroy();
-                    }
-                    if let Err(e) = gpui_main::start(app.handle()) {
-                        eprintln!("[gpui-main] 启动失败: {e}");
-                    }
+                    let _ = win.destroy();
                 }
             }
+            // legacy_needed 时保留可见的旧 WebView：App.tsx 挂载后导出 localStorage 并通知宿主切换
 
             // 启动后延迟预创建覆盖层窗口（隐藏）。WebView2 实例创建 ~200ms/窗且
             // 必须走主线程，按键后再建就白等这 200–400ms；提前建好让截图秒开。

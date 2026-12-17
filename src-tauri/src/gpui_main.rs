@@ -46,11 +46,15 @@ pub fn legacy_import_needed(app: &AppHandle) -> bool {
 
 pub fn import_legacy_and_launch(app: &AppHandle, payload: &str) -> Result<(), String> {
     main_state::import_legacy(app, payload)?;
+    if !active() {
+        start(app)?;
+    }
+    // 先确保 GPUI 主窗口进程已拉起，再销毁旧 WebView，避免无窗口触发退出
     if let Some(win) = app.get_webview_window("main") {
         let _ = win.hide();
         let _ = win.destroy();
     }
-    start(app)
+    Ok(())
 }
 
 pub fn start(app: &AppHandle) -> Result<(), String> {

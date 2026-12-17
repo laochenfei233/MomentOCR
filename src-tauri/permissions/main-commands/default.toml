@@ -6,6 +6,8 @@ commands.allow = [
   "focus_main_window",
   "get_autostart",
   "get_local_components_status",
+  "gpui_import_legacy_state",
+  "gpui_legacy_state_needed",
   "install_local_component",
   "list_models",
   "ocr_claude",
