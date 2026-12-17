@@ -9,7 +9,7 @@ use gpui::{
     UTF16Selection, Window, WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions,
 };
 use gpui_platform::application;
-use crate::toolbar::HistoryOp;
+use crate::toolbar::{HistoryOp, TextBoxDrag};
 use overlay_proto::{read_msg, write_msg, MainToPin, PinToMain};
 use std::cell::RefCell;
 use std::io::{BufReader, BufWriter};
@@ -113,6 +113,7 @@ struct PinState {
     undone: Vec<HistoryOp>,
     draft: Option<Annotation>,
     text_edit: Option<crate::toolbar::TextEdit>,
+    text_box_drag: Option<TextBoxDrag>,
     menu: Option<(f32, f32)>,
     toast: Option<(String, u64)>,
     hidden: bool,
@@ -364,9 +365,11 @@ impl PinState {
         self.undone.clear();
         self.draft = None;
         self.text_edit = None;
+        self.text_box_drag = None;
     }
 
     fn finish_text_edit(&mut self) {
+        self.text_box_drag = None;
         let Some(edit) = self.text_edit.take() else {
             return;
         };
@@ -1035,6 +1038,15 @@ fn paint_pin_canvas(bounds: Bounds<gpui::Pixels>, shared: &Rc<RefCell<PinState>>
     if let Some(draft) = &st.draft {
         paint_pin_draft(window, bounds, &st, draft);
     }
+    if let Some(edit) = &st.text_edit {
+        let mut eng = TextEngine::new();
+        let (w, h) = edit.text_size(&mut eng);
+        let base_w = st.base_w.max(1) as f32;
+        let base_h = st.base_h.max(1) as f32;
+        let x = edit.anchor.0 as f32 / base_w * win_w;
+        let y = edit.anchor.1 as f32 / base_h * win_h;
+        crate::toolbar::paint_text_resize_box(window, bounds.origin, x, y, w, h);
+    }
 }
 
 impl Render for PinView {
@@ -1493,6 +1505,38 @@ fn win_size(window: &Window) -> (f32, f32) {
     (sz.width.as_f32().max(1.0), sz.height.as_f32().max(1.0))
 }
 
+fn try_start_pin_text_box(st: &mut PinState, pos: (f32, f32), win_w: f32, win_h: f32) -> bool {
+    let Some(edit) = st.text_edit.as_ref() else {
+        return false;
+    };
+    let factor = edit.scale.max(0.01) as f32;
+    let base_w = st.base_w.max(1) as f32;
+    let base_h = st.base_h.max(1) as f32;
+    let x = edit.anchor.0 as f32 / base_w * win_w;
+    let y = edit.anchor.1 as f32 / base_h * win_h;
+    let mut eng = TextEngine::new();
+    let (w, h) = edit.text_size(&mut eng);
+    let Some(corner) = crate::text_edit::text_handle_hit((x, y, w, h), pos) else {
+        return false;
+    };
+    let size_phys = (w as f64 * factor as f64, h as f64 * factor as f64);
+    let fixed = crate::text_edit::text_box_fixed_corner(edit.anchor, size_phys, corner);
+    let diag = size_phys.0.hypot(size_phys.1).max(1.0);
+    let font = edit.style.font_size;
+    st.text_box_drag = Some(TextBoxDrag {
+        idx: None,
+        corner,
+        fixed,
+        start_diag: diag,
+        start_font: font,
+        min_font: 6.0,
+        max_font: 400.0,
+        edit_scale: factor,
+        before: None,
+    });
+    true
+}
+
 fn handle_pin_mouse_down(
     shared: &Rc<RefCell<PinState>>,
     event: &MouseDownEvent,
@@ -1533,6 +1577,8 @@ fn handle_pin_mouse_down(
             });
             if let Some(b) = hit {
                 action = Some(b.btn);
+            } else if try_start_pin_text_box(&mut st, pos, win_w, win_h) {
+                // 拖拽文字控制框角点
             } else if st.text_edit.is_some() {
                 let base_w = st.base_w as f32;
                 let base_h = st.base_h as f32;
@@ -1636,7 +1682,31 @@ fn handle_pin_mouse_move(
     let new_size = {
         let mut st = shared.borrow_mut();
         let c = st.content_pixel(pos, (win_w, win_h));
-        if let Some(draft) = st.draft.as_mut() {
+        if st.text_box_drag.is_some() {
+            let base_w = st.base_w.max(1) as f64;
+            let base_h = st.base_h.max(1) as f64;
+            let pb = (
+                pos.0 as f64 * base_w / win_w as f64,
+                pos.1 as f64 * base_h / win_h as f64,
+            );
+            let drag = st.text_box_drag.clone().unwrap();
+            let ratio = crate::text_edit::text_box_scale(drag.fixed, pb, drag.start_diag) as f32;
+            let font = (drag.start_font * ratio).clamp(drag.min_font, drag.max_font);
+            let PinState {
+                text_edit, engine, ..
+            } = &mut *st;
+            if let Some(edit) = text_edit.as_mut() {
+                let (lw, lh) = edit.measure_with_font(engine, font);
+                let size_phys = (
+                    lw as f64 * drag.edit_scale as f64,
+                    lh as f64 * drag.edit_scale as f64,
+                );
+                edit.style.font_size = font;
+                edit.anchor =
+                    crate::text_edit::text_box_anchor_from_fixed(drag.fixed, size_phys, drag.corner);
+            }
+            None
+        } else if let Some(draft) = st.draft.as_mut() {
             draft.end = c;
             if matches!(draft.tool, Tool::Pen | Tool::Highlighter) {
                 if let Some(&(lx, ly)) = draft.points.last() {
@@ -1670,6 +1740,7 @@ fn handle_pin_mouse_up(
     {
         let mut st = shared.borrow_mut();
         if st.resizing.take().is_some() {}
+        st.text_box_drag = None;
         if let Some(mut draft) = st.draft.take() {
             let commit = if matches!(draft.tool, Tool::Pen | Tool::Highlighter) {
                 if draft.points.len() == 1 {
@@ -2008,6 +2079,7 @@ pub fn run(args: Vec<String>) {
         undone: Vec::new(),
         draft: None,
         text_edit: None,
+        text_box_drag: None,
         menu: None,
         toast: None,
         hidden: false,
@@ -2175,6 +2247,7 @@ mod tests {
             undone: Vec::new(),
             draft: None,
             text_edit: None,
+            text_box_drag: None,
             menu: None,
             toast: None,
             hidden: false,

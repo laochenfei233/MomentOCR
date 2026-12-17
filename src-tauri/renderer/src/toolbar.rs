@@ -132,6 +132,26 @@ pub enum HistoryOp {
     Replace { index: usize, before: Annotation, after: Annotation },
 }
 
+/// 编辑中文字框或已选中文字标注的角点缩放状态
+#[derive(Clone)]
+pub struct TextBoxDrag {
+    /// Some(idx) 表示缩放已提交的标注；None 表示缩放当前正在编辑的文字
+    pub idx: Option<usize>,
+    /// 0=左上 1=右上 2=左下 3=右下
+    pub corner: usize,
+    /// 固定对角点的物理坐标（全局坐标或贴图原图像素坐标）
+    pub fixed: (f64, f64),
+    pub start_diag: f64,
+    /// 起始字号（编辑中为逻辑字号，已提交标注为物理字号）
+    pub start_font: f32,
+    pub min_font: f32,
+    pub max_font: f32,
+    /// 编辑中文字：逻辑像素到物理像素的换算系数
+    pub edit_scale: f32,
+    /// 已提交标注的缩放前快照，抬起时记一条历史
+    pub before: Option<Annotation>,
+}
+
 pub struct ToolbarState {
     pub enabled: bool,
     pub selection: Option<Rect>,
@@ -150,6 +170,7 @@ pub struct ToolbarState {
     pub history_monitor: Option<usize>,
     pub confirm_history: Option<i32>,
     pub text_edit: Option<TextEdit>,
+    pub text_box_drag: Option<TextBoxDrag>,
     pub sel_drag: Option<SelDrag>,
     pub annot_drag: Option<(usize, (f64, f64))>,
     pub action_pending: bool,
@@ -187,6 +208,7 @@ impl ToolbarState {
             history_monitor: None,
             confirm_history: None,
             text_edit: None,
+            text_box_drag: None,
             sel_drag: None,
             annot_drag: None,
             action_pending: false,
@@ -215,6 +237,7 @@ impl ToolbarState {
         self.draft = None;
         self.selected = None;
         self.text_edit = None;
+        self.text_box_drag = None;
         self.picking = false;
         self.sel_drag = None;
         self.annot_drag = None;
@@ -371,6 +394,7 @@ impl ToolbarState {
     }
 
     pub fn begin_text_edit(&mut self, anchor: (f64, f64), scale: f32) {
+        self.text_box_drag = None;
         self.text_edit = Some(TextEdit::new(anchor, scale, self.style, None));
     }
 
@@ -403,6 +427,7 @@ impl ToolbarState {
         logical.font_family = a.font_family;
         logical.bold = a.bold;
         logical.italic = a.italic;
+        self.text_box_drag = None;
         self.text_edit = Some(TextEdit::from_existing(
             a.start,
             scale,
@@ -416,9 +441,87 @@ impl ToolbarState {
 
     pub fn cancel_text_edit(&mut self) {
         self.text_edit = None;
+        self.text_box_drag = None;
+    }
+
+    /// 按新字号重排文字标注，固定对角点不动
+    pub fn resize_text_annotation(
+        &mut self,
+        idx: usize,
+        corner: usize,
+        fixed: (f64, f64),
+        font: f32,
+        tiles: &[annotate::SourceTile],
+    ) -> bool {
+        if idx >= self.annotations.len() {
+            return false;
+        }
+        if self.annotations[idx].annotation.tool != Tool::Text {
+            return false;
+        }
+        let mut probe = self.annotations[idx].annotation.clone();
+        probe.font_size = font;
+        let (_, _, w, h) = probe.bounds(&mut self.engine);
+        let anchor = crate::text_edit::text_box_anchor_from_fixed(fixed, (w, h), corner);
+        let a = &mut self.annotations[idx].annotation;
+        a.font_size = font;
+        a.start = anchor;
+        a.end = anchor;
+        self.refresh_item(idx, tiles);
+        true
+    }
+
+    /// 拖拽结束后把本次缩放记成一条可撤销历史
+    pub fn commit_text_resize_history(&mut self, idx: usize, before: Annotation) {
+        if idx >= self.annotations.len() {
+            return;
+        }
+        let after = self.annotations[idx].annotation.clone();
+        let changed =
+            (after.font_size - before.font_size).abs() > 1e-6 || after.start != before.start;
+        if !changed {
+            return;
+        }
+        self.undone.clear();
+        self.undo_ops.push(HistoryOp::Replace {
+            index: idx,
+            before,
+            after,
+        });
+    }
+
+    /// 按拖拽状态更新编辑中的文字框；
+    /// returns true 表示本次确实改动了字号/锚点。
+    pub fn drag_text_edit_box(
+        &mut self,
+        corner: usize,
+        fixed: (f64, f64),
+        start_diag: f64,
+        start_font: f32,
+        min_font: f32,
+        max_font: f32,
+        edit_scale: f32,
+        pointer: (f64, f64),
+    ) -> bool {
+        let ratio = crate::text_edit::text_box_scale(fixed, pointer, start_diag) as f32;
+        let font = (start_font * ratio).clamp(min_font, max_font);
+        let ToolbarState { text_edit, engine, .. } = self;
+        let Some(edit) = text_edit.as_mut() else {
+            return false;
+        };
+        let (lw, lh) = edit.measure_with_font(engine, font);
+        let size_phys = (
+            lw as f64 * edit_scale as f64,
+            lh as f64 * edit_scale as f64,
+        );
+        let anchor = crate::text_edit::text_box_anchor_from_fixed(fixed, size_phys, corner);
+        edit.style.font_size = font;
+        edit.anchor = anchor;
+        true
     }
 
     pub fn finish_text_edit(&mut self, tiles: &[annotate::SourceTile]) -> bool {
+        self.text_box_drag = None;
         let Some(edit) = self.text_edit.take() else {
             return false;
         };
@@ -819,6 +922,46 @@ pub fn layout(
 
 pub use crate::text_edit::{text_replace, utf16_to_byte};
 
+/// 绘制文字控制框（蓝色边框 + 四角白色方形手柄），供覆盖层与贴图共用
+pub fn paint_text_resize_box(
+    window: &mut gpui::Window,
+    origin: gpui::Point<gpui::Pixels>,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+) {
+    use gpui::{fill, outline, point, px, rgb, size, BorderStyle, Bounds};
+    let pad = 2.0f32;
+    let (x, y, w, h) = (x - pad, y - pad, w + pad * 2.0, h + pad * 2.0);
+    let border = rgb(0x007AFF);
+    let t = 1.5f32;
+    let mut line = |lx: f32, ly: f32, lw: f32, lh: f32| {
+        if lw > 0.0 && lh > 0.0 {
+            window.paint_quad(fill(
+                Bounds {
+                    origin: point(origin.x + px(lx), origin.y + px(ly)),
+                    size: size(px(lw), px(lh)),
+                },
+                border,
+            ));
+        }
+    };
+    line(x, y - t / 2.0, w, t);
+    line(x, y + h - t / 2.0, w, t);
+    line(x - t / 2.0, y, t, h);
+    line(x + w - t / 2.0, y, t, h);
+    let hs = 8.0f32;
+    for (cx, cy) in [(x, y), (x + w, y), (x, y + h), (x + w, y + h)] {
+        let b = Bounds {
+            origin: point(origin.x + px(cx - hs / 2.0), origin.y + px(cy - hs / 2.0)),
+            size: size(px(hs), px(hs)),
+        };
+        window.paint_quad(fill(b, rgb(0xFFFFFF)));
+        window.paint_quad(outline(b, border, BorderStyle::Solid));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -920,6 +1063,78 @@ mod tests {
         assert!(state.undo(&tiles));
         assert_eq!(state.annotations.len(), 1);
         assert_eq!(state.annotations[0].annotation.text, "文字");
+    }
+
+    #[test]
+    fn text_annotation_resize_scales_font_keeps_fixed_corner_and_undoes() {
+        let mut state = ToolbarState::new(true);
+        let tiles: Vec<annotate::SourceTile> = Vec::new();
+        state.begin_text_edit((100.0, 100.0), 2.0);
+        state.text_edit.as_mut().unwrap().replace(None, "测试", None);
+        assert!(state.finish_text_edit(&tiles));
+        let before = state.annotations[0].annotation.clone();
+        let (_, _, w0, h0) = before.bounds(&mut state.engine);
+        // 拖右下角（固定左上）：锚点不变，字号翻倍
+        assert!(state.resize_text_annotation(
+            0,
+            3,
+            before.start,
+            before.font_size * 2.0,
+            &tiles
+        ));
+        let after = state.annotations[0].annotation.clone();
+        assert_eq!(after.font_size, before.font_size * 2.0);
+        assert_eq!(after.start, before.start);
+        let (_, _, w1, h1) = after.bounds(&mut state.engine);
+        assert!(w1 > w0 && h1 > h0);
+        state.commit_text_resize_history(0, before.clone());
+        assert!(state.undo(&tiles));
+        assert!((state.annotations[0].annotation.font_size - before.font_size).abs() < 1e-6);
+        assert_eq!(state.annotations[0].annotation.start, before.start);
+        assert!(state.redo(&tiles));
+        assert!((state.annotations[0].annotation.font_size - before.font_size * 2.0).abs() < 1e-6);
+        // 拖左上角（固定右下）：右下角保持不动
+        let cur = state.annotations[0].annotation.clone();
+        let fixed = crate::text_edit::text_box_fixed_corner(
+            cur.start,
+            (
+                cur.bounds(&mut state.engine).2,
+                cur.bounds(&mut state.engine).3,
+            ),
+            0,
+        );
+        assert!(state.resize_text_annotation(0, 0, fixed, cur.font_size * 0.5, &tiles));
+        let shrunk = &state.annotations[0].annotation;
+        let (sx, sy, sw, sh) = shrunk.bounds(&mut state.engine);
+        assert!((sx + sw - fixed.0).abs() < 1.5, "右下 x 应保持");
+        assert!((sy + sh - fixed.1).abs() < 1.5, "右下 y 应保持");
+    }
+
+    #[test]
+    fn drag_edit_text_box_updates_font_and_anchor() {
+        let mut state = ToolbarState::new(true);
+        state.begin_text_edit((50.0, 60.0), 2.0);
+        {
+            let edit = state.text_edit.as_mut().unwrap();
+            edit.replace(None, "abc", None);
+        }
+        let edit_scale = 2.0f32;
+        let font0 = state.text_edit.as_ref().unwrap().style.font_size;
+        let (w0, h0) = state
+            .text_edit
+            .as_ref()
+            .unwrap()
+            .text_size(&mut state.engine);
+        let size_phys = (w0 as f64 * 2.0, h0 as f64 * 2.0);
+        // 拖右下角固定左上，指针到固定点距离变为 sqrt(2) 倍 -> 具体倍率由 text_box_scale 计算
+        let fixed = (50.0, 60.0);
+        let diag = size_phys.0.hypot(size_phys.1);
+        let pointer = (fixed.0 + size_phys.0 * 2.0, fixed.1 + size_phys.1 * 2.0);
+        let ratio = crate::text_edit::text_box_scale(fixed, pointer, diag) as f32;
+        assert!(state.drag_text_edit_box(3, fixed, diag, font0, 6.0, 400.0, edit_scale, pointer));
+        let edit = state.text_edit.as_ref().unwrap();
+        assert!((edit.style.font_size - (font0 * ratio)).abs() < 0.01);
+        assert_eq!(edit.anchor, fixed);
     }
 
     #[test]

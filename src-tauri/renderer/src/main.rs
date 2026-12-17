@@ -964,6 +964,102 @@ fn handle_dismiss(shared: &Rc<Shared>, cx: &mut App) {
     end_session(shared, cx);
 }
 
+fn text_box_drag_for_edit(session: &mut Session, frame: &MonitorFrame, pos_f: (f32, f32)) -> bool {
+    let scale = frame.scale.max(0.01) as f32;
+    let Some(edit) = session.toolbar.text_edit.as_ref() else {
+        return false;
+    };
+    let anchor = edit.anchor;
+    let font = edit.style.font_size;
+    let mut eng = annotate::TextEngine::new();
+    let (w, h) = edit.text_size(&mut eng);
+    let lx = (anchor.0 - frame.x as f64) as f32 / scale;
+    let ly = (anchor.1 - frame.y as f64) as f32 / scale;
+    let Some(corner) = text_edit::text_handle_hit((lx, ly, w, h), pos_f) else {
+        return false;
+    };
+    let size_phys = (w as f64 * scale as f64, h as f64 * scale as f64);
+    let fixed = text_edit::text_box_fixed_corner(anchor, size_phys, corner);
+    let diag = size_phys.0.hypot(size_phys.1).max(1.0);
+    session.toolbar.text_box_drag = Some(toolbar::TextBoxDrag {
+        idx: None,
+        corner,
+        fixed,
+        start_diag: diag,
+        start_font: font,
+        min_font: 6.0,
+        max_font: 400.0,
+        edit_scale: scale,
+        before: None,
+    });
+    true
+}
+
+fn text_box_drag_for_selected(
+    session: &mut Session,
+    frame: &MonitorFrame,
+    pos_f: (f32, f32),
+) -> bool {
+    if session.toolbar.active_tool.is_some() || session.toolbar.text_edit.is_some() {
+        return false;
+    }
+    let Some(idx) = session.toolbar.selected else {
+        return false;
+    };
+    let Some(item) = session.toolbar.annotations.get(idx) else {
+        return false;
+    };
+    let a = item.annotation.clone();
+    if a.tool != annotate::Tool::Text {
+        return false;
+    }
+    let scale = frame.scale.max(0.01) as f32;
+    let mut eng = annotate::TextEngine::new();
+    let (bx, by, bw, bh) = a.bounds(&mut eng);
+    let lx = (bx - frame.x as f64) as f32 / scale;
+    let ly = (by - frame.y as f64) as f32 / scale;
+    let (w, h) = (bw as f32 / scale, bh as f32 / scale);
+    let Some(corner) = text_edit::text_handle_hit((lx, ly, w, h), pos_f) else {
+        return false;
+    };
+    let fixed = text_edit::text_box_fixed_corner(a.start, (bw, bh), corner);
+    let diag = bw.hypot(bh).max(1.0);
+    session.toolbar.text_box_drag = Some(toolbar::TextBoxDrag {
+        idx: Some(idx),
+        corner,
+        fixed,
+        start_diag: diag,
+        start_font: a.font_size,
+        min_font: 6.0 * scale,
+        max_font: 400.0 * scale,
+        edit_scale: scale,
+        before: Some(a),
+    });
+    true
+}
+
+fn apply_text_box_drag(t: &mut ToolbarState, tiles: &[annotate::SourceTile], pointer: (f64, f64)) {
+    let Some(drag) = t.text_box_drag.clone() else {
+        return;
+    };
+    if let Some(idx) = drag.idx {
+        let ratio = text_edit::text_box_scale(drag.fixed, pointer, drag.start_diag) as f32;
+        let font = (drag.start_font * ratio).clamp(drag.min_font, drag.max_font);
+        t.resize_text_annotation(idx, drag.corner, drag.fixed, font, tiles);
+    } else {
+        t.drag_text_edit_box(
+            drag.corner,
+            drag.fixed,
+            drag.start_diag,
+            drag.start_font,
+            drag.min_font,
+            drag.max_font,
+            drag.edit_scale,
+            pointer,
+        );
+    }
+}
+
 fn handle_mouse_down(
     shared: &Rc<Shared>,
     idx: usize,
@@ -1034,6 +1130,10 @@ fn handle_mouse_down(
                 session.toolbar.show_style_panel = false;
             } else if session.toolbar.action_pending {
                 // 动作提交中：等待宿主回复，不接受新操作
+            } else if text_box_drag_for_edit(session, &frame, pos_f)
+                || text_box_drag_for_selected(session, &frame, pos_f)
+            {
+                // 拖拽文字控制框角点：调整字号
             } else if session.toolbar.text_edit.is_some() {
                 let scale = frame.scale.max(0.01) as f32;
                 let mut placed = false;
@@ -1183,7 +1283,9 @@ fn handle_mouse_move(
             let bounds = toolbar_bounds(session);
             let tiles = tiles_for(session);
             let t = &mut session.toolbar;
-            if let Some(draft) = t.draft.as_mut() {
+            if t.text_box_drag.is_some() {
+                apply_text_box_drag(t, &tiles, gg);
+            } else if let Some(draft) = t.draft.as_mut() {
                 draft.end = gg;
                 if matches!(draft.tool, annotate::Tool::Pen | annotate::Tool::Highlighter) {
                     if let Some(&(lx, ly)) = draft.points.last() {
@@ -1304,7 +1406,12 @@ fn handle_mouse_up(shared: &Rc<Shared>, idx: usize, pos: gpui::Point<gpui::Pixel
                 clamp_rect(rect, bounds)
             });
             let t = &mut session.toolbar;
-            if let Some(mut draft) = t.draft.take() {
+            if let Some(drag) = t.text_box_drag.take() {
+                if let (Some(idx), Some(before)) = (drag.idx, drag.before) {
+                    t.commit_text_resize_history(idx, before);
+                }
+                changed = true;
+            } else if let Some(mut draft) = t.draft.take() {
                 draft.end = gg;
                 let commit = if matches!(draft.tool, annotate::Tool::Pen | annotate::Tool::Highlighter)
                 {
@@ -2108,6 +2215,32 @@ fn paint_canvas(bounds: Bounds<gpui::Pixels>, shared: &Shared, idx: usize, windo
         }
         if let Some(draft) = &session.toolbar.draft {
             paint_draft_preview(window, origin, frame, draft);
+        }
+        // 文字控制框：编辑中的文字或已选中的文字标注
+        if let Some(edit) = &session.toolbar.text_edit {
+            let mut eng = annotate::TextEngine::new();
+            let (w, h) = edit.text_size(&mut eng);
+            let lx = (edit.anchor.0 - frame.x as f64) as f32 / scale;
+            let ly = (edit.anchor.1 - frame.y as f64) as f32 / scale;
+            toolbar::paint_text_resize_box(window, origin, lx, ly, w, h);
+        } else if let Some(idx) = session.toolbar.selected {
+            if let Some(item) = session.toolbar.annotations.get(idx) {
+                let a = &item.annotation;
+                if a.tool == annotate::Tool::Text {
+                    let mut eng = annotate::TextEngine::new();
+                    let (bx, by, bw, bh) = a.bounds(&mut eng);
+                    let lx = (bx - frame.x as f64) as f32 / scale;
+                    let ly = (by - frame.y as f64) as f32 / scale;
+                    toolbar::paint_text_resize_box(
+                        window,
+                        origin,
+                        lx,
+                        ly,
+                        bw as f32 / scale,
+                        bh as f32 / scale,
+                    );
+                }
+            }
         }
     }
 

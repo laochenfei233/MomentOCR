@@ -382,11 +382,17 @@ impl TextEdit {
 
     /// 整段文字的测量尺寸（逻辑像素）
     pub fn text_size(&self, engine: &mut TextEngine) -> (f32, f32) {
+        self.measure_with_font(engine, self.style.font_size)
+    }
+
+    /// 按指定字号测量整段文字（逻辑像素），用于拖拽文字框时实时试算新尺寸
+    pub fn measure_with_font(&self, engine: &mut TextEngine, font_size: f32) -> (f32, f32) {
+        let line_height = (font_size * 1.25).max(font_size + 2.0);
         if self.text.is_empty() {
-            return (0.0, self.line_height());
+            return (0.0, line_height);
         }
         let st = self.style;
-        let (w, h) = engine.measure(&self.text, st.font_size, st.font_family, st.bold, st.italic);
+        let (w, h) = engine.measure(&self.text, font_size, st.font_family, st.bold, st.italic);
         (w as f32, h as f32)
     }
 
@@ -602,6 +608,54 @@ pub fn byte_to_utf16(s: &str, byte_idx: usize) -> usize {
         .sum()
 }
 
+/// 文字框角点：0=左上 1=右上 2=左下 3=右下。返回被拖角对角（固定角）的坐标。
+pub fn text_box_fixed_corner(anchor: (f64, f64), size: (f64, f64), corner: usize) -> (f64, f64) {
+    match corner {
+        0 => (anchor.0 + size.0, anchor.1 + size.1),
+        1 => (anchor.0, anchor.1 + size.1),
+        2 => (anchor.0 + size.0, anchor.1),
+        _ => anchor,
+    }
+}
+
+/// 由固定角与新尺寸反推新的文字左上角锚点
+pub fn text_box_anchor_from_fixed(
+    fixed: (f64, f64),
+    new_size: (f64, f64),
+    corner: usize,
+) -> (f64, f64) {
+    match corner {
+        0 => (fixed.0 - new_size.0, fixed.1 - new_size.1),
+        1 => (fixed.0, fixed.1 - new_size.1),
+        2 => (fixed.0 - new_size.0, fixed.1),
+        _ => fixed,
+    }
+}
+
+/// 角点拖拽缩放倍率：指针到固定角距离 / 初始对角距离
+pub fn text_box_scale(fixed: (f64, f64), pointer: (f64, f64), start_diag: f64) -> f64 {
+    let dx = pointer.0 - fixed.0;
+    let dy = pointer.1 - fixed.1;
+    ((dx * dx + dy * dy).sqrt() / start_diag.max(1e-6)).clamp(0.02, 50.0)
+}
+
+/// 文字框四角在给定矩形内的位置（逻辑坐标）
+pub fn text_handle_points(rect: (f32, f32, f32, f32)) -> [(f32, f32); 4] {
+    let (x, y, w, h) = rect;
+    [(x, y), (x + w, y), (x, y + h), (x + w, y + h)]
+}
+
+/// 命中 8px 左右的手柄热区，返回角点序号
+pub fn text_handle_hit(rect: (f32, f32, f32, f32), pos: (f32, f32)) -> Option<usize> {
+    const HIT: f32 = 9.0;
+    for (i, (cx, cy)) in text_handle_points(rect).into_iter().enumerate() {
+        if (pos.0 - cx).abs() <= HIT && (pos.1 - cy).abs() <= HIT {
+            return Some(i);
+        }
+    }
+    None
+}
+
 /// 兼容旧调用名：返回 None 时的默认替换范围由 TextEdit 自己决定（当前选区）
 pub fn text_replace(
     edit: &mut TextEdit,
@@ -784,5 +838,43 @@ mod tests {
         text_replace(&mut e2, Some(0..0), "中", None);
         assert_eq!(e2.text, "中😀");
         assert_eq!(e2.cursor, 1);
+    }
+
+    #[test]
+    fn text_box_corner_math_keeps_opposite_corner_fixed() {
+        let anchor = (100.0, 50.0);
+        let size = (80.0, 40.0);
+        // 拖右下角：左上角保持不动
+        let fixed = text_box_fixed_corner(anchor, size, 3);
+        assert_eq!(fixed, anchor);
+        assert_eq!(text_box_anchor_from_fixed(fixed, (160.0, 80.0), 3), anchor);
+        // 拖左上角：右下角固定
+        let fixed = text_box_fixed_corner(anchor, size, 0);
+        assert_eq!(fixed, (180.0, 90.0));
+        let new_anchor = text_box_anchor_from_fixed(fixed, (160.0, 80.0), 0);
+        assert_eq!(new_anchor, (20.0, 10.0));
+        // 拖右上角：左下固定
+        let fixed = text_box_fixed_corner(anchor, size, 1);
+        assert_eq!(fixed, (100.0, 90.0));
+        assert_eq!(text_box_anchor_from_fixed(fixed, (160.0, 80.0), 1), (100.0, 10.0));
+        // 拖左下角：右上固定
+        let fixed = text_box_fixed_corner(anchor, size, 2);
+        assert_eq!(fixed, (180.0, 50.0));
+        assert_eq!(text_box_anchor_from_fixed(fixed, (160.0, 80.0), 2), (20.0, 50.0));
+    }
+
+    #[test]
+    fn text_box_scale_and_handle_hit() {
+        let fixed = (0.0, 0.0);
+        // 指针在对角线两倍距离 -> 放大 2 倍
+        assert!((text_box_scale(fixed, (60.0, 80.0), 50.0) - 2.0).abs() < 1e-9);
+        // 很近 -> 收缩但不为 0
+        assert!(text_box_scale(fixed, (0.0, 0.0), 50.0) >= 0.02);
+        let rect = (10.0, 20.0, 100.0, 40.0);
+        assert_eq!(text_handle_hit(rect, (10.0, 20.0)), Some(0));
+        assert_eq!(text_handle_hit(rect, (110.0, 20.0)), Some(1));
+        assert_eq!(text_handle_hit(rect, (10.0, 60.0)), Some(2));
+        assert_eq!(text_handle_hit(rect, (110.0, 60.0)), Some(3));
+        assert_eq!(text_handle_hit(rect, (60.0, 40.0)), None);
     }
 }
