@@ -1350,8 +1350,7 @@ impl Render for PinView {
             };
             root = root
                 .child(mk(tf.knob, "↻", true))
-                .child(mk(tf.flip_h_pos, "⇋", false))
-                .child(mk(tf.flip_v_pos, "⇅", false));
+                .child(mk(tf.flip_h_pos, "⇋", false));
         }
         drop(st);
         let shared_caret = self.shared.clone();
@@ -1602,8 +1601,8 @@ fn try_pin_text_box_mouse_down(
                 });
                 return true;
             }
-            crate::text_edit::TextBoxHit::FlipH | crate::text_edit::TextBoxHit::FlipV => {
-                st.toggle_edit_flip(matches!(hit, crate::text_edit::TextBoxHit::FlipH));
+            crate::text_edit::TextBoxHit::FlipH => {
+                st.toggle_edit_flip(true);
                 return true;
             }
             crate::text_edit::TextBoxHit::Corner(corner) => {

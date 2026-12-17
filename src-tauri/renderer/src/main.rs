@@ -1099,8 +1099,8 @@ fn try_text_box_mouse_down(
                 });
                 return true;
             }
-            text_edit::TextBoxHit::FlipH | text_edit::TextBoxHit::FlipV => {
-                let horizontal = matches!(hit, text_edit::TextBoxHit::FlipH);
+            text_edit::TextBoxHit::FlipH => {
+                let horizontal = true;
                 if let Some(idx) = active.idx {
                     let tiles = tiles_for(session);
                     session.toolbar.toggle_text_flip(idx, horizontal, &tiles);
@@ -2951,8 +2951,7 @@ impl Render for MonitorView {
             };
             root = root
                 .child(mk(tf.knob, "↻", true))
-                .child(mk(tf.flip_h_pos, "⇋", false))
-                .child(mk(tf.flip_v_pos, "⇅", false));
+                .child(mk(tf.flip_h_pos, "⇋", false));
         }
         // 光标画在文字预览之上，支持旋转后的斜向绘制
         let shared_caret = shared.clone();

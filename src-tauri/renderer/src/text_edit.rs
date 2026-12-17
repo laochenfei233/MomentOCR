@@ -630,7 +630,6 @@ pub struct TextBoxFrame {
     pub top_mid: (f64, f64),
     pub knob: (f64, f64),
     pub flip_h_pos: (f64, f64),
-    pub flip_v_pos: (f64, f64),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -638,12 +637,12 @@ pub enum TextBoxHit {
     Corner(usize),
     Rotate,
     FlipH,
-    FlipV,
 }
 
 const ROTATE_KNOB_OFFSET: f64 = 26.0;
-const FLIP_BTN_OFFSET_X: f64 = 26.0;
-const FLIP_BTN_OFFSET_Y: f64 = 22.0;
+/// 左右镜像按钮放在文字框右上角外侧（沿局部右上方向偏移）
+const FLIP_BTN_CORNER_OFFSET_X: f64 = 16.0;
+const FLIP_BTN_CORNER_OFFSET_Y: f64 = 16.0;
 
 impl TextBoxFrame {
     pub fn new(anchor: (f64, f64), size: (f64, f64), rotation: f64) -> Self {
@@ -662,8 +661,10 @@ impl TextBoxFrame {
         ];
         let top_mid = local(0.0, -h / 2.0);
         let knob = local(0.0, -h / 2.0 - ROTATE_KNOB_OFFSET);
-        let flip_h_pos = local(-FLIP_BTN_OFFSET_X, -h / 2.0 - FLIP_BTN_OFFSET_Y);
-        let flip_v_pos = local(FLIP_BTN_OFFSET_X, -h / 2.0 - FLIP_BTN_OFFSET_Y);
+        let flip_h_pos = local(
+            w / 2.0 + FLIP_BTN_CORNER_OFFSET_X,
+            -h / 2.0 - FLIP_BTN_CORNER_OFFSET_Y,
+        );
         Self {
             center,
             width: w,
@@ -673,7 +674,6 @@ impl TextBoxFrame {
             top_mid,
             knob,
             flip_h_pos,
-            flip_v_pos,
         }
     }
 
@@ -685,9 +685,6 @@ impl TextBoxFrame {
         }
         if dist(self.flip_h_pos) <= 11.0 {
             return Some(TextBoxHit::FlipH);
-        }
-        if dist(self.flip_v_pos) <= 11.0 {
-            return Some(TextBoxHit::FlipV);
         }
         for (i, c) in self.corners.iter().enumerate() {
             if dist(*c) <= 9.0 {
@@ -1033,13 +1030,10 @@ mod tests {
         assert!((tf.knob.0 - 196.0).abs() < 1e-6);
         assert!((tf.knob.1 - 120.0).abs() < 1e-6);
         assert_eq!(tf.hit((tf.knob.0 as f32, tf.knob.1 as f32)), Some(TextBoxHit::Rotate));
+        // 镜像按钮位于右上角外侧：局部 (w/2+16, -h/2-16) 旋转后命中
         assert_eq!(
             tf.hit((tf.flip_h_pos.0 as f32, tf.flip_h_pos.1 as f32)),
             Some(TextBoxHit::FlipH)
-        );
-        assert_eq!(
-            tf.hit((tf.flip_v_pos.0 as f32, tf.flip_v_pos.1 as f32)),
-            Some(TextBoxHit::FlipV)
         );
         let c = tf.corners[3];
         assert_eq!(tf.hit((c.0 as f32, c.1 as f32)), Some(TextBoxHit::Corner(3)));
