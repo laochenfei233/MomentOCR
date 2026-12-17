@@ -1309,12 +1309,162 @@ fn register_pin_listeners(window: &mut Window, shared: &Rc<RefCell<PinState>>, f
         }
         handle_pin_mouse_up(&shared_up, event, window, cx);
     });
+    let shared_scroll = shared.clone();
+    window.on_mouse_event(move |event: &gpui::ScrollEvent, phase, window, cx| {
+        if phase != DispatchPhase::Capture {
+            return;
+        }
+        handle_pin_scroll(&shared_scroll, event, window, cx);
+    });
     let shared_key = shared.clone();
     window.on_key_event(move |event: &KeyDownEvent, phase, window, cx| {
         if phase == DispatchPhase::Bubble {
             handle_pin_key(&shared_key, event, window, cx);
         }
     });
+}
+
+/// 滚轮缩放目标：按物理像素执行旧版上下限，返回新的逻辑窗口尺寸。
+/// 已到下限继续缩小时返回 None，避免被系统最小尺寸反向抬大。
+fn pin_zoom_size(
+    win_w: f32,
+    win_h: f32,
+    factor: f32,
+    scale: f32,
+) -> Option<(f32, f32)> {
+    let scale = scale.max(0.01);
+    let min_phys_w = 120.0 * scale;
+    let min_phys_h = 40.0 * scale;
+    let max_phys = 8000.0f32;
+    let cur_w = (win_w * scale).max(1.0);
+    let cur_h = (win_h * scale).max(1.0);
+    let target_w = (cur_w * factor).round();
+    let target_h = (cur_h * factor).round();
+    if factor < 1.0 && (target_w < min_phys_w || target_h < min_phys_h) {
+        return None;
+    }
+    let w = target_w.clamp(min_phys_w, max_phys) / scale;
+    let h = target_h.clamp(min_phys_h, max_phys) / scale;
+    Some((w.max(1.0), h.max(1.0)))
+}
+
+#[cfg(target_os = "macos")]
+fn macos_frame(ptr: *mut objc2::runtime::AnyObject) -> (f64, f64, f64, f64) {
+    use objc2::msg_send;
+    use objc2_foundation::NSRect;
+    // SAFETY: ptr 来自存活窗口，frame 读取为同步调用
+    unsafe {
+        let r: NSRect = msg_send![ptr, frame];
+        (r.origin.x, r.origin.y, r.size.width, r.size.height)
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn macos_set_frame(
+    ptr: *mut objc2::runtime::AnyObject,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+) {
+    use objc2::msg_send;
+    use objc2::runtime::Bool;
+    use objc2_foundation::{NSPoint, NSRect, NSSize};
+    // SAFETY: ptr 来自存活窗口；坐标沿用 AppKit frame 坐标系
+    unsafe {
+        let rect = NSRect {
+            origin: NSPoint { x, y },
+            size: NSSize { width, height },
+        };
+        let _: () = msg_send![ptr, setFrame: rect display: Bool::new(true)];
+    }
+}
+
+/// 调整窗口尺寸并把中心保持原位；随后同步宿主记录的贴图坐标。
+fn pin_resize_centered(
+    shared: &Rc<RefCell<PinState>>,
+    window: &mut Window,
+    new_w: f32,
+    new_h: f32,
+    cx: &mut App,
+) {
+    #[cfg(target_os = "macos")]
+    {
+        // GPUI 的 Window::resize 是异步投递的，这里同步设置 frame 才能读到新尺寸并保持中心
+        let ptr = shared.borrow().ns_window;
+        if let Some(ptr) = ptr {
+            let (ox, oy, ow, oh) = macos_frame(ptr);
+            let center_x = ox + ow / 2.0;
+            let center_y = oy + oh / 2.0;
+            let nw = new_w as f64;
+            let nh = new_h as f64;
+            macos_set_frame(ptr, center_x - nw / 2.0, center_y - nh / 2.0, nw, nh);
+        }
+    }
+    window.resize(size(px(new_w), px(new_h)));
+    #[cfg(not(target_os = "macos"))]
+    let _ = (new_w, new_h);
+    let mut outbound = None;
+    {
+        let mut st = shared.borrow_mut();
+        let bounds = window.bounds();
+        let x = (bounds.origin.x.as_f32() * st.scale).round() as i32;
+        let y = (bounds.origin.y.as_f32() * st.scale).round() as i32;
+        if x != st.x || y != st.y {
+            st.x = x;
+            st.y = y;
+            outbound = Some(PinToMain::Position { x, y });
+        }
+    }
+    if let Some(msg) = outbound {
+        shared.borrow().send(&msg);
+    }
+    notify_pin(shared, cx);
+}
+
+fn handle_pin_scroll(
+    shared: &Rc<RefCell<PinState>>,
+    event: &gpui::ScrollEvent,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let delta_y = match event.delta {
+        gpui::ScrollDelta::Pixels(p) => p.y.as_f32(),
+        gpui::ScrollDelta::Lines(p) => p.y,
+    };
+    if delta_y == 0.0 {
+        return;
+    }
+    let mods = event.modifiers;
+    let mut new_size: Option<(f32, f32)> = None;
+    let mut opacity_changed = false;
+    {
+        let mut st = shared.borrow_mut();
+        if st.text_edit.is_some() || st.annotating || st.picking || st.menu.is_some() {
+            return;
+        }
+        if mods.control {
+            let step = if delta_y > 0.0 { -0.1 } else { 0.1 };
+            let next = ((st.opacity + step).clamp(0.1, 1.0) * 100.0).round() / 100.0;
+            if (next - st.opacity).abs() > 0.001 {
+                st.opacity = next;
+                #[cfg(target_os = "macos")]
+                if let Some(ptr) = st.ns_window {
+                    set_window_alpha(ptr, st.opacity as f64);
+                }
+                opacity_changed = true;
+            }
+        } else {
+            let factor = if delta_y > 0.0 { 0.92 } else { 1.08 };
+            let (win_w, win_h) = win_size(window);
+            new_size = pin_zoom_size(win_w, win_h, factor, st.scale);
+        }
+    }
+    if let Some((nw, nh)) = new_size {
+        pin_resize_centered(shared, window, nw, nh, cx);
+    } else if opacity_changed {
+        notify_pin(shared, cx);
+    }
 }
 
 fn win_size(window: &Window) -> (f32, f32) {
@@ -2022,5 +2172,22 @@ mod tests {
             .collect();
         assert_eq!(tools.len(), 6);
         assert!(boxes.iter().any(|b| matches!(b.btn, PinBtn::Done)));
+    }
+
+    #[test]
+    fn pin_zoom_size_matches_legacy_limits_and_centering_delta() {
+        // 2x 屏：400x200 逻辑 = 800x400 物理；放大 1.08
+        let (w, h) = pin_zoom_size(400.0, 200.0, 1.08, 2.0).unwrap();
+        assert!((w - 432.0).abs() < 0.01);
+        assert!((h - 216.0).abs() < 0.01);
+        // 中心不变时左上角位移 = (旧尺寸 - 新尺寸) / 2
+        assert!(((w - 400.0) / 2.0 - 16.0).abs() < 0.01);
+        // 到达最小逻辑尺寸 120x40 后继续缩小不再变化
+        assert!(pin_zoom_size(120.0, 40.0, 0.92, 2.0).is_none());
+        assert!(pin_zoom_size(120.0, 40.0, 0.92, 1.0).is_none());
+        // 已低于最小值时放大仍回到合法范围
+        let (w, h) = pin_zoom_size(100.0, 30.0, 1.08, 1.0).unwrap();
+        assert!((w - 120.0).abs() < 0.01);
+        assert!((h - 40.0).abs() < 0.01);
     }
 }

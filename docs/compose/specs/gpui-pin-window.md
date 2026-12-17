@@ -12,7 +12,9 @@ commits: null
 
 ## Report
 
-待确认。接替 [辅助窗口](gpui-auxiliary-windows.md) S2.2 及其贴图任务。基线已有 `renderer pin`、`gpui_pin.rs` 与 `PinToMain` / `MainToPin`，macOS 默认使用 GPUI；目标是补齐差异和移除宿主依赖，不是再造一条贴图链路。
+接替 [辅助窗口](gpui-auxiliary-windows.md) S2.2 及其贴图任务。基线已有 `renderer pin`、`gpui_pin.rs` 与 `PinToMain` / `MainToPin`，macOS 默认使用 GPUI；目标是补齐差异和移除宿主依赖，不是再造一条贴图链路。
+
+进度（2026-12-17）：文字编辑内核统一并支持双击重编辑，标注历史改为 Add/Delete/Replace 操作栈；补齐滚轮缩放（按旧版 1.08/0.92、120×40 逻辑下限与 8000 物理上限，以窗口中心为锚同步设置 AppKit frame 并回报贴图位置）与 Ctrl+滚轮透明度（0.1 步进，0.1–1.0）。`pin_zoom_size` 单元测试通过。尚未验证/未完成：真机滚轮居中、小图菜单扩容补偿、多显示器混合 DPI 拖动/落位、六种工具样式细节、跨平台启用与旧路由删除。
 
 ## [S1] Problem
 
