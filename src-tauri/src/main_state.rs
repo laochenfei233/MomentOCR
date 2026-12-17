@@ -23,6 +23,7 @@ struct Runtime {
     update_message: Option<String>,
     shortcut_issues: Vec<Feedback>,
     banner: Option<Feedback>,
+    permission_prompt: Option<String>,
 }
 
 impl Default for Runtime {
@@ -43,6 +44,7 @@ impl Default for Runtime {
             update_message: None,
             shortcut_issues: Vec::new(),
             banner: None,
+            permission_prompt: None,
         }
     }
 }
@@ -320,6 +322,7 @@ pub fn build_snapshot() -> MainSnapshot {
         translation_plugins: translation_plugins(),
         shortcut_issues: rt.shortcut_issues.clone(),
         banner: rt.banner.clone(),
+        permission_prompt: rt.permission_prompt.clone(),
     }
 }
 
@@ -328,6 +331,12 @@ pub fn build_snapshot() -> MainSnapshot {
 pub fn set_banner(banner: Option<Feedback>) {
     if let Ok(mut rt) = RUNTIME.lock() {
         rt.banner = banner;
+    }
+}
+
+pub fn set_permission_prompt(prompt: Option<String>) {
+    if let Ok(mut rt) = RUNTIME.lock() {
+        rt.permission_prompt = prompt;
     }
 }
 

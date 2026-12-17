@@ -410,6 +410,9 @@ pub struct MainSnapshot {
     pub translation_plugins: Vec<PluginMeta>,
     pub shortcut_issues: Vec<Feedback>,
     pub banner: Option<Feedback>,
+    /// 需要用户处理的权限弹窗（例如 "screen_capture"），为 None 时不显示
+    #[serde(default)]
+    pub permission_prompt: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Debug, PartialEq)]
@@ -444,6 +447,8 @@ pub enum AppToMain {
     ShotAction { target: String, action: String },
     HideWindow,
     Quit,
+    OpenPermissionSettings { kind: String },
+    DismissPermission,
 }
 
 pub fn write_msg<T: Serialize>(out: &mut impl Write, msg: &T) -> io::Result<()> {

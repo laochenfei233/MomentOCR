@@ -49,6 +49,7 @@ fn sample_snapshot() -> MainSnapshot {
         translation_plugins: vec![],
         shortcut_issues: vec![],
         banner: None,
+            permission_prompt: None,
     }
 }
 

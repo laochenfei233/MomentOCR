@@ -129,6 +129,29 @@ fn reader_loop(app: AppHandle, generation: u64, stdout: std::process::ChildStdou
     }
 }
 
+
+/// 按权限类型打开系统设置；macOS 屏幕录制会先触发系统授权请求，让应用出现在列表中
+fn open_permission_settings(kind: &str) {
+    #[cfg(target_os = "macos")]
+    if kind == "screen_capture" {
+        std::thread::spawn(|| {
+            #[link(name = "CoreGraphics", kind = "framework")]
+            extern "C" {
+                // Boolean CGRequestScreenCaptureAccess(void)
+                fn CGRequestScreenCaptureAccess() -> u8;
+            }
+            // SAFETY: 调用系统 CoreGraphics API，可能弹出系统授权提示
+            let _ = unsafe { CGRequestScreenCaptureAccess() };
+            std::thread::sleep(Duration::from_millis(250));
+            let _ = std::process::Command::new("open")
+                .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")
+                .spawn();
+        });
+        return;
+    }
+    let _ = kind;
+}
+
 fn handle_msg(app: &AppHandle, generation: u64, msg: AppToMain) {
     match msg {
         AppToMain::Ready => broadcast(app),
@@ -371,6 +394,15 @@ fn handle_msg(app: &AppHandle, generation: u64, msg: AppToMain) {
                 }
                 broadcast(&app);
             });
+        }
+        AppToMain::OpenPermissionSettings { kind } => {
+            main_state::set_permission_prompt(None);
+            open_permission_settings(&kind);
+            broadcast(app);
+        }
+        AppToMain::DismissPermission => {
+            main_state::set_permission_prompt(None);
+            broadcast(app);
         }
         AppToMain::HideWindow => {}
         AppToMain::Quit => crate::exit_now(app),

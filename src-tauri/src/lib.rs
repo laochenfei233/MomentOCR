@@ -1202,12 +1202,22 @@ fn start_overlay_session_inner(app: &tauri::AppHandle, mode: SnipasteMode) -> Re
 
     #[cfg(target_os = "macos")]
     if !smoke_fake && !preflight_screen_capture() {
-        let _ = app.emit(
-            "snipaste-error",
+        // GPUI 主窗口弹出模态引导：说明原因并提供“打开系统设置”按钮
+        if gpui_main::active() {
+            main_state::set_permission_prompt(Some("screen_capture".to_string()));
+            gpui_main::broadcast(app);
+            gpui_main::present(app);
+        }
+        return Err(
             "需要「屏幕录制」权限：请到 系统设置 → 隐私与安全性 → 屏幕录制 勾选 MomentOCR 后重试"
                 .to_string(),
         );
-        return Err("screen capture permission not granted".to_string());
+    }
+    #[cfg(target_os = "macos")]
+    if !smoke_fake && gpui_main::active() {
+        // 权限已恢复：清掉之前残留的权限引导弹窗
+        main_state::set_permission_prompt(None);
+        gpui_main::broadcast(app);
     }
 
     let cursor = app.cursor_position().map_err(|e: tauri::Error| e.to_string())?;

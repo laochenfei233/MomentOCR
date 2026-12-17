@@ -88,6 +88,8 @@ enum Act {
     CycleFontSize,
     CycleFontStyle,
     CycleAlign,
+    OpenPermissionSettings(String),
+    DismissPermission,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -738,6 +740,69 @@ fn build_widgets(ui: &UiState) -> Vec<Widget> {
             }
         }
     }
+    // 权限引导弹窗（屏幕录制等）
+    if let Some(kind) = &snap.permission_prompt {
+        let (title, lines): (&str, [&str; 3]) = match kind.as_str() {
+            "screen_capture" => (
+                "需要「屏幕录制」权限",
+                [
+                    "截图前需要获得屏幕录制权限。请前往：",
+                    "系统设置 → 隐私与安全性 → 屏幕录制",
+                    "打开 MomentOCR 开关后返回重试。",
+                ],
+            ),
+            _ => (
+                "需要系统权限",
+                [
+                    "当前操作缺少必要的系统权限。",
+                    "请前往系统设置中开启对应权限。",
+                    "开启后返回重试。",
+                ],
+            ),
+        };
+        let cw = 420.0f32.min(win_w - 40.0);
+        let ch = 200.0f32;
+        let cx = (win_w - cw) / 2.0;
+        let cy = (win_h - ch) / 2.0;
+        b.push(0.0, 0.0, win_w, win_h, WKind::Scrim(Act::DismissPermission));
+        b.panel(cx, cy, cw, ch, rgb(0xFFFFFF), 12.0, Some((rgb(0xE5E5EA), 1.0)));
+        b.label(cx + 20.0, cy + 16.0, cw - 40.0, 24.0, title, 16.0, TextTone::Normal, true);
+        for (i, line) in lines.iter().enumerate() {
+            b.label(
+                cx + 20.0,
+                cy + 54.0 + i as f32 * 20.0,
+                cw - 40.0,
+                18.0,
+                line,
+                12.5,
+                if i == 0 { TextTone::Normal } else { TextTone::Muted },
+                false,
+            );
+        }
+        let btn_y = cy + ch - 46.0;
+        let primary_w = 112.0f32;
+        let secondary_w = 84.0f32;
+        let gap = 10.0f32;
+        let right = cx + cw - 20.0;
+        b.button(
+            right - secondary_w,
+            btn_y,
+            secondary_w,
+            30.0,
+            "稍后再说",
+            Act::DismissPermission,
+            BtnStyle::Secondary,
+        );
+        b.button(
+            right - secondary_w - gap - primary_w,
+            btn_y,
+            primary_w,
+            30.0,
+            "打开系统设置",
+            Act::OpenPermissionSettings(kind.clone()),
+            BtnStyle::Primary,
+        );
+    }
     b.widgets
 }
 
@@ -1085,6 +1150,12 @@ fn dispatch(shared: &Rc<RefCell<UiState>>, act: Act, window: &mut Window, cx: &m
             Act::PickFiles => send_msg = Some(AppToMain::PickFiles),
             Act::RecognizeFile(i) => send_msg = Some(AppToMain::RecognizeFile { index: i }),
             Act::RemoveFile(i) => send_msg = Some(AppToMain::RemoveFile { index: i }),
+            Act::OpenPermissionSettings(kind) => {
+                send_msg = Some(AppToMain::OpenPermissionSettings { kind });
+            }
+            Act::DismissPermission => {
+                send_msg = Some(AppToMain::DismissPermission);
+            }
             Act::StartShot(mode) => send_msg = Some(AppToMain::StartScreenshot {
                 mode: mode.to_string(),
             }),
@@ -2317,6 +2388,7 @@ mod tests {
             translation_plugins: vec![],
             shortcut_issues: vec![],
             banner: None,
+            permission_prompt: None,
         }
     }
 
@@ -2385,6 +2457,31 @@ mod tests {
             widgets[hit].kind,
             WKind::Button { act: Act::RestoreHistory(_), .. }
         ));
+    }
+
+    #[test]
+    fn permission_prompt_modal_explains_and_guides_to_settings() {
+        let mut snap = snap_with_history(0);
+        snap.permission_prompt = Some("screen_capture".to_string());
+        let ui = ui_with(snap);
+        let widgets = build_widgets(&ui);
+        assert!(widgets
+            .iter()
+            .any(|w| w.label.contains("屏幕录制") && w.label.contains("权限")));
+        assert!(widgets.iter().any(|w| w.label == "打开系统设置"));
+        assert!(widgets.iter().any(|w| matches!(
+            &w.kind,
+            WKind::Button { act: Act::OpenPermissionSettings(kind), .. } if kind == "screen_capture"
+        )));
+        assert!(widgets.iter().any(|w| matches!(
+            &w.kind,
+            WKind::Button { act: Act::DismissPermission, .. }
+        )));
+        // 关闭权限提示后不再渲染弹窗
+        let mut snap2 = snap_with_history(0);
+        snap2.permission_prompt = None;
+        let widgets2 = build_widgets(&ui_with(snap2));
+        assert!(!widgets2.iter().any(|w| w.label == "打开系统设置"));
     }
 
     #[test]
