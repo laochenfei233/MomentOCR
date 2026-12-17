@@ -2239,19 +2239,21 @@ struct ToolbarUi {
 }
 
 fn toolbar_ui(shared: &Shared, idx: usize) -> Option<ToolbarUi> {
-    let guard = shared.session.borrow();
-    let session = guard.as_ref()?;
-    if !session.toolbar.enabled {
-        return None;
-    }
-    let frames = monitor_frames(session);
-    let owner = toolbar::owner_monitor(session.toolbar.selection, &frames, session.cursor_monitor);
-    let layout = if owner == idx {
-        toolbar::layout(&session.toolbar, &frames, owner)
-    } else {
-        None
+    let layout = {
+        let guard = shared.session.borrow();
+        let session = guard.as_ref()?;
+        if !session.toolbar.enabled {
+            return None;
+        }
+        let frames = monitor_frames(session);
+        let owner = toolbar::owner_monitor(session.toolbar.selection, &frames, session.cursor_monitor);
+        if owner == idx {
+            toolbar::layout(&session.toolbar, &frames, owner)?
+        } else {
+            return None;
+        }
     };
-    let layout = layout?;
+    // 上面的不可变借用必须已释放：text_edit_overlay 需要可变借用 engine 计算候选窗几何
     Some(ToolbarUi {
         layout,
         text_edit: text_edit_overlay(shared, idx),
@@ -2910,5 +2912,57 @@ mod tests {
         assert_eq!(sample_pixel(&image, 0, 0), Some([0x11, 0x22, 0x33]));
         assert_eq!(sample_pixel(&image, -1, 0), None);
         assert_eq!(sample_pixel(&image, 2, 0), None);
+    }
+
+    #[test]
+    fn toolbar_render_path_does_not_nest_session_borrows() {
+        let frame = MonitorFrame {
+            index: 0,
+            x: 0,
+            y: 0,
+            width: 200,
+            height: 200,
+            scale: 1.0,
+            shm_id: String::new(),
+            byte_len: 0,
+        };
+        let mut toolbar = ToolbarState::new(true);
+        toolbar.selection = Some(Rect {
+            x: 10.0,
+            y: 10.0,
+            width: 100.0,
+            height: 80.0,
+        });
+        let style = toolbar.style;
+        toolbar.text_edit = Some(toolbar::TextEdit::new((20.0, 20.0), 1.0, style, None));
+        let session = Session {
+            id: 1,
+            mode: Mode::Toolbar,
+            monitors: vec![MonitorData {
+                frame,
+                image: test_image(1, 1),
+            }],
+            cursor_monitor: 0,
+            drag: None,
+            pointer: None,
+            action_sent: false,
+            presented: vec![false],
+            ready_sent: true,
+            toolbar,
+        };
+        let shared = Shared {
+            session: RefCell::new(Some(session)),
+            views: RefCell::new(Vec::new()),
+            handles: RefCell::new(Vec::new()),
+            #[cfg(target_os = "macos")]
+            window_ptrs: RefCell::new(Vec::new()),
+            geometry: RefCell::new(None),
+            writer: Mutex::new(BufWriter::new(std::io::stdout())),
+            last_active_ms: Arc::new(AtomicU64::new(now_ms())),
+            last_activity_sent_ms: AtomicU64::new(0),
+            in_session: Arc::new(AtomicBool::new(false)),
+        };
+        let ui = toolbar_ui(&shared, 0).expect("toolbar layout should render");
+        assert!(ui.text_edit.is_some());
     }
 }
