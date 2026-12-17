@@ -1,6 +1,7 @@
 mod annotate;
 mod icons;
 mod main_window;
+mod native_window;
 mod pin;
 mod scroll;
 mod text;
@@ -3170,10 +3171,6 @@ fn main() {
     }
     if args.get(1).map(|s| s.as_str()) == Some("scroll") {
         scroll::run(args);
-        return;
-    }
-    if args.get(1).map(|s| s.as_str()) == Some("viewer") {
-        viewer::run(args);
         return;
     }
     if args.get(1).map(|s| s.as_str()) == Some("main") {

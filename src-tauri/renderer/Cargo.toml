@@ -18,9 +18,16 @@ image = "0.25"
 anyhow = "1"
 smallvec = "1"
 unicode-segmentation = "1"
+raw-window-handle = "0.6"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3", features = ["NSWindow", "NSApplication"] }
 objc2-foundation = { version = "0.3", features = ["objc2-core-foundation"] }
-raw-window-handle = "0.6"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+x11rb = { version = "0.13", features = ["xfixes", "shape"] }
+cosmic-text = "0.19"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+cosmic-text = "0.19"

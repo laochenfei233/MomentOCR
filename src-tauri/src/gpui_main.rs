@@ -1,5 +1,8 @@
 use crate::main_state;
-use overlay_proto::{read_msg, write_msg, AppToMain, Feedback, MainSettings, MainToApp};
+use overlay_proto::{
+    read_msg, write_msg, AppToMain, ComponentStatusInfo, ComponentsStatus, Feedback, MainSettings,
+    MainToApp,
+};
 use std::collections::HashMap;
 use std::io::{BufReader, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};
@@ -24,12 +27,11 @@ static PENDING_UPDATE: Lazy<Mutex<Option<Update>>> = Lazy::new(|| Mutex::new(Non
 static NEXT_GEN: Lazy<std::sync::atomic::AtomicU64> =
     Lazy::new(|| std::sync::atomic::AtomicU64::new(1));
 
-/// 主窗口 GPUI 版默认在 macOS 上启用；设置 MOMENTOCR_MAIN=webview 可回退旧 WebView 主窗口。
+/// 主窗口 GPUI 版全平台默认启用；设置 MOMENTOCR_MAIN=webview 可临时回退旧 WebView 主窗口。
 pub fn enabled() -> bool {
-    cfg!(target_os = "macos")
-        && std::env::var("MOMENTOCR_MAIN")
-            .map(|v| v != "webview")
-            .unwrap_or(true)
+    std::env::var("MOMENTOCR_MAIN")
+        .map(|v| v != "webview")
+        .unwrap_or(true)
         && std::env::var("MOMENTOCR_OVERLAY")
             .map(|v| v != "webview")
             .unwrap_or(true)
@@ -99,6 +101,67 @@ pub fn broadcast(app: &AppHandle) {
     let _ = app;
     let snapshot = main_state::build_snapshot();
     let _ = send(&MainToApp::Snapshot { snapshot });
+}
+
+pub fn component_progress(stage: &str, percent: u8, detail: &str) {
+    let _ = send(&MainToApp::ComponentProgress {
+        stage: stage.to_string(),
+        percent,
+        detail: detail.to_string(),
+    });
+}
+
+fn component_status_info(s: &crate::local_engine::ComponentStatus) -> ComponentStatusInfo {
+    ComponentStatusInfo {
+        installed: s.installed,
+        version: s.version.clone(),
+        quant: s.quant.clone(),
+        disk_bytes: s.disk_bytes,
+        download_mb: s.download_mb,
+        disk_mb: s.disk_mb,
+    }
+}
+
+pub fn components_status_proto(s: &crate::local_engine::Status) -> ComponentsStatus {
+    ComponentsStatus {
+        runtime_installed: s.runtime_installed,
+        runtime_bundled: s.runtime_bundled,
+        runtime_download_mb: s.runtime_download_mb,
+        ocr: component_status_info(&s.ocr),
+        indra: component_status_info(&s.indra),
+        translate: component_status_info(&s.translate),
+        translate_runtime_bundled: s.translate_runtime_bundled,
+        runtime_bytes: s.runtime_bytes,
+    }
+}
+
+fn push_components_status(status: Result<crate::local_engine::Status, String>) {
+    match status {
+        Ok(s) => {
+            let _ = send(&MainToApp::Components {
+                status: Some(components_status_proto(&s)),
+                error: None,
+            });
+        }
+        Err(e) => {
+            let _ = send(&MainToApp::Components {
+                status: None,
+                error: Some(e),
+            });
+        }
+    }
+}
+
+fn refresh_components_status(app: &AppHandle) {
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let result = tauri::async_runtime::spawn_blocking(move || {
+            crate::local_engine::status(&app)
+        })
+        .await
+        .map_err(|e| e.to_string());
+        push_components_status(result);
+    });
 }
 
 fn reader_loop(app: AppHandle, generation: u64, stdout: std::process::ChildStdout) {
@@ -180,17 +243,32 @@ fn handle_msg(app: &AppHandle, generation: u64, msg: AppToMain) {
                 .ok()
                 .flatten()
                 .unwrap_or_default();
-                let mut files = Vec::new();
-                for p in picked {
-                    let s = p.to_string_lossy().to_string();
-                    let _ = crate::allow_image_path(&app, &s);
-                    files.push(s);
+                if picked.is_empty() {
+                    return;
                 }
-                if !files.is_empty() {
-                    let first = files[0].clone();
-                    main_state::set_files(&app, files);
-                    ocr_path(&app, first);
+                let paths: Vec<String> =
+                    picked.into_iter().map(|p| p.to_string_lossy().to_string()).collect();
+                append_and_recognize(&app, paths);
+            });
+        }
+        AppToMain::AddFiles { paths } => {
+            let app = app.clone();
+            tauri::async_runtime::spawn(async move {
+                let valid = tauri::async_runtime::spawn_blocking(move || {
+                    crate::filter_image_paths(paths)
+                })
+                .await
+                .unwrap_or_default();
+                if valid.is_empty() {
+                    main_state::set_banner(Some(Feedback {
+                        ok: false,
+                        message: "仅支持拖入图片文件（PNG / JPG / JPEG / GIF / WebP / BMP）"
+                            .to_string(),
+                    }));
+                    broadcast(&app);
+                    return;
                 }
+                append_and_recognize(&app, valid);
             });
         }
         AppToMain::ClearFiles => main_state::set_files(app, Vec::new()),
@@ -404,6 +482,69 @@ fn handle_msg(app: &AppHandle, generation: u64, msg: AppToMain) {
             main_state::set_permission_prompt(None);
             broadcast(app);
         }
+        AppToMain::RefreshComponents => {
+            refresh_components_status(app);
+        }
+        AppToMain::InstallComponent { component, quant } => {
+            let app = app.clone();
+            let component_for_task = component.clone();
+            tauri::async_runtime::spawn(async move {
+                let result =
+                    crate::install_local_component_impl(&app, component_for_task, quant).await;
+                let (ok, message) = match result {
+                    Ok(msg) => (true, msg),
+                    Err(e) => (false, format!("安装失败：{e}")),
+                };
+                let _ = send(&MainToApp::ComponentDone {
+                    component,
+                    ok,
+                    message,
+                });
+                refresh_components_status(&app);
+            });
+        }
+        AppToMain::RemoveComponent { component } => {
+            let app = app.clone();
+            let component_for_task = component.clone();
+            tauri::async_runtime::spawn(async move {
+                let app_block = app.clone();
+                let result = tauri::async_runtime::spawn_blocking(move || {
+                    crate::remove_local_component_impl(&app_block, component_for_task)
+                })
+                .await
+                .map_err(|e| e.to_string())
+                .and_then(|r| r);
+                let (ok, message) = match result {
+                    Ok(msg) => (true, msg),
+                    Err(e) => (false, format!("移除失败：{e}")),
+                };
+                let _ = send(&MainToApp::ComponentDone {
+                    component,
+                    ok,
+                    message,
+                });
+                refresh_components_status(&app);
+            });
+        }
+        AppToMain::ListModels {
+            plugin_id,
+            base_url,
+            api_key,
+            provider,
+        } => {
+            tauri::async_runtime::spawn(async move {
+                let (models, error) =
+                    match crate::api::list_models(&base_url, &api_key, &provider).await {
+                        Ok(list) => (Some(list), None),
+                        Err(e) => (None, Some(e.to_string())),
+                    };
+                let _ = send(&MainToApp::Models {
+                    plugin_id,
+                    models,
+                    error,
+                });
+            });
+        }
         AppToMain::HideWindow => {}
         AppToMain::Quit => crate::exit_now(app),
     }
@@ -517,6 +658,21 @@ async fn shot_action(app: &AppHandle, target: &str, action: &str) -> Result<Stri
         },
         other => Err(format!("未知目标: {other}")),
     }
+}
+
+fn append_and_recognize(app: &AppHandle, paths: Vec<String>) {
+    for p in &paths {
+        let _ = crate::allow_image_path(app, p);
+    }
+    let mut files = main_state::build_snapshot().files;
+    for p in &paths {
+        if !files.iter().any(|f| f == p) {
+            files.push(p.clone());
+        }
+    }
+    let first = paths[0].clone();
+    main_state::set_files(app, files);
+    ocr_path(app, first);
 }
 
 /// 对指定图片跑当前 OCR 引擎并写入结果/历史，随后唤起主窗口

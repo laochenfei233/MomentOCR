@@ -4,7 +4,6 @@ use gpui::{
     MouseMoveEvent, MouseUpEvent, PinchEvent, Render, RenderImage, ScrollDelta, ScrollEvent,
     TitlebarOptions, Window, WindowAppearance, WindowBounds, WindowKind, WindowOptions,
 };
-use gpui_platform::application;
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -339,7 +338,7 @@ fn handle_mouse_down(
         }
     }
     if quit {
-        cx.quit();
+        window.remove_window();
         return;
     }
     notify_view(shared, cx);
@@ -436,6 +435,7 @@ fn handle_pinch(shared: &Rc<RefCell<ViewerState>>, event: &PinchEvent, cx: &mut 
 fn handle_key(
     shared: &Rc<RefCell<ViewerState>>,
     event: &KeyDownEvent,
+    window: &mut Window,
     cx: &mut App,
 ) {
     let key = event.keystroke.key.to_ascii_lowercase();
@@ -504,7 +504,7 @@ fn handle_key(
         }
     }
     if quit {
-        cx.quit();
+        window.remove_window();
         return;
     }
     if changed {
@@ -555,9 +555,9 @@ fn register_listeners(
         handle_pinch(&shared_pinch, event, cx);
     });
     let shared_key = shared.clone();
-    window.on_key_event(move |event: &KeyDownEvent, phase, _window, cx| {
+    window.on_key_event(move |event: &KeyDownEvent, phase, window, cx| {
         if phase == DispatchPhase::Bubble {
-            handle_key(&shared_key, event, cx);
+            handle_key(&shared_key, event, window, cx);
         }
     });
 }
@@ -877,8 +877,7 @@ fn load_image(path: &std::path::Path) -> Loaded {
     Loaded::Ok(fw, fh, Arc::new(render))
 }
 
-pub fn run(args: Vec<String>) {
-    let path = PathBuf::from(args.get(2).cloned().unwrap_or_default());
+pub fn open(cx: &mut App, path: PathBuf) {
     let file_name = path
         .file_name()
         .map(|s| s.to_string_lossy().to_string())
@@ -902,73 +901,73 @@ pub fn run(args: Vec<String>) {
         view: None,
     }));
 
-    application().run(move |cx: &mut App| {
-        cx.on_window_closed(|cx, _| cx.quit()).detach();
-        let state_main = state.clone();
-        cx.spawn(async move |cx| {
-            let options = WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(Bounds {
-                    origin: point(px(120.0), px(120.0)),
-                    size: size(px(900.0), px(640.0)),
-                })),
-                titlebar: Some(TitlebarOptions {
-                    title: Some(file_name.clone().into()),
-                    ..Default::default()
-                }),
-                focus: true,
-                show: true,
-                kind: WindowKind::Normal,
-                is_movable: true,
-                is_resizable: true,
-                app_owns_titlebar_drag: false,
+    let state_main = state.clone();
+    cx.spawn(async move |cx| {
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds {
+                origin: point(px(120.0), px(120.0)),
+                size: size(px(900.0), px(640.0)),
+            })),
+            titlebar: Some(TitlebarOptions {
+                title: Some(file_name.clone().into()),
                 ..Default::default()
-            };
-            let state_window = state_main.clone();
-            let _handle = cx
-                .open_window(options, move |_window, cx| {
-                    let view = cx.new(|cx| ViewerView {
-                        shared: state_window.clone(),
-                        focus: cx.focus_handle(),
-                    });
-                    state_window.borrow_mut().view = Some(view.clone());
-                    view
-                })
-                .await;
+            }),
+            focus: true,
+            show: true,
+            kind: WindowKind::Normal,
+            is_movable: true,
+            is_resizable: true,
+            app_owns_titlebar_drag: false,
+            ..Default::default()
+        };
+        let state_window = state_main.clone();
+        let opened = cx
+            .open_window(options, move |_window, cx| {
+                let view = cx.new(|cx| ViewerView {
+                    shared: state_window.clone(),
+                    focus: cx.focus_handle(),
+                });
+                state_window.borrow_mut().view = Some(view.clone());
+                view
+            })
+            .await;
+        if opened.is_err() {
+            return;
+        }
 
-            let state_loaded = state_main.clone();
-            cx.spawn(async move |cx| {
-                if let Ok(result) = rx.recv().await {
-                    let view = state_loaded.borrow().view.clone();
-                    let state = state_loaded.clone();
-                    let _ = cx.update(move |cx| {
-                        {
-                            let mut st = state.borrow_mut();
-                            match result {
-                                Loaded::Ok(w, h, image) => {
-                                    let dpi = st.dpi as f32;
-                                    let (cw, ch) = (st.geometry.canvas_w, st.geometry.canvas_h);
-                                    let mut g = Geometry::new(w, h, dpi);
-                                    g.update_canvas(cw, ch, dpi as f64);
-                                    st.geometry = g;
-                                    st.image = Some((image, w, h));
-                                    st.error = None;
-                                }
-                                Loaded::Err(msg) => {
-                                    st.image = None;
-                                    st.error = Some(msg);
-                                }
+        let state_loaded = state_main.clone();
+        cx.spawn(async move |cx| {
+            if let Ok(result) = rx.recv().await {
+                let view = state_loaded.borrow().view.clone();
+                let state = state_loaded.clone();
+                let _ = cx.update(move |cx| {
+                    {
+                        let mut st = state.borrow_mut();
+                        match result {
+                            Loaded::Ok(w, h, image) => {
+                                let dpi = st.dpi as f32;
+                                let (cw, ch) = (st.geometry.canvas_w, st.geometry.canvas_h);
+                                let mut g = Geometry::new(w, h, dpi);
+                                g.update_canvas(cw, ch, dpi as f64);
+                                st.geometry = g;
+                                st.image = Some((image, w, h));
+                                st.error = None;
+                            }
+                            Loaded::Err(msg) => {
+                                st.image = None;
+                                st.error = Some(msg);
                             }
                         }
-                        if let Some(view) = view {
-                            view.update(cx, |_, cx| cx.notify());
-                        }
-                    });
-                }
-            })
-            .detach();
+                    }
+                    if let Some(view) = view {
+                        view.update(cx, |_, cx| cx.notify());
+                    }
+                });
+            }
         })
         .detach();
-    });
+    })
+    .detach();
 }
 
 #[cfg(test)]

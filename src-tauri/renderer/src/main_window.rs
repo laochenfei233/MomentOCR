@@ -9,13 +9,16 @@ use gpui::{
 };
 use gpui_platform::application;
 use overlay_proto::{
-    read_msg, write_msg, AppToMain, MainSettings, MainSnapshot, MainToApp, PluginMeta,
+    read_msg, write_msg, AppToMain, ComponentStatusInfo, ComponentsStatus, MainSettings,
+    MainSnapshot, MainToApp, PluginMeta,
 };
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::io::{BufReader, BufWriter};
 use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Mutex;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const WIN_W: f32 = 670.0;
 const WIN_H: f32 = 550.0;
@@ -73,6 +76,7 @@ enum Act {
     CycleTarget(i32),
     PickFiles,
     RecognizeFile(usize),
+    PreviewFile(usize),
     RemoveFile(usize),
     StartShot(&'static str),
     ShotAction(&'static str, &'static str),
@@ -90,6 +94,16 @@ enum Act {
     CycleAlign,
     OpenPermissionSettings(String),
     DismissPermission,
+    RefreshComponents,
+    InstallComponent(&'static str),
+    RemoveComponent(&'static str),
+    CycleTranslateQuant,
+    FetchModels(String),
+    CycleModel(String),
+    ToggleManualModel(String),
+    RecordShortcut(&'static str),
+    ResetShortcut(&'static str),
+    DisableShortcut(&'static str),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -150,6 +164,7 @@ enum WKind {
     Splitter { vertical: bool, dragging: bool, area: (f32, f32, f32, f32) },
     Logo { size: f32 },
     Spinner,
+    FileItem { index: usize },
 }
 
 #[derive(Clone)]
@@ -189,6 +204,19 @@ struct UiState {
     dragging_split: bool,
     banner_seen: Option<String>,
     banner_dismissed: bool,
+    components: Option<ComponentsStatus>,
+    components_error: Option<String>,
+    component_busy: Option<String>,
+    component_progress: Option<(String, u8, String)>,
+    component_msgs: HashMap<String, String>,
+    models: HashMap<String, Vec<String>>,
+    models_errors: HashMap<String, String>,
+    models_loading: Option<String>,
+    manual_model: HashMap<String, bool>,
+    shortcut_recording: Option<String>,
+    shortcut_capture_error: Option<String>,
+    focused_file: Option<usize>,
+    pending_file_click: Option<(usize, u64)>,
     writer: Mutex<BufWriter<std::io::Stdout>>,
     view: Option<Entity<MainView>>,
     win_w: f32,
@@ -197,8 +225,7 @@ struct UiState {
     settings_max_scroll: f32,
     split_area: Option<(f32, f32, f32, f32, bool)>,
     logo: Option<std::sync::Arc<RenderImage>>,
-    #[cfg(target_os = "macos")]
-    ns_window: Option<*mut objc2::runtime::AnyObject>,
+    native_window: Option<NativeWindow>,
 }
 
 impl UiState {
@@ -368,6 +395,12 @@ impl<'a> Builder<'a> {
     fn dropzone(&mut self, x: f32, y: f32, w: f32, h: f32, act: Act) {
         self.push(x, y, w, h, WKind::Dropzone { act });
     }
+    fn file_item(&mut self, x: f32, y: f32, w: f32, h: f32, text: &str, index: usize) {
+        let focused = self.ui.focused_file == Some(index);
+        let wgt = self.push(x, y, w, h, WKind::FileItem { index });
+        wgt.label = text.to_string();
+        wgt.active = focused;
+    }
 }
 
 fn fmt_timestamp(ms: i64) -> String {
@@ -492,7 +525,7 @@ fn build_work(b: &mut Builder, ui: &UiState, snap: &MainSnapshot, content_y: f32
                 let mut y = list_y + 20.0;
                 for (i, path) in snap.files.iter().take(4).enumerate() {
                     let name = std::path::Path::new(path).file_name().and_then(|s| s.to_str()).unwrap_or(path);
-                    b.button(12.0, y, sidebar_w - 52.0, 28.0, &truncate(name, 20), Act::RecognizeFile(i), BtnStyle::ListItem);
+                    b.file_item(12.0, y, sidebar_w - 52.0, 28.0, &truncate(name, 20), i);
                     b.button(sidebar_w - 38.0, y, 26.0, 28.0, "×", Act::RemoveFile(i), BtnStyle::LinkDanger);
                     y += 30.0;
                 }
@@ -821,27 +854,984 @@ fn settings_checkbox_row(b: &mut Builder, x: f32, y: f32, w: f32, label: &str, a
     b.checkbox(x, y, w, label, act, checked);
 }
 
-fn settings_fields(b: &mut Builder, x: f32, y: f32, w: f32, plugin: &str, keys: &[(&'static str, &'static str)], snap: &MainSnapshot) -> f32 {
+struct ListProviderConfig {
+    provider: &'static str,
+    default_base: &'static str,
+    endpoint_key: bool,
+}
+
+fn plugin_list_config(id: &str) -> Option<ListProviderConfig> {
+    let (provider, base, endpoint_key) = match id {
+        "openai-vision" | "openai-translate" => ("openai", "https://api.openai.com/v1", false),
+        "local-llm" => ("ollama", "http://localhost:11434", true),
+        "qwen-vision" | "qwen-translate" => (
+            "openai",
+            "https://trial.cn-beijing.maas.aliyuncs.com/compatible-mode/v1",
+            false,
+        ),
+        "zhipu-vision" | "zhipu-translate" => {
+            ("openai", "https://open.bigmodel.cn/api/paas/v4", false)
+        }
+        "doubao-vision" | "doubao-translate" => (
+            "openai",
+            "https://ark.cn-beijing.volces.com/api/v3",
+            false,
+        ),
+        "gemini-vision" | "gemini-translate" => (
+            "openai",
+            "https://generativelanguage.googleapis.com/v1beta/openai",
+            false,
+        ),
+        "mimo-vision" | "mimo-translate" => ("openai", "https://api.xiaomimimo.com/v1", false),
+        "deepseek-translate" => ("openai", "https://api.deepseek.com/v1", false),
+        "claude-vision" | "claude-translate" => {
+            ("anthropic", "https://api.anthropic.com/v1", false)
+        }
+        _ => return None,
+    };
+    Some(ListProviderConfig {
+        provider,
+        default_base: base,
+        endpoint_key,
+    })
+}
+
+fn plugin_defaults(id: &str) -> &'static [(&'static str, &'static str)] {
+    match id {
+        "openai-vision" => &[
+            ("model", "gpt-4o"),
+            ("baseUrl", "https://api.openai.com/v1"),
+            ("maxTokens", "1024"),
+        ],
+        "local-llm" => &[("endpoint", "http://localhost:11434"), ("model", "llava")],
+        "qwen-vision" => &[
+            ("model", "qwen-vl-max"),
+            ("baseUrl", "https://trial.cn-beijing.maas.aliyuncs.com/compatible-mode/v1"),
+            ("maxTokens", "1024"),
+        ],
+        "zhipu-vision" => &[
+            ("model", "glm-4v"),
+            ("baseUrl", "https://open.bigmodel.cn/api/paas/v4"),
+            ("maxTokens", "1024"),
+        ],
+        "doubao-vision" => &[
+            ("model", "doubao-vision-pro-32k"),
+            ("baseUrl", "https://ark.cn-beijing.volces.com/api/v3"),
+            ("maxTokens", "1024"),
+        ],
+        "gemini-vision" => &[
+            ("model", "gemini-1.5-flash"),
+            ("baseUrl", "https://generativelanguage.googleapis.com/v1beta/openai"),
+            ("maxTokens", "1024"),
+        ],
+        "mimo-vision" => &[
+            ("baseUrl", "https://api.xiaomimimo.com/v1"),
+            ("maxTokens", "1024"),
+        ],
+        "claude-vision" => &[
+            ("model", "claude-sonnet-4-5"),
+            ("baseUrl", "https://api.anthropic.com/v1"),
+            ("maxTokens", "1024"),
+        ],
+        "openai-translate" => &[
+            ("model", "gpt-4o"),
+            ("baseUrl", "https://api.openai.com/v1"),
+        ],
+        "qwen-translate" => &[
+            ("model", "qwen-turbo"),
+            ("baseUrl", "https://trial.cn-beijing.maas.aliyuncs.com/compatible-mode/v1"),
+        ],
+        "zhipu-translate" => &[
+            ("model", "glm-4-flash"),
+            ("baseUrl", "https://open.bigmodel.cn/api/paas/v4"),
+        ],
+        "doubao-translate" => &[
+            ("model", "doubao-pro-32k"),
+            ("baseUrl", "https://ark.cn-beijing.volces.com/api/v3"),
+        ],
+        "gemini-translate" => &[
+            ("model", "gemini-1.5-flash"),
+            ("baseUrl", "https://generativelanguage.googleapis.com/v1beta/openai"),
+        ],
+        "mimo-translate" => &[("baseUrl", "https://api.xiaomimimo.com/v1")],
+        "deepseek-translate" => &[
+            ("model", "deepseek-chat"),
+            ("baseUrl", "https://api.deepseek.com/v1"),
+        ],
+        "claude-translate" => &[
+            ("model", "claude-sonnet-4-5"),
+            ("baseUrl", "https://api.anthropic.com/v1"),
+        ],
+        _ => &[],
+    }
+}
+
+fn ensure_plugin_defaults(settings: &mut MainSettings, plugin: &str) -> bool {
+    let defaults = plugin_defaults(plugin);
+    if defaults.is_empty() {
+        return false;
+    }
+    let entry = settings
+        .plugin_settings
+        .entry(plugin.to_string())
+        .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+    let Some(obj) = entry.as_object_mut() else {
+        return false;
+    };
+    let mut changed = false;
+    for (key, value) in defaults {
+        let missing = obj
+            .get(*key)
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().is_empty())
+            .unwrap_or(true);
+        if missing {
+            obj.insert(
+                (*key).to_string(),
+                serde_json::Value::String((*value).to_string()),
+            );
+            changed = true;
+        }
+    }
+    changed
+}
+
+fn setting_str(settings: &MainSettings, plugin: &str, key: &str) -> String {
+    settings
+        .plugin_settings
+        .get(plugin)
+        .and_then(|v| v.get(key))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string()
+}
+
+fn current_model(settings: &MainSettings, plugin: &str) -> String {
+    let stored = setting_str(settings, plugin, "model");
+    if !stored.trim().is_empty() {
+        return stored;
+    }
+    plugin_defaults(plugin)
+        .iter()
+        .find(|(k, _)| *k == "model")
+        .map(|(_, v)| (*v).to_string())
+        .unwrap_or_default()
+}
+
+fn model_field_visible_message(ui: &UiState, plugin: &str) -> bool {
+    ui.models_errors.contains_key(plugin)
+        || ui
+            .models
+            .get(plugin)
+            .map(|m| !m.is_empty())
+            .unwrap_or(false)
+}
+
+fn model_field_height(ui: &UiState, plugin: &str) -> f32 {
+    if plugin_list_config(plugin).is_none() {
+        return 52.0;
+    }
+    if ui.manual_model.get(plugin).copied().unwrap_or(false) {
+        return 52.0;
+    }
+    86.0 + if model_field_visible_message(ui, plugin) {
+        22.0
+    } else {
+        0.0
+    }
+}
+
+fn settings_fields_height(
+    ui: &UiState,
+    plugin: &str,
+    keys: &[(&'static str, &'static str)],
+) -> f32 {
+    keys.iter()
+        .map(|(key, _)| {
+            if *key == "model" && plugin_list_config(plugin).is_some() {
+                model_field_height(ui, plugin)
+            } else {
+                52.0
+            }
+        })
+        .sum()
+}
+
+fn default_base_placeholder(plugin: &str) -> &'static str {
+    plugin_list_config(plugin)
+        .map(|c| c.default_base)
+        .unwrap_or("默认")
+}
+
+const SUPPORTED_SHORTCUT_KEYS: [&str; 72] = [
+    "BACKQUOTE", "BACKSLASH", "BRACKETLEFT", "BRACKETRIGHT", "COMMA", "EQUAL", "MINUS",
+    "PERIOD", "QUOTE", "SEMICOLON", "SLASH", "BACKSPACE", "CAPSLOCK", "ENTER", "SPACE", "TAB",
+    "DELETE", "END", "HOME", "INSERT", "PAGEDOWN", "PAGEUP", "PRINTSCREEN", "SCROLLLOCK",
+    "ARROWDOWN", "ARROWLEFT", "ARROWRIGHT", "ARROWUP", "NUMLOCK", "ESCAPE", "PAUSE",
+    "NUMPADADD", "NUMPADDECIMAL", "NUMPADDIVIDE", "NUMPADENTER", "NUMPADEQUAL",
+    "NUMPADMULTIPLY", "NUMPADSUBTRACT", "NUMPAD0", "NUMPAD1", "NUMPAD2", "NUMPAD3", "NUMPAD4",
+    "NUMPAD5", "NUMPAD6", "NUMPAD7", "NUMPAD8", "NUMPAD9", "F1", "F2", "F3", "F4", "F5", "F6",
+    "F7", "F8", "F9", "F10", "F11", "F12", "F13", "F14", "F15", "F16", "F17", "F18", "F19",
+    "F20", "F21", "F22", "F23", "F24",
+];
+
+fn shortcut_default(key: &str) -> &'static str {
+    match key {
+        "screenshot" => "CmdOrCtrl+Shift+S",
+        "copy" => "CmdOrCtrl+Shift+C",
+        _ => "CmdOrCtrl+Shift+T",
+    }
+}
+
+fn shortcut_row_label(key: &str) -> &'static str {
+    match key {
+        "screenshot" => "截图识别",
+        "copy" => "复制文本",
+        _ => "翻译",
+    }
+}
+
+fn normalize_key_token(token: &str) -> Option<String> {
+    let upper = token.trim().to_ascii_uppercase();
+    if upper.is_empty() {
+        return None;
+    }
+    if let Some(alias) = match upper.as_str() {
+        "ESC" => Some("ESCAPE"),
+        "UP" => Some("ARROWUP"),
+        "DOWN" => Some("ARROWDOWN"),
+        "LEFT" => Some("ARROWLEFT"),
+        "RIGHT" => Some("ARROWRIGHT"),
+        "`" => Some("BACKQUOTE"),
+        "\\" => Some("BACKSLASH"),
+        "[" => Some("BRACKETLEFT"),
+        "]" => Some("BRACKETRIGHT"),
+        "," => Some("COMMA"),
+        "=" => Some("EQUAL"),
+        "-" => Some("MINUS"),
+        "." => Some("PERIOD"),
+        "'" => Some("QUOTE"),
+        ";" => Some("SEMICOLON"),
+        "/" => Some("SLASH"),
+        _ => None,
+    } {
+        return Some(alias.to_string());
+    }
+    if let Some(rest) = upper.strip_prefix("KEY") {
+        if rest.len() == 1 && rest.as_bytes()[0].is_ascii_uppercase() {
+            return Some(rest.to_string());
+        }
+    }
+    if let Some(rest) = upper.strip_prefix("DIGIT") {
+        if rest.len() == 1 && rest.as_bytes()[0].is_ascii_digit() {
+            return Some(rest.to_string());
+        }
+    }
+    Some(upper)
+}
+
+fn normalize_shortcut(combo: &str) -> Option<String> {
+    let tokens: Vec<&str> = combo
+        .split('+')
+        .map(|t| t.trim())
+        .filter(|t| !t.is_empty())
+        .collect();
+    if tokens.is_empty() {
+        return None;
+    }
+    let mut mods: Vec<&'static str> = Vec::new();
+    let mut key: Option<String> = None;
+    for token in tokens {
+        let upper = token.to_ascii_uppercase();
+        if let Some(m) = match upper.as_str() {
+            "CMDORCTRL" | "CMDORCONTROL" | "COMMANDORCONTROL" | "COMMANDORCTRL" => Some("CmdOrCtrl"),
+            "CONTROL" | "CTRL" => Some("Control"),
+            "SHIFT" => Some("Shift"),
+            "ALT" | "OPTION" => Some("Alt"),
+            "SUPER" | "COMMAND" | "CMD" | "WIN" | "META" => Some("Super"),
+            _ => None,
+        } {
+            if !mods.contains(&m) {
+                mods.push(m);
+            }
+            continue;
+        }
+        if key.is_some() {
+            return None;
+        }
+        key = Some(normalize_key_token(token)?);
+    }
+    let key = key?;
+    let mut parts: Vec<String> = Vec::new();
+    for m in ["CmdOrCtrl", "Control", "Shift", "Alt", "Super"] {
+        if mods.contains(&m) {
+            parts.push(m.to_string());
+        }
+    }
+    parts.push(key);
+    Some(parts.join("+"))
+}
+
+fn is_supported_shortcut_key(key: &str) -> bool {
+    if key.len() == 1 {
+        let b = key.as_bytes()[0] as char;
+        if b.is_ascii_uppercase() || b.is_ascii_digit() {
+            return true;
+        }
+    }
+    SUPPORTED_SHORTCUT_KEYS.contains(&key)
+}
+
+fn is_function_key(key: &str) -> bool {
+    if let Some(rest) = key.strip_prefix('F') {
+        if let Ok(n) = rest.parse::<u32>() {
+            return (1..=24).contains(&n) && !rest.starts_with('0');
+        }
+    }
+    false
+}
+
+fn validate_shortcut(combo: &str) -> Option<String> {
+    if combo.trim().is_empty() {
+        return None;
+    }
+    let Some(canonical) = normalize_shortcut(combo) else {
+        return Some("这个组合无法识别，请重新录制".to_string());
+    };
+    let parts: Vec<&str> = canonical.split('+').collect();
+    let key = *parts.last().unwrap_or(&"");
+    let mods = &parts[..parts.len().saturating_sub(1)];
+    if !is_supported_shortcut_key(key) {
+        return Some("这个按键不支持，请换一个组合".to_string());
+    }
+    if key == "ESCAPE" {
+        return Some("Esc 是录制时的「取消」键，不能录成快捷键".to_string());
+    }
+    if !cfg!(target_os = "macos") && mods.contains(&"Super") {
+        return Some("Win 组合键由 Windows 系统保留，无法注册，请改用 Ctrl / Alt / Shift".to_string());
+    }
+    if mods.is_empty() && !is_function_key(key) {
+        return Some("必须配合 Ctrl / Alt / Shift 使用，否则这个键会被本应用独占".to_string());
+    }
+    None
+}
+
+fn is_modifier_only_key(lower: &str) -> bool {
+    matches!(
+        lower,
+        "control"
+            | "ctrl"
+            | "shift"
+            | "alt"
+            | "option"
+            | "meta"
+            | "cmd"
+            | "command"
+            | "super"
+            | "win"
+            | "capslock"
+            | "numlock"
+            | "scrolllock"
+            | "fn"
+            | "function"
+            | "altgraph"
+            | "dead"
+            | "process"
+    )
+}
+
+fn key_token_from_keystroke(key: &str) -> Option<String> {
+    let lower = key.to_ascii_lowercase();
+    if lower.chars().count() == 1 {
+        let c = lower.chars().next().unwrap();
+        if c.is_ascii_alphanumeric() {
+            return Some(c.to_ascii_uppercase().to_string());
+        }
+    }
+    let named = match lower.as_str() {
+        " " | "space" | "spacebar" => Some("SPACE"),
+        "escape" | "esc" => Some("ESCAPE"),
+        "enter" | "return" => Some("ENTER"),
+        "tab" => Some("TAB"),
+        "backspace" => Some("BACKSPACE"),
+        "delete" | "del" => Some("DELETE"),
+        "insert" | "ins" => Some("INSERT"),
+        "home" => Some("HOME"),
+        "end" => Some("END"),
+        "pageup" | "pgup" => Some("PAGEUP"),
+        "pagedown" | "pgdn" => Some("PAGEDOWN"),
+        "up" | "arrowup" => Some("ARROWUP"),
+        "down" | "arrowdown" => Some("ARROWDOWN"),
+        "left" | "arrowleft" => Some("ARROWLEFT"),
+        "right" | "arrowright" => Some("ARROWRIGHT"),
+        "printscreen" | "print" => Some("PRINTSCREEN"),
+        "`" | "~" => Some("BACKQUOTE"),
+        "\\" | "|" => Some("BACKSLASH"),
+        "[" | "{" => Some("BRACKETLEFT"),
+        "]" | "}" => Some("BRACKETRIGHT"),
+        "," | "<" => Some("COMMA"),
+        "=" | "+" => Some("EQUAL"),
+        "-" | "_" => Some("MINUS"),
+        "." | ">" => Some("PERIOD"),
+        "'" | "\"" => Some("QUOTE"),
+        ";" | ":" => Some("SEMICOLON"),
+        "/" | "?" => Some("SLASH"),
+        "!" => Some("1"),
+        "@" => Some("2"),
+        "#" => Some("3"),
+        "$" => Some("4"),
+        "%" => Some("5"),
+        "^" => Some("6"),
+        "&" => Some("7"),
+        "*" => Some("8"),
+        "(" => Some("9"),
+        ")" => Some("0"),
+        _ => None,
+    };
+    if let Some(token) = named {
+        return Some(token.to_string());
+    }
+    let upper = lower.to_ascii_uppercase();
+    if is_supported_shortcut_key(&upper) {
+        return Some(upper);
+    }
+    None
+}
+
+fn shortcut_from_keystroke(ks: &gpui::Keystroke) -> Result<String, String> {
+    let mac = cfg!(target_os = "macos");
+    let mut mods: Vec<&'static str> = Vec::new();
+    if mac {
+        if ks.modifiers.platform {
+            mods.push("CmdOrCtrl");
+        }
+        if ks.modifiers.control {
+            mods.push("Control");
+        }
+    } else {
+        if ks.modifiers.control {
+            mods.push("CmdOrCtrl");
+        }
+        if ks.modifiers.platform {
+            mods.push("Super");
+        }
+    }
+    if ks.modifiers.shift {
+        mods.push("Shift");
+    }
+    if ks.modifiers.alt {
+        mods.push("Alt");
+    }
+    let key = key_token_from_keystroke(&ks.key)
+        .ok_or_else(|| "这个按键不支持作为快捷键，请换一个组合".to_string())?;
+    let mut parts: Vec<String> = mods.into_iter().map(|s| s.to_string()).collect();
+    parts.push(key);
+    let combo = parts.join("+");
+    if let Some(issue) = validate_shortcut(&combo) {
+        return Err(issue);
+    }
+    Ok(combo)
+}
+
+fn format_shortcut(combo: &str) -> String {
+    if combo.trim().is_empty() {
+        return "未启用".to_string();
+    }
+    let mac = cfg!(target_os = "macos");
+    let tokens: Vec<String> = combo
+        .split('+')
+        .map(|t| t.trim())
+        .filter(|t| !t.is_empty())
+        .map(|token| {
+            let upper = token.to_ascii_uppercase();
+            match upper.as_str() {
+                "CMDORCTRL" => if mac { "⌘" } else { "Ctrl" }.to_string(),
+                "CONTROL" => if mac { "⌃" } else { "Ctrl" }.to_string(),
+                "SHIFT" => if mac { "⇧" } else { "Shift" }.to_string(),
+                "ALT" => if mac { "⌥" } else { "Alt" }.to_string(),
+                "SUPER" => if mac { "⌘" } else { "Win" }.to_string(),
+                "ESCAPE" => "Esc".to_string(),
+                "ARROWUP" => "↑".to_string(),
+                "ARROWDOWN" => "↓".to_string(),
+                "ARROWLEFT" => "←".to_string(),
+                "ARROWRIGHT" => "→".to_string(),
+                "SPACE" => "Space".to_string(),
+                "PAGEUP" => "PgUp".to_string(),
+                "PAGEDOWN" => "PgDn".to_string(),
+                _ => token.to_string(),
+            }
+        })
+        .collect();
+    tokens.join(if mac { " " } else { " + " })
+}
+
+fn shortcut_warning(ui: &UiState, snap: &MainSnapshot, key: &str, value: &str) -> Option<String> {
+    let editing = ui.shortcut_recording.as_deref() == Some(key);
+    if editing {
+        return ui.shortcut_capture_error.clone();
+    }
+    let issue = snap
+        .shortcut_issues
+        .iter()
+        .find(|f| f.message.starts_with(shortcut_row_label(key)))
+        .map(|f| f.message.clone());
+    ui.shortcut_capture_error
+        .clone()
+        .or(issue)
+        .or_else(|| validate_shortcut(value))
+}
+
+fn shortcut_warning_height(msg: &str) -> f32 {
+    if msg.chars().count() > 26 { 36.0 } else { 18.0 }
+}
+
+fn settings_fields(
+    b: &mut Builder,
+    ui: &UiState,
+    x: f32,
+    y: f32,
+    w: f32,
+    plugin: &str,
+    keys: &[(&'static str, &'static str)],
+    snap: &MainSnapshot,
+) -> f32 {
     let mut cy = y;
     let configured = snap.configured_keys.iter().any(|p| p == plugin);
     for (key, label) in keys {
+        if *key == "model" && plugin_list_config(plugin).is_some() {
+            b.label(x, cy, w, 16.0, label, 12.0, TextTone::Muted, false);
+            let manual = ui.manual_model.get(plugin).copied().unwrap_or(false);
+            if manual {
+                b.button(
+                    x + w - 44.0,
+                    cy - 2.0,
+                    44.0,
+                    20.0,
+                    "下拉",
+                    Act::ToggleManualModel(plugin.to_string()),
+                    BtnStyle::BackLink,
+                );
+                let value = plugin_field_value(snap, plugin, key);
+                let placeholder = current_model(&snap.settings, plugin);
+                b.field(
+                    x,
+                    cy + 18.0,
+                    w,
+                    30.0,
+                    Field::Plugin {
+                        plugin: plugin.to_string(),
+                        key,
+                    },
+                    value,
+                    if placeholder.is_empty() {
+                        "模型名称"
+                    } else {
+                        &placeholder
+                    },
+                );
+                cy += 52.0;
+            } else {
+                b.button(
+                    x + w - 40.0,
+                    cy - 2.0,
+                    40.0,
+                    20.0,
+                    "手动",
+                    Act::ToggleManualModel(plugin.to_string()),
+                    BtnStyle::BackLink,
+                );
+                let current = current_model(&snap.settings, plugin);
+                let display = if current.is_empty() {
+                    "点击拉取后选择".to_string()
+                } else {
+                    truncate(&current, 18)
+                };
+                b.select(
+                    x,
+                    cy + 18.0,
+                    w,
+                    30.0,
+                    &display,
+                    Act::CycleModel(plugin.to_string()),
+                );
+                let loading = ui.models_loading.as_deref() == Some(plugin);
+                b.button(
+                    x,
+                    cy + 52.0,
+                    w,
+                    28.0,
+                    if loading {
+                        "拉取中..."
+                    } else {
+                        "拉取模型列表"
+                    },
+                    Act::FetchModels(plugin.to_string()),
+                    if loading {
+                        BtnStyle::Secondary
+                    } else {
+                        BtnStyle::Primary
+                    },
+                );
+                cy += 86.0;
+                if let Some(err) = ui.models_errors.get(plugin) {
+                    b.label(x, cy, w, 18.0, err, 11.0, TextTone::Error, false);
+                    cy += 22.0;
+                } else if let Some(models) = ui.models.get(plugin) {
+                    if !models.is_empty() {
+                        b.label(
+                            x,
+                            cy,
+                            w,
+                            18.0,
+                            &format!("已拉取 {} 个模型", models.len()),
+                            11.0,
+                            TextTone::Ok,
+                            false,
+                        );
+                        cy += 22.0;
+                    }
+                }
+            }
+            continue;
+        }
         b.label(x, cy, w, 16.0, label, 12.0, TextTone::Muted, false);
         let value = plugin_field_value(snap, plugin, key);
-        let placeholder = if *key == "apiKey" {
-            if configured { "已配置（留空保持不变）" } else { "未配置" }
+        let placeholder: String = if *key == "apiKey" {
+            if configured {
+                "已配置（留空保持不变）".to_string()
+            } else {
+                "未配置".to_string()
+            }
         } else {
             match *key {
-                "baseUrl" => active_ocr_meta(snap).or_else(|| active_translate_meta(snap)).and_then(|p| p.default_base_url.as_deref()).unwrap_or("默认"),
-                "model" => active_ocr_meta(snap).or_else(|| active_translate_meta(snap)).and_then(|p| p.default_model.as_deref()).unwrap_or("默认模型"),
-                "maxTokens" => "1024",
-                "endpoint" => "http://localhost:11434",
-                _ => "",
+                "baseUrl" | "endpoint" => default_base_placeholder(plugin).to_string(),
+                "model" => {
+                    let d = current_model(&snap.settings, plugin);
+                    if d.is_empty() { "默认模型".to_string() } else { d }
+                }
+                "maxTokens" => "1024".to_string(),
+                _ => String::new(),
             }
         };
-        b.field(x, cy + 18.0, w, 30.0, Field::Plugin { plugin: plugin.to_string(), key }, value, placeholder);
+        b.field(
+            x,
+            cy + 18.0,
+            w,
+            30.0,
+            Field::Plugin {
+                plugin: plugin.to_string(),
+                key,
+            },
+            value,
+            &placeholder,
+        );
         cy += 52.0;
     }
     cy
+}
+
+const TRANSLATE_QUANTS: [(&str, &str, u64); 2] = [
+    ("light", "轻量（约 789 MB，内存约 1.1 GB，翻译稍慢）", 789),
+    ("standard", "标准（约 1081 MB，内存约 2.1 GB，翻译最快）", 1081),
+];
+
+fn selected_translate_quant(settings: &MainSettings) -> String {
+    settings
+        .plugin_settings
+        .get("hymt-translate")
+        .and_then(|v| v.get("quant"))
+        .and_then(|v| v.as_str())
+        .filter(|q| *q == "light" || *q == "standard")
+        .unwrap_or("light")
+        .to_string()
+}
+
+fn translate_quant_label(id: &str) -> &'static str {
+    TRANSLATE_QUANTS
+        .iter()
+        .find(|(q, _, _)| *q == id)
+        .map(|(_, label, _)| *label)
+        .unwrap_or(TRANSLATE_QUANTS[0].1)
+}
+
+fn translate_quant_short(id: &str) -> &'static str {
+    if id == "standard" {
+        "标准"
+    } else {
+        "轻量"
+    }
+}
+
+fn to_mb(bytes: u64) -> u64 {
+    (bytes as f64 / 1_048_576.0).round() as u64
+}
+
+fn component_status_of<'a>(
+    components: &'a ComponentsStatus,
+    id: &str,
+) -> &'a ComponentStatusInfo {
+    match id {
+        "ocr" => &components.ocr,
+        "indra" => &components.indra,
+        _ => &components.translate,
+    }
+}
+
+fn component_panel_height(ui: &UiState, id: &str) -> f32 {
+    let busy = ui.component_busy.as_deref() == Some(id);
+    let has_progress = busy && ui.component_progress.is_some();
+    let has_msg = ui.component_msgs.contains_key(id);
+    let installed = ui
+        .components
+        .as_ref()
+        .map(|c| component_status_of(c, id).installed)
+        .unwrap_or(false);
+    let mut h = 12.0 + 20.0 + 6.0 + 26.0 + 8.0;
+    if id == "translate" && !installed && ui.components.is_some() {
+        h += 36.0;
+    }
+    if id == "translate" && installed {
+        h += 34.0;
+    }
+    if has_progress {
+        h += 46.0;
+    }
+    if has_msg {
+        h += 24.0;
+    }
+    h += 174.0;
+    h + 12.0
+}
+
+fn build_component_panel(
+    b: &mut Builder,
+    ui: &UiState,
+    id: &'static str,
+    x: f32,
+    y: f32,
+    w: f32,
+) -> f32 {
+    let h = component_panel_height(ui, id);
+    b.panel(x, y, w, h, rgb(0xF2F2F7), 12.0, None);
+    let px = x + 12.0;
+    let pw = (w - 24.0).max(120.0);
+    let title = match id {
+        "ocr" => "本地识别引擎：",
+        "indra" => "Indra 识别引擎：",
+        _ => "本地翻译模型：",
+    };
+    let status = ui
+        .components
+        .as_ref()
+        .map(|c| component_status_of(c, id).clone());
+    let state_text = if let Some(st) = &status {
+        if st.installed {
+            format!(
+                "已安装 {}",
+                if st.version.is_empty() { "已就绪" } else { &st.version }
+            )
+        } else {
+            "未安装".to_string()
+        }
+    } else if ui.components_error.is_some() {
+        "读取失败".to_string()
+    } else {
+        "读取中…".to_string()
+    };
+    let busy = ui.component_busy.as_deref() == Some(id);
+    let installed = status.as_ref().map(|s| s.installed).unwrap_or(false);
+    b.label(
+        px,
+        y + 12.0,
+        pw,
+        20.0,
+        &format!("{title}{state_text}"),
+        13.0,
+        TextTone::Normal,
+        false,
+    );
+
+    let btn_h = 26.0;
+    let refresh_w = 44.0;
+    let action_x = px + refresh_w + 4.0;
+    let action_w = (pw - refresh_w - 4.0).max(60.0);
+    b.button(
+        px,
+        y + 38.0,
+        refresh_w,
+        btn_h,
+        "检测",
+        Act::RefreshComponents,
+        BtnStyle::Secondary,
+    );
+    if busy {
+        b.button(
+            action_x,
+            y + 38.0,
+            action_w,
+            btn_h,
+            "下载中…",
+            Act::InstallComponent(id),
+            BtnStyle::Secondary,
+        );
+    } else if installed {
+        b.button(
+            action_x,
+            y + 38.0,
+            action_w,
+            btn_h,
+            "移除",
+            Act::RemoveComponent(id),
+            BtnStyle::Secondary,
+        );
+    } else if status.is_some() {
+        b.button(
+            action_x,
+            y + 38.0,
+            action_w,
+            btn_h,
+            "下载并安装",
+            Act::InstallComponent(id),
+            BtnStyle::Primary,
+        );
+    }
+
+    let mut cy = y + 12.0 + 20.0 + 6.0 + 26.0 + 8.0;
+
+    if id == "translate" {
+        if !installed && status.is_some() {
+            let quant = selected_translate_quant(
+                &ui.snapshot
+                    .as_ref()
+                    .map(|s| s.settings.clone())
+                    .unwrap_or_default(),
+            );
+            b.label(px, cy + 7.0, 40.0, 18.0, "精度:", 12.0, TextTone::Muted, false);
+            b.select(
+                px + 44.0,
+                cy + 2.0,
+                (pw - 44.0).max(60.0),
+                30.0,
+                translate_quant_short(&quant),
+                Act::CycleTranslateQuant,
+            );
+            cy += 36.0;
+        } else if installed {
+            let quant = status.as_ref().map(|s| s.quant.clone()).unwrap_or_default();
+            if !quant.is_empty() {
+                b.label(
+                    px,
+                    cy,
+                    pw,
+                    32.0,
+                    &format!(
+                        "当前精度：{}（换档需先移除重装）",
+                        translate_quant_label(&quant)
+                    ),
+                    11.0,
+                    TextTone::Muted,
+                    false,
+                );
+                cy += 34.0;
+            }
+        }
+    }
+
+    if busy {
+        if let Some((_stage, percent, detail)) = &ui.component_progress {
+            let pct = (*percent).min(100);
+            b.panel(px, cy + 4.0, pw, 6.0, rgb(0xE5E5EA), 3.0, None);
+            let fill = (pw * pct as f32 / 100.0).max(1.0);
+            b.panel(px, cy + 4.0, fill, 6.0, rgb(0x007AFF), 3.0, None);
+            b.label(px, cy + 16.0, pw, 28.0, detail, 11.0, TextTone::Muted, false);
+            cy += 46.0;
+        }
+    }
+
+    if let Some(msg) = ui.component_msgs.get(id) {
+        let failed = msg.starts_with("安装失败") || msg.starts_with("移除失败");
+        b.label(
+            px,
+            cy,
+            pw,
+            20.0,
+            msg,
+            12.0,
+            if failed { TextTone::Error } else { TextTone::Ok },
+            false,
+        );
+        cy += 24.0;
+    }
+
+    let desc = if let Some(err) = &ui.components_error {
+        format!("读取组件状态失败：{err}")
+    } else if let Some(st) = &status {
+        let comps = ui.components.as_ref().unwrap();
+        match id {
+            "translate" => {
+                if st.installed {
+                    format!(
+                        "占用磁盘约 {} MB，翻译离线可用、不上传文本{}；模型装在应用自己的目录里，不动系统环境，移除时整个删除、需要时重新下载。",
+                        to_mb(st.disk_bytes),
+                        if comps.translate_runtime_bundled {
+                            "（本安装包已内置 llama.cpp 推理器，无需下载）"
+                        } else {
+                            ""
+                        }
+                    )
+                } else {
+                    let quant = selected_translate_quant(
+                        &ui.snapshot
+                            .as_ref()
+                            .map(|s| s.settings.clone())
+                            .unwrap_or_default(),
+                    );
+                    format!(
+                        "下载腾讯混元 HY-MT1.5-1.8B 翻译模型（33 语互译，{}档约 {} MB）{}，支持界面提供的 10 种目标语言，安装后离线可用、无需 API Key。",
+                        translate_quant_short(&quant),
+                        st.download_mb,
+                        if comps.translate_runtime_bundled {
+                            "（推理器已内置，无需下载）"
+                        } else {
+                            "和 llama.cpp 推理器"
+                        }
+                    )
+                }
+            }
+            _ => {
+                let intro = if id == "ocr" {
+                    "RapidOCR（PP-OCRv6）：本地识别、离线可用、不上传图片。装进应用自己的目录，不需要系统里预先装 Python。"
+                } else {
+                    "Datalab Indra（ONNX Runtime，CPU 本地识别，支持中英等 80+ 语言）。模型权重使用修改版 OpenRAIL-M 许可：个人与研究免费，商用需自行确认许可。"
+                };
+                if st.installed {
+                    format!(
+                        "占用磁盘约 {} MB，装在应用自己的目录里，不动系统环境；移除时只删这个组件的文件（两个组件都移除后运行时一起清掉）。",
+                        to_mb(st.disk_bytes)
+                    )
+                } else {
+                    let runtime_hint = if comps.runtime_installed {
+                        String::new()
+                    } else if comps.runtime_bundled {
+                        "，安装包已内置 Python 运行时，安装时优先解压".to_string()
+                    } else {
+                        format!(
+                            "，首次还需下载共享运行时约 {} MB",
+                            comps.runtime_download_mb
+                        )
+                    };
+                    format!(
+                        "{intro}按需下载：约 {} MB{runtime_hint}，磁盘约 {} MB，不改动也不需要系统里预先装 Python。",
+                        st.download_mb, st.disk_mb
+                    )
+                }
+            }
+        }
+    } else {
+        "正在读取本地组件状态…".to_string()
+    };
+    b.label(px, cy, pw, 170.0, &desc, 11.0, TextTone::Gray2, false);
+    h
 }
 
 fn build_settings(b: &mut Builder, ui: &UiState, snap: &MainSnapshot) {
@@ -946,51 +1936,168 @@ fn build_settings(b: &mut Builder, ui: &UiState, snap: &MainSnapshot) {
             };
             let half_w = ((card_w - 12.0) / 2.0).max(180.0);
             let inner_half = half_w - 32.0;
-            let card_h = 40.0 + 84.0 + ocr_fields.len() as f32 * 52.0 + 16.0;
+            let ocr_local_id: Option<&'static str> = match ocr_plugin.as_str() {
+                "rapid-ocr" | "paddle-ocr" => Some("ocr"),
+                "indra-ocr" => Some("indra"),
+                _ => None,
+            };
+            let ocr_panel_h = ocr_local_id
+                .map(|id| component_panel_height(ui, id))
+                .unwrap_or(0.0);
+            let ocr_warn_h = if ocr_plugin == "paddle-ocr" { 40.0 } else { 0.0 };
+            let ocr_body_h = if !ocr_fields.is_empty() {
+                settings_fields_height(ui, &ocr_plugin, &ocr_fields)
+            } else if ocr_local_id.is_some() {
+                0.0
+            } else {
+                18.0
+            };
+            let card_h = 40.0 + 84.0 + ocr_body_h
+                + if ocr_panel_h > 0.0 { ocr_panel_h + 8.0 } else { 0.0 }
+                + ocr_warn_h
+                + 16.0;
             let mut py = settings_card_start(&mut page, x0, y, half_w, card_h, "OCR 引擎");
             page.label(inner_x, py, inner_half, 16.0, "选择引擎:", 12.0, TextTone::Muted, false);
             page.select(inner_x, py + 18.0, inner_half, 32.0, &ocr_name, Act::CycleOcr(1));
             page.label(inner_x, py + 58.0, inner_half, 18.0, "用于截图与文件识别", 11.0, TextTone::Gray2, false);
+            let mut body_y = py + 84.0;
             if !ocr_fields.is_empty() {
-                settings_fields(&mut page, inner_x, py + 84.0, inner_half, &ocr_plugin, &ocr_fields, snap);
+                settings_fields(&mut page, ui, inner_x, body_y, inner_half, &ocr_plugin, &ocr_fields, snap);
+            } else if let Some(id) = ocr_local_id {
+                let ph = build_component_panel(&mut page, ui, id, inner_x, body_y, inner_half);
+                body_y += ph + 4.0;
+                if ocr_plugin == "paddle-ocr" {
+                    page.label(
+                        inner_x,
+                        body_y + 2.0,
+                        inner_half,
+                        36.0,
+                        "⚠ PaddleOCR 不随应用下载（paddlepaddle 就要 290 MB 以上），本地识别请用 RapidOCR",
+                        11.0,
+                        TextTone::Orange,
+                        false,
+                    );
+                }
             } else {
-                page.label(inner_x, py + 84.0, inner_half, 18.0, "本地引擎，无需 API Key", 12.0, TextTone::Gray2, false);
+                page.label(inner_x, body_y, inner_half, 18.0, "本地引擎，无需 API Key", 12.0, TextTone::Gray2, false);
             }
             let tr_plugin = settings.active_translation_plugin.clone();
             let tr_name = active_translate_meta(snap).map(|p| p.name.clone()).unwrap_or_else(|| tr_plugin.clone());
+            let tr_local = tr_plugin == "hymt-translate";
             let tr_fields: Vec<(&'static str, &'static str)> = match tr_plugin.as_str() {
                 "google-translate" | "hymt-translate" => vec![],
                 _ => vec![("apiKey", "API Key"), ("model", "模型"), ("baseUrl", "Base URL")],
             };
-            let card_h = 40.0 + 84.0 + tr_fields.len() as f32 * 52.0 + 16.0;
+            let tr_panel_h = if tr_local {
+                component_panel_height(ui, "translate")
+            } else {
+                0.0
+            };
+            let tr_body_h = if !tr_fields.is_empty() {
+                settings_fields_height(ui, &tr_plugin, &tr_fields)
+            } else if tr_local {
+                0.0
+            } else {
+                18.0
+            };
+            let card_h = 40.0 + 84.0 + tr_body_h
+                + if tr_panel_h > 0.0 { tr_panel_h + 8.0 } else { 0.0 }
+                + 16.0;
             let rx = x0 + half_w + 12.0;
             let rinner = rx + 16.0;
             let mut py = settings_card_start(&mut page, rx, y, half_w, card_h, "翻译服务");
             page.label(rinner, py, inner_half, 16.0, "选择翻译:", 12.0, TextTone::Muted, false);
             page.select(rinner, py + 18.0, inner_half, 32.0, &tr_name, Act::CycleTranslate(1));
             page.label(rinner, py + 58.0, inner_half, 18.0, "译文显示在独立翻译框", 11.0, TextTone::Gray2, false);
+            let body_y = py + 84.0;
             if !tr_fields.is_empty() {
-                settings_fields(&mut page, rinner, py + 84.0, inner_half, &tr_plugin, &tr_fields, snap);
+                settings_fields(&mut page, ui, rinner, body_y, inner_half, &tr_plugin, &tr_fields, snap);
+            } else if tr_local {
+                build_component_panel(&mut page, ui, "translate", rinner, body_y, inner_half);
             } else {
-                page.label(rinner, py + 84.0, inner_half, 18.0, "无需 API Key", 12.0, TextTone::Gray2, false);
+                page.label(rinner, body_y, inner_half, 18.0, "无需 API Key", 12.0, TextTone::Gray2, false);
             }
         }
         SettingsPage::Shortcuts => {
-            let h = 252.0;
+            let rows = [
+                ("screenshot", settings.shortcuts.screenshot.clone()),
+                ("copy", settings.shortcuts.copy.clone()),
+                ("translate", settings.shortcuts.translate.clone()),
+            ];
+            let mut rows_h = 0.0f32;
+            for (key, value) in &rows {
+                let editing = ui.shortcut_recording.as_deref() == Some(*key);
+                rows_h += 40.0;
+                if editing {
+                    rows_h += 20.0;
+                }
+                if let Some(w) = shortcut_warning(ui, snap, key, value) {
+                    rows_h += shortcut_warning_height(&w);
+                }
+                rows_h += 8.0;
+            }
+            let h = 40.0 + 24.0 + 54.0 + rows_h + 12.0;
             let mut py = settings_card_start(&mut page, x0, y, card_w, h, "全局快捷键");
-            page.label(inner_x, py, inner_w, 18.0, "快捷键在应用后台也能生效。点击输入框修改后按回车保存。", 12.0, TextTone::Muted, false);
-            py += 22.0;
+            page.label(inner_x, py, inner_w, 18.0, "快捷键在应用后台也能生效。点击按钮后直接按下新组合，按 Esc 取消录制。", 12.0, TextTone::Muted, false);
+            py += 24.0;
             page.panel(inner_x, py, inner_w, 44.0, rgba(0xFF950014), 8.0, None);
             page.label(inner_x + 8.0, py + 6.0, inner_w - 16.0, 34.0, "这些是系统级快捷键：注册之后，其他软件里同一个组合会被本应用接管。留空表示禁用。", 11.5, TextTone::Orange, false);
             py += 54.0;
-            for (label, key, value) in [
-                ("截图识别", "screenshot", settings.shortcuts.screenshot.clone()),
-                ("复制文本", "copy", settings.shortcuts.copy.clone()),
-                ("翻译", "translate", settings.shortcuts.translate.clone()),
-            ] {
-                page.label(inner_x, py + 6.0, 70.0, 20.0, label, 13.0, TextTone::Normal, false);
-                page.field(inner_x + 78.0, py, 230.0, 32.0, Field::Shortcut(key), value, "留空表示禁用");
+            for (key, value) in rows {
+                let editing = ui.shortcut_recording.as_deref() == Some(key);
+                let rec_label = if editing {
+                    "请按下快捷键…".to_string()
+                } else {
+                    format_shortcut(&value)
+                };
+                page.label(inner_x, py + 7.0, 76.0, 20.0, shortcut_row_label(key), 13.0, TextTone::Normal, false);
+                page.button(
+                    inner_x + 82.0,
+                    py,
+                    160.0,
+                    32.0,
+                    &rec_label,
+                    Act::RecordShortcut(key),
+                    if editing { BtnStyle::Primary } else { BtnStyle::Secondary },
+                );
+                let mut lx = inner_x + 82.0 + 160.0 + 6.0;
+                let default = shortcut_default(key);
+                if value != default {
+                    page.button(lx, py + 5.0, 60.0, 22.0, "恢复默认", Act::ResetShortcut(key), BtnStyle::BackLink);
+                    lx += 62.0;
+                }
+                if !value.is_empty() {
+                    page.button(lx, py + 5.0, 40.0, 22.0, "禁用", Act::DisableShortcut(key), BtnStyle::BackLink);
+                }
                 py += 40.0;
+                if editing {
+                    page.label(
+                        inner_x + 82.0,
+                        py,
+                        inner_w - 82.0,
+                        18.0,
+                        "需要配合 Ctrl / Alt / Shift 一起按；单独一个按键会独占整个系统的这个键",
+                        11.0,
+                        TextTone::Gray2,
+                        false,
+                    );
+                    py += 20.0;
+                }
+                if let Some(w) = shortcut_warning(ui, snap, key, &value) {
+                    let wh = shortcut_warning_height(&w);
+                    page.label(
+                        inner_x + 82.0,
+                        py,
+                        inner_w - 82.0,
+                        wh,
+                        &format!("⚠ {w}"),
+                        11.0,
+                        TextTone::Orange,
+                        false,
+                    );
+                    py += wh;
+                }
+                py += 8.0;
             }
         }
         SettingsPage::Update => {
@@ -1038,7 +2145,8 @@ fn build_settings(b: &mut Builder, ui: &UiState, snap: &MainSnapshot) {
 }
 
 fn dispatch(shared: &Rc<RefCell<UiState>>, act: Act, window: &mut Window, cx: &mut App) {
-    let mut send_msg: Option<AppToMain> = None;
+    let mut send_msgs: Vec<AppToMain> = Vec::new();
+    let mut preview_path: Option<String> = None;
     let mut save = false;
     let mut quit = false;
     {
@@ -1048,6 +2156,10 @@ fn dispatch(shared: &Rc<RefCell<UiState>>, act: Act, window: &mut Window, cx: &m
         };
         let mut settings = snap.settings.clone();
         let mut local_only = false;
+        if !matches!(&act, Act::RecordShortcut(_)) {
+            ui.shortcut_recording = None;
+            ui.shortcut_capture_error = None;
+        }
         match act {
             Act::SetTab(tab) => {
                 if tab == Tab::Settings && ui.tab != Tab::Settings {
@@ -1064,6 +2176,20 @@ fn dispatch(shared: &Rc<RefCell<UiState>>, act: Act, window: &mut Window, cx: &m
             Act::SettingsPage(page) => {
                 ui.settings_page = page;
                 ui.settings_scroll = 0.0;
+                ui.shortcut_recording = None;
+                ui.shortcut_capture_error = None;
+                if page == SettingsPage::Api {
+                    let ocr_plugin = settings.active_ocr_plugin.clone();
+                    let tr_plugin = settings.active_translation_plugin.clone();
+                    let mut defaults_changed = ensure_plugin_defaults(&mut settings, &ocr_plugin);
+                    defaults_changed |= ensure_plugin_defaults(&mut settings, &tr_plugin);
+                    if defaults_changed {
+                        save = true;
+                    }
+                    if ui.components.is_none() && ui.component_busy.is_none() {
+                        send_msgs.push(AppToMain::RefreshComponents);
+                    }
+                }
             }
             Act::ToggleMenu => ui.menu_open = !ui.menu_open,
             Act::ToggleHistory => {
@@ -1077,19 +2203,23 @@ fn dispatch(shared: &Rc<RefCell<UiState>>, act: Act, window: &mut Window, cx: &m
                 let next = (ui.history_page as i32 + delta).clamp(0, pages - 1);
                 ui.history_page = next as usize;
             }
-            Act::ClearHistory => send_msg = Some(AppToMain::ClearHistory),
-            Act::ClearFiles => send_msg = Some(AppToMain::ClearFiles),
-            Act::ClearCache => send_msg = Some(AppToMain::ClearCache),
+            Act::ClearHistory => send_msgs.push(AppToMain::ClearHistory),
+            Act::ClearFiles => {
+                ui.focused_file = None;
+                ui.pending_file_click = None;
+                send_msgs.push(AppToMain::ClearFiles);
+            }
+            Act::ClearCache => send_msgs.push(AppToMain::ClearCache),
             Act::RestoreHistory(id) => {
                 ui.history_open = false;
-                send_msg = Some(AppToMain::RestoreHistory { id });
+                send_msgs.push(AppToMain::RestoreHistory { id });
             }
             Act::CloseBanner => ui.banner_dismissed = true,
-            Act::CheckUpdate => send_msg = Some(AppToMain::CheckUpdate),
-            Act::InstallUpdate => send_msg = Some(AppToMain::InstallUpdate),
-            Act::DismissUpdate => send_msg = Some(AppToMain::DismissUpdate),
+            Act::CheckUpdate => send_msgs.push(AppToMain::CheckUpdate),
+            Act::InstallUpdate => send_msgs.push(AppToMain::InstallUpdate),
+            Act::DismissUpdate => send_msgs.push(AppToMain::DismissUpdate),
             Act::Quit => {
-                send_msg = Some(AppToMain::Quit);
+                send_msgs.push(AppToMain::Quit);
                 quit = true;
             }
             Act::HideWindow => {
@@ -1097,17 +2227,17 @@ fn dispatch(shared: &Rc<RefCell<UiState>>, act: Act, window: &mut Window, cx: &m
                 local_only = true;
             }
             Act::CopyEditor => {
-                send_msg = Some(AppToMain::CopyText {
+                send_msgs.push(AppToMain::CopyText {
                     text: ui.editor_text.clone(),
                 });
             }
             Act::CopyTranslation => {
-                send_msg = Some(AppToMain::CopyText {
+                send_msgs.push(AppToMain::CopyText {
                     text: snap.translation.clone(),
                 });
             }
             Act::Translate => {
-                send_msg = Some(AppToMain::Translate {
+                send_msgs.push(AppToMain::Translate {
                     text: ui.editor_text.clone(),
                     target: settings.language.translate_target.clone(),
                 });
@@ -1120,6 +2250,8 @@ fn dispatch(shared: &Rc<RefCell<UiState>>, act: Act, window: &mut Window, cx: &m
                         .position(|id| id == &settings.active_ocr_plugin)
                         .unwrap_or(0);
                     settings.active_ocr_plugin = ids[cycle_index(ids.len(), cur, delta)].clone();
+                    let plugin = settings.active_ocr_plugin.clone();
+                    ensure_plugin_defaults(&mut settings, &plugin);
                     save = true;
                 }
             }
@@ -1132,6 +2264,8 @@ fn dispatch(shared: &Rc<RefCell<UiState>>, act: Act, window: &mut Window, cx: &m
                         .unwrap_or(0);
                     settings.active_translation_plugin =
                         ids[cycle_index(ids.len(), cur, delta)].clone();
+                    let plugin = settings.active_translation_plugin.clone();
+                    ensure_plugin_defaults(&mut settings, &plugin);
                     save = true;
                 }
             }
@@ -1147,19 +2281,160 @@ fn dispatch(shared: &Rc<RefCell<UiState>>, act: Act, window: &mut Window, cx: &m
                 settings.language.translate_target = TARGETS[cycle_index(10, cur, delta)].to_string();
                 save = true;
             }
-            Act::PickFiles => send_msg = Some(AppToMain::PickFiles),
-            Act::RecognizeFile(i) => send_msg = Some(AppToMain::RecognizeFile { index: i }),
-            Act::RemoveFile(i) => send_msg = Some(AppToMain::RemoveFile { index: i }),
+            Act::PickFiles => send_msgs.push(AppToMain::PickFiles),
+            Act::RecognizeFile(i) => send_msgs.push(AppToMain::RecognizeFile { index: i }),
+            Act::PreviewFile(i) => {
+                ui.focused_file = Some(i);
+                ui.pending_file_click = None;
+                if let Some(path) = snap.files.get(i).cloned() {
+                    preview_path = Some(path);
+                }
+            }
+            Act::RemoveFile(i) => {
+                ui.focused_file = None;
+                send_msgs.push(AppToMain::RemoveFile { index: i });
+            }
             Act::OpenPermissionSettings(kind) => {
-                send_msg = Some(AppToMain::OpenPermissionSettings { kind });
+                send_msgs.push(AppToMain::OpenPermissionSettings { kind });
             }
             Act::DismissPermission => {
-                send_msg = Some(AppToMain::DismissPermission);
+                send_msgs.push(AppToMain::DismissPermission);
             }
-            Act::StartShot(mode) => send_msg = Some(AppToMain::StartScreenshot {
+            Act::RefreshComponents => {
+                if ui.component_busy.is_none() {
+                    send_msgs.push(AppToMain::RefreshComponents);
+                }
+            }
+            Act::InstallComponent(id) => {
+                if ui.component_busy.is_none() {
+                    ui.component_busy = Some(id.to_string());
+                    ui.component_msgs.remove(id);
+                    ui.component_progress = Some((
+                        "python".to_string(),
+                        0,
+                        "正在准备下载…".to_string(),
+                    ));
+                    let quant = if id == "translate" {
+                        Some(selected_translate_quant(&settings))
+                    } else {
+                        None
+                    };
+                    send_msgs.push(AppToMain::InstallComponent {
+                        component: id.to_string(),
+                        quant,
+                    });
+                }
+            }
+            Act::RemoveComponent(id) => {
+                if ui.component_busy.is_none() {
+                    ui.component_busy = Some(id.to_string());
+                    ui.component_msgs.remove(id);
+                    ui.component_progress = None;
+                    send_msgs.push(AppToMain::RemoveComponent {
+                        component: id.to_string(),
+                    });
+                }
+            }
+            Act::CycleTranslateQuant => {
+                let current = selected_translate_quant(&settings);
+                let next = if current == "light" { "standard" } else { "light" };
+                let entry = settings
+                    .plugin_settings
+                    .entry("hymt-translate".to_string())
+                    .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+                if let Some(obj) = entry.as_object_mut() {
+                    obj.insert(
+                        "quant".to_string(),
+                        serde_json::Value::String(next.to_string()),
+                    );
+                }
+                save = true;
+            }
+            Act::ToggleManualModel(plugin) => {
+                let flag = ui.manual_model.entry(plugin).or_insert(false);
+                *flag = !*flag;
+            }
+            Act::FetchModels(plugin) => {
+                if ui.models_loading.is_none() {
+                    if let Some(cfg) = plugin_list_config(&plugin) {
+                        let api_key = setting_str(&settings, &plugin, "apiKey");
+                        let key = if cfg.endpoint_key { "endpoint" } else { "baseUrl" };
+                        let raw = setting_str(&settings, &plugin, key);
+                        let base_url = if raw.trim().is_empty() {
+                            cfg.default_base.to_string()
+                        } else {
+                            raw
+                        };
+                        ui.models_loading = Some(plugin.clone());
+                        ui.models_errors.remove(&plugin);
+                        send_msgs.push(AppToMain::ListModels {
+                            plugin_id: plugin,
+                            base_url,
+                            api_key,
+                            provider: cfg.provider.to_string(),
+                        });
+                    }
+                }
+            }
+            Act::RecordShortcut(key) => {
+                ui.edit = None;
+                if ui.shortcut_recording.as_deref() == Some(key) {
+                    ui.shortcut_recording = None;
+                    ui.shortcut_capture_error = None;
+                } else {
+                    ui.shortcut_recording = Some(key.to_string());
+                    ui.shortcut_capture_error = None;
+                }
+            }
+            Act::ResetShortcut(key) => {
+                let value = shortcut_default(key).to_string();
+                match key {
+                    "screenshot" => settings.shortcuts.screenshot = value,
+                    "copy" => settings.shortcuts.copy = value,
+                    _ => settings.shortcuts.translate = value,
+                }
+                save = true;
+            }
+            Act::DisableShortcut(key) => {
+                match key {
+                    "screenshot" => settings.shortcuts.screenshot.clear(),
+                    "copy" => settings.shortcuts.copy.clear(),
+                    _ => settings.shortcuts.translate.clear(),
+                }
+                save = true;
+            }
+            Act::CycleModel(plugin) => {
+                let models = ui.models.get(&plugin).cloned().unwrap_or_default();
+                let current = current_model(&settings, &plugin);
+                let mut options: Vec<String> = Vec::new();
+                if !current.is_empty() && !models.contains(&current) {
+                    options.push(current.clone());
+                }
+                for m in models {
+                    if !options.contains(&m) {
+                        options.push(m);
+                    }
+                }
+                if options.len() > 1 {
+                    let cur_idx = options
+                        .iter()
+                        .position(|m| m == &current)
+                        .unwrap_or(options.len() - 1);
+                    let next = options[(cur_idx + 1) % options.len()].clone();
+                    let entry = settings
+                        .plugin_settings
+                        .entry(plugin)
+                        .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+                    if let Some(obj) = entry.as_object_mut() {
+                        obj.insert("model".to_string(), serde_json::Value::String(next));
+                    }
+                    save = true;
+                }
+            }
+            Act::StartShot(mode) => send_msgs.push(AppToMain::StartScreenshot {
                 mode: mode.to_string(),
             }),
-            Act::ShotAction(target, action) => send_msg = Some(AppToMain::ShotAction {
+            Act::ShotAction(target, action) => send_msgs.push(AppToMain::ShotAction {
                 target: target.to_string(),
                 action: action.to_string(),
             }),
@@ -1254,9 +2529,9 @@ fn dispatch(shared: &Rc<RefCell<UiState>>, act: Act, window: &mut Window, cx: &m
             if let Some(snap) = ui.snapshot.as_mut() {
                 snap.settings = settings.clone();
             }
-            send_msg = Some(AppToMain::SaveSettings { settings });
+            send_msgs.push(AppToMain::SaveSettings { settings });
         }
-        if let Some(msg) = send_msg {
+        for msg in send_msgs {
             ui.send(&msg);
         }
         let _ = local_only;
@@ -1265,18 +2540,15 @@ fn dispatch(shared: &Rc<RefCell<UiState>>, act: Act, window: &mut Window, cx: &m
     if quit {
         cx.quit();
     }
+    if let Some(path) = preview_path {
+        crate::viewer::open(cx, std::path::PathBuf::from(path));
+    }
     notify(shared, cx);
 }
 
 fn hide_window(ui: &UiState) {
-    #[cfg(target_os = "macos")]
-    if let Some(ptr) = ui.ns_window {
-        use objc2::msg_send;
-        use objc2::runtime::AnyObject;
-        // SAFETY: ptr 来自当前存活窗口
-        unsafe {
-            let _: () = msg_send![ptr, orderOut: std::ptr::null_mut::<AnyObject>()];
-        }
+    if let Some(ptr) = ui.native_window {
+        hide_native(ptr);
     }
 }
 
@@ -1347,6 +2619,47 @@ struct MainView {
     focus: FocusHandle,
 }
 
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+const FILE_CLICK_DELAY_MS: u64 = 350;
+
+fn schedule_file_recognize(
+    shared: Rc<RefCell<UiState>>,
+    index: usize,
+    path: String,
+    stamp: u64,
+    cx: &mut App,
+) {
+    cx.spawn(async move |cx| {
+        smol::Timer::after(Duration::from_millis(FILE_CLICK_DELAY_MS)).await;
+        let fire = {
+            let mut ui = shared.borrow_mut();
+            let same_file = ui
+                .snapshot
+                .as_ref()
+                .and_then(|s| s.files.get(index))
+                .map(|p| p == &path)
+                .unwrap_or(false);
+            if ui.pending_file_click == Some((index, stamp)) && same_file {
+                ui.pending_file_click = None;
+                ui.send(&AppToMain::RecognizeFile { index });
+                true
+            } else {
+                false
+            }
+        };
+        if fire {
+            let _ = cx.update(|cx| notify(&shared, cx));
+        }
+    })
+    .detach();
+}
+
 fn handle_down(
     shared: &Rc<RefCell<UiState>>,
     focus: &FocusHandle,
@@ -1381,6 +2694,35 @@ fn handle_down(
     }
     if let Some(w) = hit {
         match w.kind {
+            WKind::FileItem { index } => {
+                let is_double = event.click_count >= 2;
+                let path = {
+                    let mut ui = shared.borrow_mut();
+                    ui.focused_file = Some(index);
+                    let path = ui
+                        .snapshot
+                        .as_ref()
+                        .and_then(|s| s.files.get(index).cloned());
+                    if is_double || path.is_none() {
+                        ui.pending_file_click = None;
+                    } else {
+                        ui.pending_file_click = Some((index, now_ms()));
+                    }
+                    path
+                };
+                if is_double {
+                    dispatch(shared, Act::PreviewFile(index), window, cx);
+                } else if let Some(path) = path {
+                    let stamp = shared
+                        .borrow()
+                        .pending_file_click
+                        .map(|(_, ts)| ts)
+                        .unwrap_or(0);
+                    schedule_file_recognize(shared.clone(), index, path, stamp, cx);
+                    notify(shared, cx);
+                }
+                return;
+            }
             WKind::Button { act, .. }
             | WKind::IconButton { act, .. }
             | WKind::Checkbox { act, .. }
@@ -1409,11 +2751,16 @@ fn handle_down(
                         Field::Editor => ui.editor_text.clone(),
                     }
                 };
-                shared.borrow_mut().edit = Some(EditState {
-                    field,
-                    text: initial,
-                    marked: None,
-                });
+                {
+                    let mut ui = shared.borrow_mut();
+                    ui.shortcut_recording = None;
+                    ui.shortcut_capture_error = None;
+                    ui.edit = Some(EditState {
+                        field,
+                        text: initial,
+                        marked: None,
+                    });
+                }
                 window.focus(focus, cx);
             }
             WKind::Scrim(act) => dispatch(shared, act, window, cx),
@@ -1477,8 +2824,60 @@ fn handle_up(shared: &Rc<RefCell<UiState>>, cx: &mut App) {
     }
 }
 
-fn handle_key(shared: &Rc<RefCell<UiState>>, event: &KeyDownEvent, cx: &mut App) {
+fn handle_shortcut_recording_key(
+    shared: &Rc<RefCell<UiState>>,
+    action_key: &str,
+    event: &KeyDownEvent,
+    cx: &mut App,
+) {
     let key = event.keystroke.key.to_ascii_lowercase();
+    if key == "escape" || key == "esc" {
+        let mut ui = shared.borrow_mut();
+        ui.shortcut_recording = None;
+        ui.shortcut_capture_error = None;
+        drop(ui);
+        notify(shared, cx);
+        return;
+    }
+    if is_modifier_only_key(&key) {
+        return;
+    }
+    match shortcut_from_keystroke(&event.keystroke) {
+        Err(err) => {
+            shared.borrow_mut().shortcut_capture_error = Some(err);
+            notify(shared, cx);
+        }
+        Ok(combo) => {
+            let mut send = None;
+            {
+                let mut ui = shared.borrow_mut();
+                ui.shortcut_recording = None;
+                ui.shortcut_capture_error = None;
+                if let Some(snap) = ui.snapshot.as_mut() {
+                    match action_key {
+                        "screenshot" => snap.settings.shortcuts.screenshot = combo,
+                        "copy" => snap.settings.shortcuts.copy = combo,
+                        _ => snap.settings.shortcuts.translate = combo,
+                    }
+                    send = Some(AppToMain::SaveSettings {
+                        settings: snap.settings.clone(),
+                    });
+                }
+                if let Some(msg) = send {
+                    ui.send(&msg);
+                }
+            }
+            notify(shared, cx);
+        }
+    }
+}
+
+fn handle_key(shared: &Rc<RefCell<UiState>>, event: &KeyDownEvent, window: &mut Window, cx: &mut App) {
+    let key = event.keystroke.key.to_ascii_lowercase();
+    if let Some(action_key) = shared.borrow().shortcut_recording.clone() {
+        handle_shortcut_recording_key(shared, &action_key, event, cx);
+        return;
+    }
     let (marked, is_editor, has_edit) = {
         let ui = shared.borrow();
         let marked = ui.edit.as_ref().map(|e| e.marked.is_some()).unwrap_or(false);
@@ -1510,14 +2909,67 @@ fn handle_key(shared: &Rc<RefCell<UiState>>, event: &KeyDownEvent, cx: &mut App)
         notify(shared, cx);
         return;
     }
+    let file_nav = {
+        let ui = shared.borrow();
+        if ui.tab == Tab::File && !ui.menu_open && !ui.history_open {
+            match key.as_str() {
+                "enter" | "return" => ui
+                    .focused_file
+                    .filter(|i| *i < ui.snapshot.as_ref().map(|s| s.files.len()).unwrap_or(0))
+                    .map(FileNav::Preview),
+                "up" | "down" | "tab" => {
+                    let len = ui.snapshot.as_ref().map(|s| s.files.len()).unwrap_or(0);
+                    if len > 0 {
+                        Some(FileNav::Move {
+                            len,
+                            cur: ui.focused_file,
+                            delta: if key == "up" || (key == "tab" && event.keystroke.modifiers.shift) {
+                                -1
+                            } else {
+                                1
+                            },
+                        })
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            }
+        } else {
+            None
+        }
+    };
+    match file_nav {
+        Some(FileNav::Preview(index)) => {
+            dispatch(shared, Act::PreviewFile(index), window, cx);
+            return;
+        }
+        Some(FileNav::Move { len, cur, delta }) => {
+            let next = match cur {
+                Some(i) => (i as i32 + delta).rem_euclid(len as i32) as usize,
+                None if delta < 0 => len - 1,
+                None => 0,
+            };
+            shared.borrow_mut().focused_file = Some(next);
+            notify(shared, cx);
+            return;
+        }
+        None => {}
+    }
     if key == "escape" || key == "esc" {
         {
             let mut ui = shared.borrow_mut();
             ui.menu_open = false;
             ui.history_open = false;
+            ui.focused_file = None;
         }
         notify(shared, cx);
     }
+}
+
+enum FileNav {
+    Preview(usize),
+    Move { len: usize, cur: Option<usize>, delta: i32 },
 }
 
 fn register_listeners(window: &mut Window, shared: &Rc<RefCell<UiState>>, focus: &FocusHandle) {
@@ -1545,11 +2997,11 @@ fn register_listeners(window: &mut Window, shared: &Rc<RefCell<UiState>>, focus:
         handle_up(&shared_up, cx);
     });
     let shared_key = shared.clone();
-    window.on_key_event(move |event: &KeyDownEvent, phase, _window, cx| {
+    window.on_key_event(move |event: &KeyDownEvent, phase, window, cx| {
         if phase != DispatchPhase::Bubble {
             return;
         }
-        handle_key(&shared_key, event, cx);
+        handle_key(&shared_key, event, window, cx);
     });
     let shared_scroll = shared.clone();
     window.on_mouse_event(move |event: &ScrollEvent, phase, _window, cx| {
@@ -1897,6 +3349,29 @@ fn render_widget(w: &Widget, logo: Option<std::sync::Arc<RenderImage>>, editor_f
                 )
                 .into_any_element()
         }
+        WKind::FileItem { .. } => {
+            let (_, fg, radius, _, _, _) = button_colors(BtnStyle::ListItem);
+            let mut el = div()
+                .absolute()
+                .left(px(w.x))
+                .top(px(w.y))
+                .w(px(w.w))
+                .h(px(w.h))
+                .rounded(px(radius))
+                .flex()
+                .items_center()
+                .px(px(8.0))
+                .text_size(px(12.0))
+                .text_color(fg)
+                .child(w.label.clone());
+            if w.active {
+                el = el
+                    .bg(rgba(0x007AFF14))
+                    .border_1()
+                    .border_color(rgb(0x007AFF));
+            }
+            el.into_any_element()
+        }
         WKind::Spinner => div()
             .absolute()
             .left(px(w.x))
@@ -1974,6 +3449,28 @@ impl Render for MainView {
         for w in &widgets {
             root = root.child(render_widget(w, logo.clone(), editor_font));
         }
+        let shared_drop = shared.clone();
+        let root = root.on_drop::<gpui::ExternalPaths>(move |paths, _window, _cx| {
+            let on_file_tab = {
+                let ui = shared_drop.borrow();
+                ui.tab == Tab::File
+            };
+            if !on_file_tab {
+                return;
+            }
+            let paths: Vec<String> = paths
+                .paths()
+                .iter()
+                .map(|p| p.to_string_lossy().to_string())
+                .collect();
+            if paths.is_empty() {
+                return;
+            }
+            let mut ui = shared_drop.borrow_mut();
+            ui.edit = None;
+            ui.pending_file_click = None;
+            ui.send(&AppToMain::AddFiles { paths });
+        });
         let _ = &mut **cx;
         root
     }
@@ -2091,78 +3588,217 @@ impl EntityInputHandler for MainView {
 }
 
 #[cfg(target_os = "macos")]
-fn macos_ns_window(window: &Window) -> Option<*mut objc2::runtime::AnyObject> {
-    use objc2::msg_send;
-    use objc2::runtime::AnyObject;
-    use raw_window_handle::RawWindowHandle;
-    let handle = raw_window_handle::HasWindowHandle::window_handle(window).ok()?;
-    let RawWindowHandle::AppKit(appkit) = handle.as_raw() else {
-        return None;
-    };
-    let ns_view = appkit.ns_view.as_ptr() as *mut AnyObject;
-    // SAFETY: ns_view 由 GPUI 窗口持有，window 存活期间有效
-    unsafe {
-        let ns_window: *mut AnyObject = msg_send![ns_view, window];
-        if ns_window.is_null() {
-            None
-        } else {
-            Some(ns_window)
+type NativeWindow = *mut objc2::runtime::AnyObject;
+#[cfg(target_os = "windows")]
+type NativeWindow = usize;
+#[cfg(target_os = "linux")]
+type NativeWindow = u64;
+
+fn native_window_of(window: &Window) -> Option<NativeWindow> {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    let handle = HasWindowHandle::window_handle(window).ok()?;
+    match handle.as_raw() {
+        #[cfg(target_os = "macos")]
+        RawWindowHandle::AppKit(appkit) => {
+            use objc2::msg_send;
+            use objc2::runtime::AnyObject;
+            let ns_view = appkit.ns_view.as_ptr() as *mut AnyObject;
+            // SAFETY: ns_view 由 GPUI 窗口持有，window 存活期间有效
+            unsafe {
+                let ns_window: *mut AnyObject = msg_send![ns_view, window];
+                if ns_window.is_null() {
+                    None
+                } else {
+                    Some(ns_window)
+                }
+            }
+        }
+        #[cfg(target_os = "windows")]
+        RawWindowHandle::Win32(win) => Some(win.hwnd.get() as usize),
+        #[cfg(target_os = "linux")]
+        RawWindowHandle::Xlib(xlib) => Some(xlib.window as u64),
+        #[cfg(target_os = "linux")]
+        RawWindowHandle::Xcb(xcb) => Some(xcb.window.get() as u64),
+        _ => None,
+    }
+}
+
+#[cfg(target_os = "windows")]
+mod win_native {
+    use std::ffi::c_void;
+    #[link(name = "user32")]
+    extern "system" {
+        fn ShowWindow(hwnd: *mut c_void, cmd: i32) -> i32;
+        fn SetForegroundWindow(hwnd: *mut c_void) -> i32;
+    }
+    #[link(name = "dwmapi")]
+    extern "system" {
+        fn DwmSetWindowAttribute(
+            hwnd: *mut c_void,
+            attr: u32,
+            pv: *const c_void,
+            cb: u32,
+        ) -> i32;
+        fn DwmFlush() -> i32;
+    }
+    const SW_HIDE: i32 = 0;
+    const SW_SHOW: i32 = 5;
+    const DWMWA_CLOAK: u32 = 13;
+
+    fn set_cloak(hwnd: *mut c_void, cloaked: bool) {
+        let val: i32 = if cloaked { 1 } else { 0 };
+        // SAFETY: hwnd 来自当前进程存活窗口；BOOL 为 4 字节
+        unsafe {
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_CLOAK,
+                &val as *const i32 as *const c_void,
+                std::mem::size_of::<i32>() as u32,
+            );
+        }
+    }
+    pub fn hide(hwnd: usize) {
+        let hwnd = hwnd as *mut c_void;
+        // SAFETY: hwnd 来自当前进程存活窗口
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_HIDE);
+        }
+    }
+    pub fn hide_for_capture(hwnd: usize) {
+        let hwnd = hwnd as *mut c_void;
+        set_cloak(hwnd, true);
+        // SAFETY: hwnd 来自当前进程存活窗口
+        unsafe {
+            let _ = DwmFlush();
+            let _ = ShowWindow(hwnd, SW_HIDE);
+            let _ = DwmFlush();
+        }
+    }
+    pub fn restore(hwnd: usize) {
+        let hwnd = hwnd as *mut c_void;
+        set_cloak(hwnd, false);
+        // SAFETY: hwnd 来自当前进程存活窗口
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_SHOW);
+            let _ = SetForegroundWindow(hwnd);
+            let _ = DwmFlush();
         }
     }
 }
 
-#[cfg(target_os = "macos")]
-fn hide_native(ptr: *mut objc2::runtime::AnyObject) {
-    use objc2::msg_send;
-    use objc2::runtime::AnyObject;
-    // SAFETY: ptr 来自存活窗口
-    unsafe {
-        let _: () = msg_send![ptr, orderOut: std::ptr::null_mut::<AnyObject>()];
+#[cfg(target_os = "linux")]
+fn x11_with_window(id: u64, f: impl FnOnce(&x11rb::rust_connection::RustConnection, u32)) {
+    if id == 0 {
+        return;
+    }
+    use x11rb::connection::Connection;
+    if let Ok((conn, _)) = x11rb::connect(None) {
+        f(&conn, id as u32);
+        let _ = conn.flush();
     }
 }
 
-#[cfg(target_os = "macos")]
-fn configure_ns_main(ptr: *mut objc2::runtime::AnyObject) {
-    use objc2::msg_send;
-    use objc2::runtime::{AnyObject, Bool};
-    // SAFETY: ptr 来自存活窗口
-    unsafe {
-        let _: () = msg_send![ptr, setLevel: 0i64];
-        let _: () = msg_send![ptr, setHidesOnDeactivate: Bool::NO];
-        let _: () = msg_send![ptr, setOpaque: Bool::YES];
-        let _: () = msg_send![ptr, setHasShadow: Bool::YES];
-        let _: () = msg_send![ptr, setSharingType: 1usize];
-        let _: () = msg_send![ptr, makeKeyAndOrderFront: std::ptr::null_mut::<AnyObject>()];
-    }
-}
-
-#[cfg(target_os = "macos")]
-fn ns_window_op(ptr: *mut objc2::runtime::AnyObject, op: NsWinOp) {
-    use objc2::msg_send;
-    use objc2::runtime::AnyObject;
-    // SAFETY: ptr 来自存活窗口
-    unsafe {
-        match op {
-            NsWinOp::HideForCapture => {
-                let _: () = msg_send![ptr, setSharingType: 0usize];
-                let _: () = msg_send![ptr, orderOut: std::ptr::null_mut::<AnyObject>()];
-            }
-            NsWinOp::SetSharing(readonly) => {
-                let _: () = msg_send![ptr, setSharingType: if readonly { 1usize } else { 0usize }];
-            }
-            NsWinOp::Restore => {
-                let _: () = msg_send![ptr, setSharingType: 1usize];
-                let _: () = msg_send![ptr, makeKeyAndOrderFront: std::ptr::null_mut::<AnyObject>()];
-            }
+fn configure_native_main(ptr: NativeWindow) {
+    #[cfg(target_os = "macos")]
+    {
+        use objc2::msg_send;
+        use objc2::runtime::{AnyObject, Bool};
+        // SAFETY: ptr 来自存活窗口
+        unsafe {
+            let _: () = msg_send![ptr, setLevel: 0i64];
+            let _: () = msg_send![ptr, setHidesOnDeactivate: Bool::NO];
+            let _: () = msg_send![ptr, setOpaque: Bool::YES];
+            let _: () = msg_send![ptr, setHasShadow: Bool::YES];
+            let _: () = msg_send![ptr, setSharingType: 1usize];
+            let _: () = msg_send![ptr, makeKeyAndOrderFront: std::ptr::null_mut::<AnyObject>()];
         }
     }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = ptr;
+    }
 }
 
-#[cfg(target_os = "macos")]
-enum NsWinOp {
-    HideForCapture,
-    SetSharing(bool),
-    Restore,
+fn hide_native(ptr: NativeWindow) {
+    #[cfg(target_os = "macos")]
+    {
+        use objc2::msg_send;
+        use objc2::runtime::AnyObject;
+        // SAFETY: ptr 来自存活窗口
+        unsafe {
+            let _: () = msg_send![ptr, orderOut: std::ptr::null_mut::<AnyObject>()];
+        }
+    }
+    #[cfg(target_os = "windows")]
+    win_native::hide(ptr);
+    #[cfg(target_os = "linux")]
+    {
+        use x11rb::protocol::xproto::ConnectionExt;
+        x11_with_window(ptr, |conn, win| {
+            let _ = conn.unmap_window(win);
+        });
+    }
+}
+
+fn native_hide_for_capture(ptr: NativeWindow) {
+    #[cfg(target_os = "macos")]
+    {
+        use objc2::msg_send;
+        use objc2::runtime::AnyObject;
+        // SAFETY: ptr 来自存活窗口
+        unsafe {
+            let _: () = msg_send![ptr, setSharingType: 0usize];
+            let _: () = msg_send![ptr, orderOut: std::ptr::null_mut::<AnyObject>()];
+        }
+    }
+    #[cfg(target_os = "windows")]
+    win_native::hide_for_capture(ptr);
+    #[cfg(target_os = "linux")]
+    {
+        use x11rb::protocol::xproto::ConnectionExt;
+        x11_with_window(ptr, |conn, win| {
+            let _ = conn.unmap_window(win);
+        });
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn native_set_sharing(ptr: NativeWindow, readonly: bool) {
+    #[cfg(target_os = "macos")]
+    {
+        use objc2::msg_send;
+        // SAFETY: ptr 来自存活窗口
+        unsafe {
+            let _: () = msg_send![ptr, setSharingType: if readonly { 1usize } else { 0usize }];
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (ptr, readonly);
+    }
+}
+
+fn native_restore(ptr: NativeWindow) {
+    #[cfg(target_os = "macos")]
+    {
+        use objc2::msg_send;
+        use objc2::runtime::AnyObject;
+        // SAFETY: ptr 来自存活窗口
+        unsafe {
+            let _: () = msg_send![ptr, setSharingType: 1usize];
+            let _: () = msg_send![ptr, makeKeyAndOrderFront: std::ptr::null_mut::<AnyObject>()];
+        }
+    }
+    #[cfg(target_os = "windows")]
+    win_native::restore(ptr);
+    #[cfg(target_os = "linux")]
+    {
+        use x11rb::protocol::xproto::{ConnectionExt, InputFocus};
+        x11_with_window(ptr, |conn, win| {
+            let _ = conn.map_window(win);
+            let _ = conn.set_input_focus(InputFocus::POINTER_ROOT, win, x11rb::CURRENT_TIME);
+        });
+    }
 }
 
 enum Incoming {
@@ -2201,6 +3837,19 @@ pub fn run() {
         dragging_split: false,
         banner_seen: None,
         banner_dismissed: false,
+        components: None,
+        components_error: None,
+        component_busy: None,
+        component_progress: None,
+        component_msgs: HashMap::new(),
+        models: HashMap::new(),
+        models_errors: HashMap::new(),
+        models_loading: None,
+        manual_model: HashMap::new(),
+        shortcut_recording: None,
+        shortcut_capture_error: None,
+        focused_file: None,
+        pending_file_click: None,
         writer: Mutex::new(BufWriter::new(std::io::stdout())),
         view: None,
         win_w: WIN_W,
@@ -2209,8 +3858,7 @@ pub fn run() {
         settings_max_scroll: 0.0,
         split_area: None,
         logo,
-        #[cfg(target_os = "macos")]
-        ns_window: None,
+        native_window: None,
     }));
     let (tx, rx) = smol::channel::unbounded::<Incoming>();
     std::thread::spawn(move || {
@@ -2264,12 +3912,9 @@ pub fn run() {
                     state_window.borrow_mut().view = Some(view.clone());
                     let fh = view.read(cx).focus.clone();
                     window.focus(&fh, cx);
-                    #[cfg(target_os = "macos")]
-                    {
-                        if let Some(ptr) = macos_ns_window(window) {
-                            state_window.borrow_mut().ns_window = Some(ptr);
-                            configure_ns_main(ptr);
-                        }
+                    if let Some(ptr) = native_window_of(window) {
+                        state_window.borrow_mut().native_window = Some(ptr);
+                        configure_native_main(ptr);
                     }
                     let st_close = state_window.clone();
                     window.on_window_should_close(cx, move |_window, _cx| {
@@ -2280,10 +3925,9 @@ pub fn run() {
                                 .as_ref()
                                 .map(|x| x.settings.quick_action.close_action != "直接退出")
                                 .unwrap_or(true);
-                            (to_tray, s.ns_window)
+                            (to_tray, s.native_window)
                         };
                         if close_to_tray {
-                            #[cfg(target_os = "macos")]
                             if let Some(ptr) = ptr {
                                 hide_native(ptr);
                             }
@@ -2317,26 +3961,98 @@ pub fn run() {
                         }
                         MainToApp::HideForCapture { seq } => {
                             let s = st.borrow();
-                            #[cfg(target_os = "macos")]
-                            if let Some(ptr) = s.ns_window {
-                                ns_window_op(ptr, NsWinOp::HideForCapture);
+                            if let Some(ptr) = s.native_window {
+                                native_hide_for_capture(ptr);
                             }
                             s.send(&AppToMain::HiddenAck { seq });
                         }
                         MainToApp::SetSharing { readonly } => {
                             let s = st.borrow();
-                            #[cfg(target_os = "macos")]
-                            if let Some(ptr) = s.ns_window {
-                                ns_window_op(ptr, NsWinOp::SetSharing(readonly));
+                            if let Some(ptr) = s.native_window {
+                                native_set_sharing(ptr, readonly);
                             }
+                            let _ = readonly;
                         }
                         MainToApp::RestoreWindow => {
                             let s = st.borrow();
-                            #[cfg(target_os = "macos")]
-                            if let Some(ptr) = s.ns_window {
-                                ns_window_op(ptr, NsWinOp::Restore);
+                            if let Some(ptr) = s.native_window {
+                                native_restore(ptr);
                             }
                             if let Some(view) = s.view.clone() {
+                                view.update(cx, |_, cx| cx.notify());
+                            }
+                        }
+                        MainToApp::Components { status, error } => {
+                            {
+                                let mut ui = st.borrow_mut();
+                                ui.components = status;
+                                ui.components_error = error;
+                            }
+                            let view = st.borrow().view.clone();
+                            if let Some(view) = view {
+                                view.update(cx, |_, cx| cx.notify());
+                            }
+                        }
+                        MainToApp::ComponentProgress {
+                            stage,
+                            percent,
+                            detail,
+                        } => {
+                            {
+                                let mut ui = st.borrow_mut();
+                                ui.component_progress = Some((stage, percent, detail));
+                            }
+                            let view = st.borrow().view.clone();
+                            if let Some(view) = view {
+                                view.update(cx, |_, cx| cx.notify());
+                            }
+                        }
+                        MainToApp::ComponentDone {
+                            component,
+                            ok: _,
+                            message,
+                        } => {
+                            {
+                                let mut ui = st.borrow_mut();
+                                ui.component_busy = None;
+                                ui.component_progress = None;
+                                ui.component_msgs.insert(component, message);
+                            }
+                            let view = st.borrow().view.clone();
+                            if let Some(view) = view {
+                                view.update(cx, |_, cx| cx.notify());
+                            }
+                        }
+                        MainToApp::Models {
+                            plugin_id,
+                            models,
+                            error,
+                        } => {
+                            {
+                                let mut ui = st.borrow_mut();
+                                if ui.models_loading.as_deref() == Some(plugin_id.as_str()) {
+                                    ui.models_loading = None;
+                                }
+                                match (models, error) {
+                                    (_, Some(err)) => {
+                                        ui.models_errors.insert(plugin_id, err);
+                                    }
+                                    (Some(list), None) => {
+                                        if list.is_empty() {
+                                            ui.models_errors.insert(
+                                                plugin_id,
+                                                "接口返回了空模型列表".to_string(),
+                                            );
+                                        } else {
+                                            ui.models_errors.remove(&plugin_id);
+                                            ui.models.insert(plugin_id, list);
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            let view = st.borrow().view.clone();
+                            if let Some(view) = view {
                                 view.update(cx, |_, cx| cx.notify());
                             }
                         }
@@ -2407,6 +4123,19 @@ mod tests {
             dragging_split: false,
             banner_seen: None,
             banner_dismissed: false,
+            components: None,
+            components_error: None,
+            component_busy: None,
+            component_progress: None,
+            component_msgs: HashMap::new(),
+            models: HashMap::new(),
+            models_errors: HashMap::new(),
+            models_loading: None,
+            manual_model: HashMap::new(),
+            shortcut_recording: None,
+            shortcut_capture_error: None,
+            focused_file: None,
+            pending_file_click: None,
             writer: Mutex::new(BufWriter::new(std::io::stdout())),
             view: None,
             win_w: WIN_W,
@@ -2415,8 +4144,7 @@ mod tests {
             settings_max_scroll: 0.0,
             split_area: None,
             logo: None,
-            #[cfg(target_os = "macos")]
-            ns_window: None,
+            native_window: None,
         }
     }
 
@@ -2522,4 +4250,281 @@ mod tests {
         assert_eq!(plugin_field_value(&snap, "openai-vision", "apiKey"), "");
         assert_eq!(plugin_field_value(&snap, "openai-vision", "baseUrl"), "");
     }
+    #[test]
+    fn file_rows_are_previewable_widgets_with_focus_state() {
+        let mut snap = snap_with_history(0);
+        snap.files = vec!["/tmp/a.png".to_string(), "/tmp/b.png".to_string()];
+        let mut ui = ui_with(snap);
+        ui.tab = Tab::File;
+        let widgets = build_widgets(&ui);
+        let row = widgets
+            .iter()
+            .find(|w| matches!(w.kind, WKind::FileItem { index: 0 }))
+            .expect("first file row");
+        assert_eq!(row.label, "a.png");
+        assert!(!row.active);
+        ui.focused_file = Some(0);
+        let widgets = build_widgets(&ui);
+        let row = widgets
+            .iter()
+            .find(|w| matches!(w.kind, WKind::FileItem { index: 0 }))
+            .expect("focused file row");
+        assert!(row.active);
+    }
+
+    #[test]
+    fn api_settings_show_local_component_panels_for_local_engines() {
+        let mut snap = snap_with_history(0);
+        snap.settings.active_ocr_plugin = "rapid-ocr".to_string();
+        snap.settings.active_translation_plugin = "hymt-translate".to_string();
+        let mut ui = ui_with(snap);
+        ui.tab = Tab::Settings;
+        ui.settings_page = SettingsPage::Api;
+        ui.components = Some(ComponentsStatus {
+            runtime_installed: false,
+            runtime_bundled: true,
+            runtime_download_mb: 67,
+            ocr: ComponentStatusInfo {
+                installed: false,
+                version: String::new(),
+                quant: String::new(),
+                disk_bytes: 0,
+                download_mb: 112,
+                disk_mb: 271,
+            },
+            indra: ComponentStatusInfo {
+                installed: false,
+                version: String::new(),
+                quant: String::new(),
+                disk_bytes: 0,
+                download_mb: 170,
+                disk_mb: 400,
+            },
+            translate: ComponentStatusInfo {
+                installed: false,
+                version: String::new(),
+                quant: String::new(),
+                disk_bytes: 0,
+                download_mb: 789,
+                disk_mb: 789,
+            },
+            translate_runtime_bundled: true,
+            runtime_bytes: 0,
+        });
+        let widgets = build_widgets(&ui);
+        assert!(widgets
+            .iter()
+            .any(|w| w.label.contains("本地识别引擎：未安装")));
+        assert!(widgets
+            .iter()
+            .any(|w| w.label.contains("本地翻译模型：未安装")));
+        assert!(widgets
+            .iter()
+            .any(|w| matches!(w.kind, WKind::Button { act: Act::InstallComponent("ocr"), .. })));
+        assert!(widgets
+            .iter()
+            .any(|w| matches!(w.kind, WKind::Button { act: Act::InstallComponent("translate"), .. })));
+        // 选中 Indra 时展示 Indra 面板
+        let mut snap2 = ui.snapshot.clone().unwrap();
+        snap2.settings.active_ocr_plugin = "indra-ocr".to_string();
+        ui.snapshot = Some(snap2);
+        let widgets = build_widgets(&ui);
+        assert!(widgets
+            .iter()
+            .any(|w| w.label.contains("Indra 识别引擎：未安装")));
+        assert!(widgets
+            .iter()
+            .any(|w| matches!(w.kind, WKind::Button { act: Act::InstallComponent("indra"), .. })));
+    }
+
+    #[test]
+    fn component_busy_state_shows_progress_and_disables_install() {
+        let mut snap = snap_with_history(0);
+        snap.settings.active_ocr_plugin = "rapid-ocr".to_string();
+        let mut ui = ui_with(snap);
+        ui.tab = Tab::Settings;
+        ui.settings_page = SettingsPage::Api;
+        ui.components = Some(ComponentsStatus {
+            runtime_installed: false,
+            runtime_bundled: true,
+            runtime_download_mb: 67,
+            ocr: ComponentStatusInfo {
+                installed: false,
+                version: String::new(),
+                quant: String::new(),
+                disk_bytes: 0,
+                download_mb: 112,
+                disk_mb: 271,
+            },
+            indra: ComponentStatusInfo {
+                installed: false,
+                version: String::new(),
+                quant: String::new(),
+                disk_bytes: 0,
+                download_mb: 170,
+                disk_mb: 400,
+            },
+            translate: ComponentStatusInfo {
+                installed: false,
+                version: String::new(),
+                quant: String::new(),
+                disk_bytes: 0,
+                download_mb: 789,
+                disk_mb: 789,
+            },
+            translate_runtime_bundled: true,
+            runtime_bytes: 0,
+        });
+        ui.component_busy = Some("ocr".to_string());
+        ui.component_progress = Some(("packages".to_string(), 42, "正在安装依赖…".to_string()));
+        ui.component_msgs.insert("indra".to_string(), "安装失败：网络错误".to_string());
+        let widgets = build_widgets(&ui);
+        assert!(widgets.iter().any(|w| w.label == "下载中…"));
+        assert!(widgets.iter().any(|w| w.label == "正在安装依赖…"));
+    }
+
+    #[test]
+    fn model_field_fetches_and_switches_between_dropdown_and_manual() {
+        let mut snap = snap_with_history(0);
+        snap.settings.active_ocr_plugin = "openai-vision".to_string();
+        let mut ui = ui_with(snap);
+        ui.tab = Tab::Settings;
+        ui.settings_page = SettingsPage::Api;
+        let widgets = build_widgets(&ui);
+        assert!(widgets
+            .iter()
+            .any(|w| matches!(w.kind, WKind::Select { act: Act::CycleModel(ref p) } if p == "openai-vision")));
+        assert!(widgets
+            .iter()
+            .any(|w| w.label == "拉取模型列表"
+                && matches!(w.kind, WKind::Button { act: Act::FetchModels(ref p), .. } if p == "openai-vision")));
+        assert!(widgets
+            .iter()
+            .any(|w| w.label == "手动"
+                && matches!(w.kind, WKind::Button { act: Act::ToggleManualModel(ref p), .. } if p == "openai-vision")));
+        // 默认模型来自插件默认值
+        assert!(widgets.iter().any(|w| w.value == "gpt-4o"));
+
+        ui.manual_model.insert("openai-vision".to_string(), true);
+        let widgets = build_widgets(&ui);
+        assert!(widgets.iter().any(|w| matches!(
+            &w.kind,
+            WKind::TextField(Field::Plugin { plugin, key }) if plugin == "openai-vision" && *key == "model"
+        )));
+        assert!(widgets.iter().any(|w| w.label == "下拉"));
+
+        ui.manual_model.insert("openai-vision".to_string(), false);
+        ui.models_loading = Some("openai-vision".to_string());
+        ui.models
+            .insert("openai-vision".to_string(), vec!["gpt-4o".into(), "gpt-4o-mini".into()]);
+        let widgets = build_widgets(&ui);
+        assert!(widgets.iter().any(|w| w.label == "拉取中..."));
+        assert!(widgets.iter().any(|w| w.label == "已拉取 2 个模型"));
+
+        ui.models_loading = None;
+        ui.models_errors
+            .insert("openai-vision".to_string(), "接口返回了空模型列表".to_string());
+        let widgets = build_widgets(&ui);
+        assert!(widgets.iter().any(|w| w.label == "接口返回了空模型列表"));
+    }
+
+    #[test]
+    fn plugin_defaults_fill_missing_fields_without_overwriting() {
+        let mut settings = MainSettings::default();
+        assert!(ensure_plugin_defaults(&mut settings, "qwen-vision"));
+        assert_eq!(setting_str(&settings, "qwen-vision", "model"), "qwen-vl-max");
+        assert_eq!(setting_str(&settings, "qwen-vision", "maxTokens"), "1024");
+        // 已有值不覆盖
+        let entry = settings
+            .plugin_settings
+            .get_mut("qwen-vision")
+            .unwrap()
+            .as_object_mut()
+            .unwrap();
+        entry.insert("model".into(), serde_json::Value::String("custom".into()));
+        assert!(!ensure_plugin_defaults(&mut settings, "qwen-vision"));
+        assert_eq!(setting_str(&settings, "qwen-vision", "model"), "custom");
+        assert_eq!(current_model(&settings, "qwen-vision"), "custom");
+        // 无默认值的插件不写入
+        assert!(!ensure_plugin_defaults(&mut settings, "rapid-ocr"));
+        assert!(!settings.plugin_settings.contains_key("rapid-ocr"));
+    }
+
+    #[test]
+    fn shortcut_capture_maps_modifiers_and_rejects_invalid_keys() {
+        use gpui::Modifiers;
+        let ks = gpui::Keystroke {
+            modifiers: Modifiers {
+                platform: cfg!(target_os = "macos"),
+                control: !cfg!(target_os = "macos"),
+                shift: true,
+                ..Default::default()
+            },
+            key: "s".into(),
+            key_char: None,
+        };
+        assert_eq!(shortcut_from_keystroke(&ks).unwrap(), "CmdOrCtrl+Shift+S");
+        let bare = gpui::Keystroke {
+            modifiers: Modifiers::default(),
+            key: "a".into(),
+            key_char: None,
+        };
+        assert!(shortcut_from_keystroke(&bare).unwrap_err().contains("必须配合"));
+        let esc = gpui::Keystroke {
+            modifiers: Modifiers {
+                platform: cfg!(target_os = "macos"),
+                ..Default::default()
+            },
+            key: "escape".into(),
+            key_char: None,
+        };
+        assert!(shortcut_from_keystroke(&esc).unwrap_err().contains("Esc"));
+        assert!(is_modifier_only_key("shift"));
+        assert!(validate_shortcut("CmdOrCtrl+Shift+S").is_none());
+        assert_eq!(
+            validate_shortcut("CmdOrCtrl+NotAKey").unwrap(),
+            "这个按键不支持，请换一个组合"
+        );
+        assert!(validate_shortcut("Ctrl+Shift+S").is_none());
+        assert_eq!(
+            validate_shortcut("S").unwrap(),
+            "必须配合 Ctrl / Alt / Shift 使用，否则这个键会被本应用独占"
+        );
+        assert_eq!(format_shortcut(""), "未启用");
+        assert!(format_shortcut("CmdOrCtrl+Shift+S").contains('S'));
+    }
+
+    #[test]
+    fn shortcuts_page_renders_record_controls_and_warnings() {
+        let mut snap = snap_with_history(0);
+        snap.settings.shortcuts.screenshot = "Alt+A".into();
+        snap.shortcut_issues.push(Feedback {
+            ok: false,
+            message: "复制文本热键已被其他软件占用".into(),
+        });
+        let mut ui = ui_with(snap);
+        ui.tab = Tab::Settings;
+        ui.settings_page = SettingsPage::Shortcuts;
+        let widgets = build_widgets(&ui);
+        assert!(widgets.iter().any(|w| matches!(
+            w.kind,
+            WKind::Button { act: Act::RecordShortcut("screenshot"), .. }
+        )));
+        assert!(widgets.iter().any(|w| w.label == "恢复默认"));
+        assert!(widgets.iter().any(|w| w.label == "禁用"));
+        assert!(widgets
+            .iter()
+            .any(|w| w.label.contains("复制文本热键已被其他软件占用")));
+        let expected = format_shortcut("Alt+A");
+        assert!(widgets.iter().any(|w| w.label == expected));
+
+        ui.shortcut_recording = Some("copy".into());
+        let widgets = build_widgets(&ui);
+        assert!(widgets.iter().any(|w| w.label == "请按下快捷键…"));
+        assert!(widgets.iter().any(|w| w.label.contains("需要配合 Ctrl / Alt / Shift")));
+        ui.shortcut_capture_error = Some("必须配合 Ctrl / Alt / Shift 使用".into());
+        let widgets = build_widgets(&ui);
+        assert!(widgets.iter().any(|w| w.label.contains("必须配合 Ctrl / Alt / Shift 使用")));
+    }
+
 }

@@ -25,12 +25,11 @@ static ACKS: Lazy<Mutex<HashMap<u64, Sender<()>>>> = Lazy::new(|| Mutex::new(Has
 static NEXT_GEN: AtomicU64 = AtomicU64::new(1);
 static NEXT_HIDE_SEQ: AtomicU64 = AtomicU64::new(1);
 
-/// 长截图辅助窗默认走 GPUI（macOS 先启用；其他平台保留 WebView 路径）。
+/// 长截图辅助窗全平台默认走 GPUI；MOMENTOCR_OVERLAY=webview 可临时回退 WebView。
 pub fn enabled() -> bool {
-    cfg!(target_os = "macos")
-        && std::env::var("MOMENTOCR_OVERLAY")
-            .map(|v| v != "webview")
-            .unwrap_or(true)
+    std::env::var("MOMENTOCR_OVERLAY")
+        .map(|v| v != "webview")
+        .unwrap_or(true)
         && crate::gpui_overlay::renderer_binary().is_ok()
 }
 

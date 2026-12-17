@@ -4473,6 +4473,7 @@ name = "moment-renderer"
 version = "0.4.1"
 dependencies = [
  "anyhow",
+ "cosmic-text",
  "gpui",
  "gpui_platform",
  "image 0.25.10",
@@ -4486,6 +4487,7 @@ dependencies = [
  "smallvec",
  "smol",
  "unicode-segmentation",
+ "x11rb",
 ]
 
 [[package]]

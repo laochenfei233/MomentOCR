@@ -9,6 +9,7 @@ use gpui::{
     UTF16Selection, Window, WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions,
 };
 use gpui_platform::application;
+use crate::native_window;
 use crate::toolbar::{HistoryOp, TextBoxDrag};
 use overlay_proto::{read_msg, write_msg, MainToPin, PinToMain};
 use std::cell::RefCell;
@@ -124,8 +125,7 @@ struct PinState {
     last_click_ms: u64,
     writer: Mutex<BufWriter<std::io::Stdout>>,
     pin_view: Option<gpui::Entity<PinView>>,
-    #[cfg(target_os = "macos")]
-    ns_window: Option<*mut objc2::runtime::AnyObject>,
+    native_window: Option<native_window::NativeWindow>,
 }
 
 impl PinState {
@@ -478,93 +478,18 @@ impl PinState {
     }
 }
 
-#[cfg(target_os = "macos")]
-fn macos_ns_window(window: &Window) -> Option<*mut objc2::runtime::AnyObject> {
-    use objc2::msg_send;
-    use objc2::runtime::{AnyObject, Bool};
-    use raw_window_handle::RawWindowHandle;
-    let handle = raw_window_handle::HasWindowHandle::window_handle(window).ok()?;
-    let RawWindowHandle::AppKit(appkit) = handle.as_raw() else {
-        return None;
+fn configure_pin_window(window: &mut Window, state: &mut PinState) {
+    let Some(ptr) = native_window::from_window(window) else {
+        return;
     };
-    let ns_view = appkit.ns_view.as_ptr() as *mut AnyObject;
-    // SAFETY: ns_view 由 GPUI 窗口持有，window 存活期间有效
-    unsafe {
-        let ns_window: *mut AnyObject = msg_send![ns_view, window];
-        if ns_window.is_null() {
-            let _ = Bool::NO;
-            None
-        } else {
-            Some(ns_window)
-        }
-    }
-}
-
-#[cfg(target_os = "macos")]
-fn set_window_level(ptr: *mut objc2::runtime::AnyObject, topmost: bool) {
-    use objc2::msg_send;
-    // SAFETY: ptr 来自存活窗口
-    unsafe {
-        let _: () = msg_send![ptr, setLevel: if topmost { 3i64 } else { 0i64 }];
-    }
-}
-
-#[cfg(target_os = "macos")]
-fn set_window_ignores_mouse(ptr: *mut objc2::runtime::AnyObject, ignore: bool) {
-    use objc2::msg_send;
-    use objc2::runtime::Bool;
-    // SAFETY: ptr 来自存活窗口
-    unsafe {
-        let _: () = msg_send![ptr, setIgnoresMouseEvents: Bool::new(ignore)];
-    }
-}
-
-#[cfg(target_os = "macos")]
-fn set_window_alpha(ptr: *mut objc2::runtime::AnyObject, opacity: f64) {
-    use objc2::msg_send;
-    // SAFETY: ptr 来自存活窗口
-    unsafe {
-        let _: () = msg_send![ptr, setAlphaValue: opacity];
-    }
-}
-
-#[cfg(target_os = "macos")]
-fn set_window_visible(ptr: *mut objc2::runtime::AnyObject, visible: bool, topmost: bool) {
-    use objc2::msg_send;
-    use objc2::runtime::{AnyObject, Bool};
-    // SAFETY: ptr 来自存活窗口
-    unsafe {
-        if visible {
-            let _: () = msg_send![ptr, setLevel: if topmost { 3i64 } else { 0i64 }];
-            let _: () = msg_send![ptr, orderFront: std::ptr::null_mut::<AnyObject>()];
-        } else {
-            let _: () = msg_send![ptr, orderOut: std::ptr::null_mut::<AnyObject>()];
-        }
-        let _ = Bool::NO;
-    }
-}
-
-#[cfg(not(target_os = "macos"))]
-fn set_window_level(_ptr: usize, _topmost: bool) {}
-#[cfg(not(target_os = "macos"))]
-fn set_window_ignores_mouse(_ptr: usize, _ignore: bool) {}
-#[cfg(not(target_os = "macos"))]
-fn set_window_alpha(_ptr: usize, _opacity: f64) {}
-#[cfg(not(target_os = "macos"))]
-fn set_window_visible(_ptr: usize, _visible: bool, _topmost: bool) {}
-
-fn configure_macos_pin(window: &mut Window, state: &mut PinState) {
+    state.native_window = Some(ptr);
     #[cfg(target_os = "macos")]
     {
         use objc2::msg_send;
         use objc2::runtime::{AnyObject, Bool};
-        let Some(ptr) = macos_ns_window(window) else {
-            return;
-        };
-        state.ns_window = Some(ptr);
         // SAFETY: 只配置当前窗口属性
         unsafe {
-            let _: () = msg_send![ptr, setStyleMask: 8usize]; // borderless + resizable
+            let _: () = msg_send![ptr, setStyleMask: 8usize];
             let _: () = msg_send![ptr, setLevel: if state.topmost { 3i64 } else { 0i64 }];
             let _: () = msg_send![ptr, setCollectionBehavior: (1usize | (1usize << 8))];
             let _: () = msg_send![ptr, setHidesOnDeactivate: Bool::NO];
@@ -574,11 +499,10 @@ fn configure_macos_pin(window: &mut Window, state: &mut PinState) {
             let _: () =
                 msg_send![ptr, makeKeyAndOrderFront: std::ptr::null_mut::<AnyObject>()];
         }
-        let _ = state;
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = (window, state);
+        native_window::configure_pin(ptr, state.topmost);
     }
 }
 
@@ -879,17 +803,15 @@ fn execute_pin_btn(
             PinBtn::MenuTopmost => {
                 st.menu = None;
                 st.topmost = !st.topmost;
-                #[cfg(target_os = "macos")]
-                if let Some(ptr) = st.ns_window {
-                    set_window_level(ptr, st.topmost);
+                if let Some(ptr) = st.native_window {
+                    native_window::set_topmost(ptr, st.topmost);
                 }
             }
             PinBtn::MenuOpacity(i) => {
                 st.menu = None;
                 st.opacity = [1.0f32, 0.8, 0.6, 0.4][i];
-                #[cfg(target_os = "macos")]
-                if let Some(ptr) = st.ns_window {
-                    set_window_alpha(ptr, st.opacity as f64);
+                if let Some(ptr) = st.native_window {
+                    native_window::set_alpha(ptr, st.opacity as f64);
                 }
             }
             PinBtn::MenuAnnotate => {
@@ -906,9 +828,8 @@ fn execute_pin_btn(
             PinBtn::MenuThrough => {
                 st.menu = None;
                 st.through = true;
-                #[cfg(target_os = "macos")]
-                if let Some(ptr) = st.ns_window {
-                    set_window_ignores_mouse(ptr, true);
+                if let Some(ptr) = st.native_window {
+                    native_window::set_ignores_mouse(ptr, true);
                 }
                 st.notify_toast("已开启鼠标穿透 · Alt+P 恢复");
             }
@@ -1474,10 +1395,11 @@ fn pin_resize_centered(
     new_h: f32,
     cx: &mut App,
 ) {
+    let mut forced_pos: Option<(i32, i32)> = None;
     #[cfg(target_os = "macos")]
     {
         // GPUI 的 Window::resize 是异步投递的，这里同步设置 frame 才能读到新尺寸并保持中心
-        let ptr = shared.borrow().ns_window;
+        let ptr = shared.borrow().native_window;
         if let Some(ptr) = ptr {
             let (ox, oy, ow, oh) = macos_frame(ptr);
             let center_x = ox + ow / 2.0;
@@ -1486,16 +1408,48 @@ fn pin_resize_centered(
             let nh = new_h as f64;
             macos_set_frame(ptr, center_x - nw / 2.0, center_y - nh / 2.0, nw, nh);
         }
+        window.resize(size(px(new_w), px(new_h)));
     }
-    window.resize(size(px(new_w), px(new_h)));
     #[cfg(not(target_os = "macos"))]
-    let _ = (new_w, new_h);
+    {
+        let (ptr, old_x, old_y, old_w, old_h) = {
+            let st = shared.borrow();
+            let (win_w, win_h) = win_size(window);
+            let sc = st.scale.max(0.01) as f64;
+            (
+                st.native_window,
+                st.x as f64,
+                st.y as f64,
+                win_w as f64 * sc,
+                win_h as f64 * sc,
+            )
+        };
+        let sc = shared.borrow().scale.max(0.01) as f64;
+        let nw_px = (new_w as f64 * sc).round().max(40.0) as u32;
+        let nh_px = (new_h as f64 * sc).round().max(40.0) as u32;
+        let center_x = old_x + old_w / 2.0;
+        let center_y = old_y + old_h / 2.0;
+        let nx = (center_x - nw_px as f64 / 2.0).round() as i32;
+        let ny = (center_y - nh_px as f64 / 2.0).round() as i32;
+        if let Some(ptr) = ptr {
+            native_window::set_frame(ptr, nx, ny, nw_px, nh_px);
+            forced_pos = Some((nx, ny));
+        } else {
+            window.resize(size(px(new_w), px(new_h)));
+        }
+    }
     let mut outbound = None;
     {
         let mut st = shared.borrow_mut();
-        let bounds = window.bounds();
-        let x = (bounds.origin.x.as_f32() * st.scale).round() as i32;
-        let y = (bounds.origin.y.as_f32() * st.scale).round() as i32;
+        let (x, y) = if let Some((nx, ny)) = forced_pos {
+            (nx, ny)
+        } else {
+            let bounds = window.bounds();
+            (
+                (bounds.origin.x.as_f32() * st.scale).round() as i32,
+                (bounds.origin.y.as_f32() * st.scale).round() as i32,
+            )
+        };
         if x != st.x || y != st.y {
             st.x = x;
             st.y = y;
@@ -1534,9 +1488,8 @@ fn handle_pin_scroll(
             let next = ((st.opacity + step).clamp(0.1, 1.0) * 100.0).round() / 100.0;
             if (next - st.opacity).abs() > 0.001 {
                 st.opacity = next;
-                #[cfg(target_os = "macos")]
-                if let Some(ptr) = st.ns_window {
-                    set_window_alpha(ptr, st.opacity as f64);
+                if let Some(ptr) = st.native_window {
+                    native_window::set_alpha(ptr, st.opacity as f64);
                 }
                 opacity_changed = true;
             }
@@ -2346,8 +2299,7 @@ pub fn run(args: Vec<String>) {
         last_click_ms: 0,
         writer: Mutex::new(BufWriter::new(std::io::stdout())),
         pin_view: None,
-        #[cfg(target_os = "macos")]
-        ns_window: None,
+        native_window: None,
     }));
 
     let (tx, rx) = smol::channel::unbounded::<Incoming>();
@@ -2399,7 +2351,7 @@ pub fn run(args: Vec<String>) {
             let opened = cx
                 .open_window(options, move |window, cx| {
                     let st_for_cfg = state_window.clone();
-                    configure_macos_pin(window, &mut st_for_cfg.borrow_mut());
+                    configure_pin_window(window, &mut st_for_cfg.borrow_mut());
                     let view = cx.new(|cx| PinView::new(state_window.clone(), cx));
                     state_window.borrow_mut().pin_view = Some(view.clone());
                     let fh = view.read(cx).focus.clone();
@@ -2418,18 +2370,16 @@ pub fn run(args: Vec<String>) {
                         MainToPin::SetVisible { visible } => {
                             let mut s = st.borrow_mut();
                             s.hidden = !visible;
-                            #[cfg(target_os = "macos")]
-                            if let Some(ptr) = s.ns_window {
-                                set_window_visible(ptr, visible, s.topmost);
+                            if let Some(ptr) = s.native_window {
+                                native_window::set_visible(ptr, visible, s.topmost);
                             }
                             let _ = cx;
                         }
                         MainToPin::ReleaseThrough => {
                             let mut s = st.borrow_mut();
                             s.through = false;
-                            #[cfg(target_os = "macos")]
-                            if let Some(ptr) = s.ns_window {
-                                set_window_ignores_mouse(ptr, false);
+                            if let Some(ptr) = s.native_window {
+                                native_window::set_ignores_mouse(ptr, false);
                             }
                             s.notify_toast("已恢复鼠标操作");
                             if let Some(view) = s.pin_view.clone() {
@@ -2516,8 +2466,7 @@ mod tests {
             last_click_ms: 0,
             writer: Mutex::new(BufWriter::new(std::io::stdout())),
             pin_view: None,
-            #[cfg(target_os = "macos")]
-            ns_window: None,
+            native_window: None,
         };
         let boxes = toolbar_layout(&st, 800.0, 600.0);
         let tools: Vec<_> = boxes

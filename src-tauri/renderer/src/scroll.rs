@@ -4,6 +4,7 @@ use gpui::{
     RenderImage, Window, WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions,
 };
 use gpui_platform::application;
+use crate::native_window;
 use overlay_proto::{read_msg, write_msg, MainToScroll, ScrollToMain};
 use std::cell::RefCell;
 use std::io::{BufReader, BufWriter};
@@ -39,10 +40,8 @@ struct ScrollUi {
     writer: Mutex<BufWriter<std::io::Stdout>>,
     hud_view: Option<Entity<HudView>>,
     frame_view: Option<Entity<FrameView>>,
-    #[cfg(target_os = "macos")]
-    frame_ptr: Option<*mut objc2::runtime::AnyObject>,
-    #[cfg(target_os = "macos")]
-    hud_ptr: Option<*mut objc2::runtime::AnyObject>,
+    frame_ptr: Option<native_window::NativeWindow>,
+    hud_ptr: Option<native_window::NativeWindow>,
     last_bounds: Option<(i32, i32, u32, u32)>,
     scale: f32,
 }
@@ -70,75 +69,6 @@ fn mode_color(mode: &str) -> [u8; 3] {
         "auto" => [0x34, 0xC7, 0x59],
         "bottom" | "max_height" => [0xFF, 0x95, 0x00],
         _ => [0x00, 0x7A, 0xFF],
-    }
-}
-
-#[cfg(target_os = "macos")]
-fn macos_ns_window(window: &Window) -> Option<*mut objc2::runtime::AnyObject> {
-    use objc2::msg_send;
-    use objc2::runtime::AnyObject;
-    use raw_window_handle::RawWindowHandle;
-    let handle = raw_window_handle::HasWindowHandle::window_handle(window).ok()?;
-    let RawWindowHandle::AppKit(appkit) = handle.as_raw() else {
-        return None;
-    };
-    let ns_view = appkit.ns_view.as_ptr() as *mut AnyObject;
-    // SAFETY: ns_view 由 GPUI 窗口持有，window 存活期间有效
-    unsafe {
-        let ns_window: *mut AnyObject = msg_send![ns_view, window];
-        if ns_window.is_null() {
-            None
-        } else {
-            Some(ns_window)
-        }
-    }
-}
-
-#[cfg(target_os = "macos")]
-fn configure_ns_frame(ptr: *mut objc2::runtime::AnyObject) {
-    use objc2::msg_send;
-    use objc2::runtime::{AnyObject, Bool};
-    // SAFETY: ptr 来自存活窗口
-    unsafe {
-        let _: () = msg_send![ptr, setStyleMask: 0usize];
-        let _: () = msg_send![ptr, setLevel: 25i64];
-        let _: () = msg_send![ptr, setCollectionBehavior: (1usize | (1usize << 8))];
-        let _: () = msg_send![ptr, setHidesOnDeactivate: Bool::NO];
-        let _: () = msg_send![ptr, setOpaque: Bool::NO];
-        let _: () = msg_send![ptr, setHasShadow: Bool::NO];
-        let _: () = msg_send![ptr, setIgnoresMouseEvents: Bool::YES];
-        let _: () = msg_send![ptr, orderFront: std::ptr::null_mut::<AnyObject>()];
-    }
-}
-
-#[cfg(target_os = "macos")]
-fn configure_ns_hud(ptr: *mut objc2::runtime::AnyObject) {
-    use objc2::msg_send;
-    use objc2::runtime::{AnyObject, Bool};
-    // SAFETY: ptr 来自存活窗口
-    unsafe {
-        let _: () = msg_send![ptr, setStyleMask: 0usize];
-        let _: () = msg_send![ptr, setLevel: 25i64];
-        let _: () = msg_send![ptr, setCollectionBehavior: (1usize | (1usize << 8))];
-        let _: () = msg_send![ptr, setHidesOnDeactivate: Bool::NO];
-        let _: () = msg_send![ptr, setOpaque: Bool::NO];
-        let _: () = msg_send![ptr, setHasShadow: Bool::YES];
-        let _: () = msg_send![ptr, makeKeyAndOrderFront: std::ptr::null_mut::<AnyObject>()];
-    }
-}
-
-#[cfg(target_os = "macos")]
-fn order_window(ptr: *mut objc2::runtime::AnyObject, visible: bool) {
-    use objc2::msg_send;
-    use objc2::runtime::AnyObject;
-    // SAFETY: ptr 来自存活窗口
-    unsafe {
-        if visible {
-            // 避让抓帧后会 orderOut，重新显示时需恢复键盘焦点以便 Enter/Esc 继续生效
-            let _: () = msg_send![ptr, makeKeyAndOrderFront: std::ptr::null_mut::<AnyObject>()];
-        } else {
-            let _: () = msg_send![ptr, orderOut: std::ptr::null_mut::<AnyObject>()];
-        }
     }
 }
 
@@ -539,9 +469,7 @@ pub fn run(args: Vec<String>) {
         writer: Mutex::new(BufWriter::new(std::io::stdout())),
         hud_view: None,
         frame_view: None,
-        #[cfg(target_os = "macos")]
         frame_ptr: None,
-        #[cfg(target_os = "macos")]
         hud_ptr: None,
         last_bounds: None,
         scale,
@@ -569,6 +497,10 @@ pub fn run(args: Vec<String>) {
     application().run(move |cx: &mut App| {
         let state_main = state.clone();
         cx.spawn(async move |cx| {
+            #[cfg(target_os = "macos")]
+            let frame_kind = WindowKind::Normal;
+            #[cfg(not(target_os = "macos"))]
+            let frame_kind = WindowKind::PopUp;
             let frame_opts = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(Bounds {
                     origin: point(px(logical(fx)), px(logical(fy))),
@@ -577,7 +509,7 @@ pub fn run(args: Vec<String>) {
                 titlebar: None,
                 focus: false,
                 show: true,
-                kind: WindowKind::Normal,
+                kind: frame_kind,
                 is_movable: false,
                 app_owns_titlebar_drag: true,
                 is_resizable: false,
@@ -592,12 +524,9 @@ pub fn run(args: Vec<String>) {
                         shared: frame_shared.clone(),
                     });
                     frame_shared.borrow_mut().frame_view = Some(view.clone());
-                    #[cfg(target_os = "macos")]
-                    {
-                        if let Some(ptr) = macos_ns_window(window) {
-                            frame_shared.borrow_mut().frame_ptr = Some(ptr);
-                            configure_ns_frame(ptr);
-                        }
+                    if let Some(ptr) = native_window::from_window(window) {
+                        frame_shared.borrow_mut().frame_ptr = Some(ptr);
+                        native_window::configure_overlay_frame(ptr);
                     }
                     let _ = window;
                     view
@@ -630,12 +559,9 @@ pub fn run(args: Vec<String>) {
                     hud_shared.borrow_mut().hud_view = Some(view.clone());
                     let fh = view.read(cx).focus.clone();
                     window.focus(&fh, cx);
-                    #[cfg(target_os = "macos")]
-                    {
-                        if let Some(ptr) = macos_ns_window(window) {
-                            hud_shared.borrow_mut().hud_ptr = Some(ptr);
-                            configure_ns_hud(ptr);
-                        }
+                    if let Some(ptr) = native_window::from_window(window) {
+                        hud_shared.borrow_mut().hud_ptr = Some(ptr);
+                        native_window::configure_overlay_hud(ptr);
                     }
                     view
                 })
@@ -736,9 +662,8 @@ pub fn run(args: Vec<String>) {
                         MainToScroll::HideHud { seq } => {
                             let mut s = st.borrow_mut();
                             if !s.hidden {
-                                #[cfg(target_os = "macos")]
                                 if let Some(ptr) = s.hud_ptr {
-                                    order_window(ptr, false);
+                                    native_window::set_overlay_visible(ptr, false);
                                 }
                                 s.hidden = true;
                             }
@@ -747,9 +672,8 @@ pub fn run(args: Vec<String>) {
                         MainToScroll::ShowHud => {
                             let mut s = st.borrow_mut();
                             if s.hidden {
-                                #[cfg(target_os = "macos")]
                                 if let Some(ptr) = s.hud_ptr {
-                                    order_window(ptr, true);
+                                    native_window::set_overlay_visible(ptr, true);
                                 }
                                 s.hidden = false;
                             }

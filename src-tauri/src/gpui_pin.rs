@@ -14,11 +14,9 @@ struct PinProc {
 
 static PINS: Lazy<Mutex<HashMap<String, PinProc>>> = Lazy::new(|| Mutex::new(HashMap::new()));
 
-/// 贴图窗口走 GPUI 渲染器（独立进程，关闭即退出）；MOMENTOCR_OVERLAY=webview 回退旧 WebView。
+/// 贴图窗口全平台走 GPUI 渲染器（独立进程，关闭即退出）；MOMENTOCR_OVERLAY=webview 临时回退旧 WebView。
 pub fn enabled() -> bool {
-    // 贴图窗口 GPUI 版先在 macOS 启用；Windows/Linux 真机验收前保留旧 WebView 贴图
-    cfg!(target_os = "macos")
-        && std::env::var("MOMENTOCR_OVERLAY")
+    std::env::var("MOMENTOCR_OVERLAY")
         .map(|v| v != "webview")
         .unwrap_or(true)
         && crate::gpui_overlay::renderer_binary().is_ok()

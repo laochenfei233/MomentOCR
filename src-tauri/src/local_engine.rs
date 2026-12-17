@@ -349,6 +349,7 @@ pub(crate) fn dir_size(dir: &Path) -> u64 {
 }
 
 fn emit(app: &AppHandle, stage: &str, percent: u8, detail: &str) {
+    crate::gpui_main::component_progress(stage, percent, detail);
     let _ = app.emit(
         PROGRESS_EVENT,
         Progress {

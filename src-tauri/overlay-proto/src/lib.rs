@@ -380,6 +380,30 @@ pub struct LongResultInfo {
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(rename_all = "camelCase")]
+pub struct ComponentStatusInfo {
+    pub installed: bool,
+    pub version: String,
+    pub quant: String,
+    pub disk_bytes: u64,
+    pub download_mb: u64,
+    pub disk_mb: u64,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ComponentsStatus {
+    pub runtime_installed: bool,
+    pub runtime_bundled: bool,
+    pub runtime_download_mb: u64,
+    pub ocr: ComponentStatusInfo,
+    pub indra: ComponentStatusInfo,
+    pub translate: ComponentStatusInfo,
+    pub translate_runtime_bundled: bool,
+    pub runtime_bytes: u64,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
 pub struct Feedback {
     pub ok: bool,
     pub message: String,
@@ -423,6 +447,25 @@ pub enum MainToApp {
     SetSharing { readonly: bool },
     RestoreWindow,
     Shutdown,
+    Components {
+        status: Option<ComponentsStatus>,
+        error: Option<String>,
+    },
+    ComponentProgress {
+        stage: String,
+        percent: u8,
+        detail: String,
+    },
+    ComponentDone {
+        component: String,
+        ok: bool,
+        message: String,
+    },
+    Models {
+        plugin_id: String,
+        models: Option<Vec<String>>,
+        error: Option<String>,
+    },
 }
 
 #[derive(Serialize, Deserialize, Debug, PartialEq)]
@@ -433,6 +476,7 @@ pub enum AppToMain {
     SaveSettings { settings: MainSettings },
     RecognizeFile { index: usize },
     PickFiles,
+    AddFiles { paths: Vec<String> },
     ClearFiles,
     RemoveFile { index: usize },
     ClearCache,
@@ -449,6 +493,10 @@ pub enum AppToMain {
     Quit,
     OpenPermissionSettings { kind: String },
     DismissPermission,
+    RefreshComponents,
+    InstallComponent { component: String, quant: Option<String> },
+    RemoveComponent { component: String },
+    ListModels { plugin_id: String, base_url: String, api_key: String, provider: String },
 }
 
 pub fn write_msg<T: Serialize>(out: &mut impl Write, msg: &T) -> io::Result<()> {
@@ -592,4 +640,91 @@ mod tests {
         assert_eq!(owner.bytes(), data.as_slice());
         assert!(FrameShm::open(&id, data.len() + 1).is_err());
     }
+    #[test]
+    fn component_messages_roundtrip() {
+        let status = ComponentsStatus {
+            runtime_installed: true,
+            runtime_bundled: true,
+            runtime_download_mb: 67,
+            ocr: ComponentStatusInfo {
+                installed: true,
+                version: "rapidocr 2.0".into(),
+                quant: String::new(),
+                disk_bytes: 1024,
+                download_mb: 112,
+                disk_mb: 271,
+            },
+            indra: ComponentStatusInfo {
+                installed: false,
+                version: String::new(),
+                quant: String::new(),
+                disk_bytes: 0,
+                download_mb: 170,
+                disk_mb: 400,
+            },
+            translate: ComponentStatusInfo {
+                installed: false,
+                version: String::new(),
+                quant: String::new(),
+                disk_bytes: 0,
+                download_mb: 789,
+                disk_mb: 789,
+            },
+            translate_runtime_bundled: true,
+            runtime_bytes: 2048,
+        };
+        for msg in [
+            MainToApp::Components {
+                status: Some(status),
+                error: None,
+            },
+            MainToApp::ComponentProgress {
+                stage: "packages".into(),
+                percent: 42,
+                detail: "正在安装".into(),
+            },
+            MainToApp::ComponentDone {
+                component: "ocr".into(),
+                ok: true,
+                message: "已安装".into(),
+            },
+            MainToApp::Models {
+                plugin_id: "openai-vision".into(),
+                models: Some(vec!["gpt-4o".into()]),
+                error: None,
+            },
+        ] {
+            let mut buf = Vec::new();
+            write_msg(&mut buf, &msg).unwrap();
+            let mut reader = buf.as_slice();
+            let parsed: MainToApp = read_msg(&mut reader).unwrap().unwrap();
+            assert_eq!(parsed, msg);
+        }
+        for msg in [
+            AppToMain::RefreshComponents,
+            AppToMain::InstallComponent {
+                component: "translate".into(),
+                quant: Some("standard".into()),
+            },
+            AppToMain::RemoveComponent {
+                component: "indra".into(),
+            },
+            AppToMain::ListModels {
+                plugin_id: "openai-vision".into(),
+                base_url: "https://api.openai.com/v1".into(),
+                api_key: String::new(),
+                provider: "openai".into(),
+            },
+            AppToMain::AddFiles {
+                paths: vec!["/tmp/a.png".into()],
+            },
+        ] {
+            let mut buf = Vec::new();
+            write_msg(&mut buf, &msg).unwrap();
+            let mut reader = buf.as_slice();
+            let parsed: AppToMain = read_msg(&mut reader).unwrap().unwrap();
+            assert_eq!(parsed, msg);
+        }
+    }
+
 }

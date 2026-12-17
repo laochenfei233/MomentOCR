@@ -184,6 +184,23 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
     Ok(())
 }
 
+pub(crate) const IMAGE_EXTENSIONS: [&str; 6] = ["png", "jpg", "jpeg", "gif", "webp", "bmp"];
+
+pub(crate) fn filter_image_paths<I: IntoIterator<Item = String>>(paths: I) -> Vec<String> {
+    paths
+        .into_iter()
+        .filter(|p| {
+            let path = std::path::Path::new(p);
+            path.is_file()
+                && path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| IMAGE_EXTENSIONS.contains(&e.to_ascii_lowercase().as_str()))
+                    .unwrap_or(false)
+        })
+        .collect()
+}
+
 #[tauri::command]
 fn select_image_files(app: tauri::AppHandle) -> Result<Vec<String>, String> {
     let paths = rfd::FileDialog::new()
@@ -320,9 +337,8 @@ fn get_local_components_status(app: tauri::AppHandle) -> local_engine::Status {
 /// 组件安装/移除会写共享运行时；同一时间只允许一个，避免同时解压或改 pth
 static COMPONENT_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-#[tauri::command]
-async fn install_local_component(
-    app: tauri::AppHandle,
+pub(crate) async fn install_local_component_impl(
+    app: &tauri::AppHandle,
     component: String,
     quant: Option<String>,
 ) -> Result<String, String> {
@@ -331,28 +347,30 @@ async fn install_local_component(
     };
     // 本地翻译不走 Python 运行时，装配线完全独立
     if component == "translate" {
-        return translate_engine::install(&app, quant.as_deref())
+        return translate_engine::install(app, quant.as_deref())
             .await
             .map_err(|e| e.to_string());
     }
     let component = local_engine::Component::parse(&component).map_err(|e| e.to_string())?;
     let scripts_dir = overlay::scripts_dir().ok_or("找不到随应用分发的脚本")?;
-    local_engine::install(&app, component, &scripts_dir)
+    local_engine::install(app, component, &scripts_dir)
         .await
         .map_err(|e| e.to_string())
 }
 
-#[tauri::command]
-fn remove_local_component(app: tauri::AppHandle, component: String) -> Result<String, String> {
+pub(crate) fn remove_local_component_impl(
+    app: &tauri::AppHandle,
+    component: String,
+) -> Result<String, String> {
     let Ok(_guard) = COMPONENT_LOCK.try_lock() else {
         return Err("另一个组件正在安装或移除，请稍后再试".to_string());
     };
     if component == "translate" {
-        return translate_engine::remove(&app).map_err(|e| e.to_string());
+        return translate_engine::remove(app).map_err(|e| e.to_string());
     }
     let component = local_engine::Component::parse(&component).map_err(|e| e.to_string())?;
     let (freed, runtime_removed) =
-        local_engine::remove_component(&app, component).map_err(|e| e.to_string())?;
+        local_engine::remove_component(app, component).map_err(|e| e.to_string())?;
     Ok(if runtime_removed {
         format!(
             "已移除{}，并清理了不再需要的运行时，共释放 {:.0} MB",
@@ -366,6 +384,20 @@ fn remove_local_component(app: tauri::AppHandle, component: String) -> Result<St
             freed as f64 / 1_048_576.0
         )
     })
+}
+
+#[tauri::command]
+async fn install_local_component(
+    app: tauri::AppHandle,
+    component: String,
+    quant: Option<String>,
+) -> Result<String, String> {
+    install_local_component_impl(&app, component, quant).await
+}
+
+#[tauri::command]
+fn remove_local_component(app: tauri::AppHandle, component: String) -> Result<String, String> {
+    remove_local_component_impl(&app, component)
 }
 
 #[tauri::command]
@@ -1272,20 +1304,27 @@ fn start_overlay_session_inner(app: &tauri::AppHandle, mode: SnipasteMode) -> Re
     // 一至数帧才把窗口从桌面合成里摘掉，紧跟的抓屏拍到半截/淡出中的主窗口。
     // 因此先 cloak（下一帧合成即不含主窗口，无过渡动画），再 hide 保持状态一致，
     // 最后 DwmFlush 等合成落地才抓屏。
-    #[cfg(windows)]
-    set_main_window_cloaked(app, true);
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    if let Err(e) = hide_main_window_for_capture(app) {
-        teardown_session(app);
-        return Err(e);
-    }
-    if let Some(main_window) = app.get_webview_window("main") {
-        main_window.hide().map_err(|e: tauri::Error| e.to_string())?;
-    }
-    #[cfg(windows)]
-    unsafe {
-        let _ = windows::Win32::Graphics::Dwm::DwmFlush();
-        let _ = windows::Win32::Graphics::Dwm::DwmFlush();
+    if gpui_main::active() {
+        if let Err(e) = gpui_main::hide_for_capture(app) {
+            teardown_session(app);
+            return Err(e);
+        }
+    } else {
+        #[cfg(windows)]
+        set_main_window_cloaked(app, true);
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        if let Err(e) = hide_main_window_for_capture(app) {
+            teardown_session(app);
+            return Err(e);
+        }
+        if let Some(main_window) = app.get_webview_window("main") {
+            main_window.hide().map_err(|e: tauri::Error| e.to_string())?;
+        }
+        #[cfg(windows)]
+        unsafe {
+            let _ = windows::Win32::Graphics::Dwm::DwmFlush();
+            let _ = windows::Win32::Graphics::Dwm::DwmFlush();
+        }
     }
 
     let use_gpui = gpui_overlay::enabled_for(mode);
@@ -2304,5 +2343,42 @@ mod tests {
         assert!(is_newer(Some(started), Some(started + Duration::from_secs(1))));
         assert!(!is_newer(Some(started), None));
         assert!(!is_newer(None, Some(started)));
+    }
+}
+
+
+#[cfg(test)]
+mod file_drop_filter_tests {
+    use super::filter_image_paths;
+
+    #[test]
+    fn filter_image_paths_keeps_only_existing_image_files() {
+        let dir = std::env::temp_dir().join(format!("momentocr-drop-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let png = dir.join("a.PNG");
+        let jpg = dir.join("b.jpg");
+        let txt = dir.join("c.txt");
+        let dir_img = dir.join("folder.png");
+        std::fs::write(&png, b"x").unwrap();
+        std::fs::write(&jpg, b"x").unwrap();
+        std::fs::write(&txt, b"x").unwrap();
+        std::fs::create_dir_all(&dir_img).unwrap();
+        let input = vec![
+            png.to_string_lossy().to_string(),
+            jpg.to_string_lossy().to_string(),
+            txt.to_string_lossy().to_string(),
+            dir_img.to_string_lossy().to_string(),
+            dir.join("missing.png").to_string_lossy().to_string(),
+        ];
+        let out = filter_image_paths(input);
+        assert_eq!(
+            out,
+            vec![
+                png.to_string_lossy().to_string(),
+                jpg.to_string_lossy().to_string()
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

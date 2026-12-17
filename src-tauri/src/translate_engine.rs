@@ -234,6 +234,7 @@ fn find_server(runtime: &Path) -> Option<PathBuf> {
 }
 
 fn emit(app: &AppHandle, stage: &str, percent: u8, detail: &str) {
+    crate::gpui_main::component_progress(stage, percent, detail);
     let _ = app.emit(
         crate::local_engine::PROGRESS_EVENT,
         crate::local_engine::Progress {

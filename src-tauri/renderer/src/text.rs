@@ -30,13 +30,12 @@ impl TextEngine {
         }
         #[cfg(not(target_os = "macos"))]
         {
-            let w = text
-                .chars()
-                .map(|c| if c.is_ascii() { font_size as f64 * 0.6 } else { font_size as f64 })
-                .sum::<f64>()
-                .max(1.0);
-            let _ = (bold, italic);
-            (w.ceil() + 2.0, (lines.len() as f32 * line_height).ceil() as f64 + 2.0)
+            let mut max_w = 1.0f64;
+            for line in &lines {
+                let w = platform::line_width(line, font_size, family, bold, italic);
+                max_w = max_w.max(w);
+            }
+            (max_w.ceil() + 2.0, (lines.len() as f32 * line_height).ceil() as f64 + 2.0)
         }
     }
 
@@ -72,7 +71,18 @@ impl TextEngine {
         }
         #[cfg(not(target_os = "macos"))]
         {
-            let _ = (color, opacity);
+            platform::draw_text(
+                &mut pixels,
+                w,
+                h,
+                text,
+                font_size,
+                family,
+                bold,
+                italic,
+                color,
+                opacity,
+            );
         }
         (w, h, pixels)
     }
@@ -348,6 +358,217 @@ mod mac {
             }
             CGContextRelease(ctx);
         }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+mod platform {
+    use crate::annotate::FontFamily;
+    use cosmic_text::{
+        Attrs, Buffer, Color, Family, FontSystem, Metrics, PhysicalGlyph, Shaping, Style,
+        SwashCache, SwashContent, Weight, Wrap,
+    };
+    use std::cell::RefCell;
+
+    struct Engine {
+        font_system: FontSystem,
+        cache: SwashCache,
+    }
+
+    thread_local! {
+        static ENGINE: RefCell<Option<Engine>> = const { RefCell::new(None) };
+    }
+
+    fn with_engine<R>(f: impl FnOnce(&mut Engine) -> R) -> R {
+        ENGINE.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            if slot.is_none() {
+                *slot = Some(Engine {
+                    font_system: FontSystem::new(),
+                    cache: SwashCache::new(),
+                });
+            }
+            f(slot.as_mut().unwrap())
+        })
+    }
+
+    fn line_height(font_size: f32) -> f32 {
+        (font_size * 1.25).max(font_size + 2.0)
+    }
+
+    fn attrs(family: FontFamily, bold: bool, italic: bool) -> Attrs<'static> {
+        let family = match family {
+            FontFamily::Sans => Family::SansSerif,
+            FontFamily::Serif => Family::Serif,
+            FontFamily::Mono => Family::Monospace,
+        };
+        Attrs::new()
+            .family(family)
+            .weight(if bold { Weight::BOLD } else { Weight::NORMAL })
+            .style(if italic { Style::Italic } else { Style::Normal })
+    }
+
+    pub fn line_width(
+        line: &str,
+        font_size: f32,
+        family: FontFamily,
+        bold: bool,
+        italic: bool,
+    ) -> f64 {
+        if line.is_empty() {
+            return 0.0;
+        }
+        with_engine(|eng| {
+            let metrics = Metrics::new(font_size, line_height(font_size));
+            let mut buffer = Buffer::new(&mut eng.font_system, metrics);
+            buffer.set_wrap(Wrap::None);
+            let attrs = attrs(family, bold, italic);
+            buffer.set_text(line, &attrs, Shaping::Advanced, None);
+            buffer.shape_until_scroll(&mut eng.font_system, false);
+            buffer
+                .layout_runs()
+                .map(|run| run.line_w as f64)
+                .fold(0.0f64, f64::max)
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_text(
+        pixels: &mut [u8],
+        width: u32,
+        height: u32,
+        text: &str,
+        font_size: f32,
+        family: FontFamily,
+        bold: bool,
+        italic: bool,
+        color: [u8; 3],
+        opacity: f32,
+    ) {
+        let opacity = opacity.clamp(0.0, 1.0);
+        if opacity <= 0.0 || width == 0 || height == 0 {
+            return;
+        }
+        with_engine(|eng| {
+            let metrics = Metrics::new(font_size, line_height(font_size));
+            let mut glyphs: Vec<PhysicalGlyph> = Vec::new();
+            {
+                let mut buffer = Buffer::new(&mut eng.font_system, metrics);
+                buffer.set_wrap(Wrap::None);
+                let attrs = attrs(family, bold, italic);
+                buffer.set_text(text, &attrs, Shaping::Advanced, None);
+                buffer.shape_until_scroll(&mut eng.font_system, false);
+                for run in buffer.layout_runs() {
+                    for glyph in run.glyphs {
+                        // 左上原点、1px 边距，与 macOS CoreText 路径保持一致
+                        glyphs.push(glyph.physical((1.0, run.line_y + 1.0), 1.0));
+                    }
+                }
+            }
+            let Engine {
+                font_system,
+                cache,
+            } = eng;
+            for pg in glyphs {
+                let Some(image) = cache.get_image(font_system, pg.cache_key) else {
+                    continue;
+                };
+                if image.placement.width == 0 || image.placement.height == 0 {
+                    continue;
+                }
+                let gx = pg.x + image.placement.left;
+                let gy = pg.y - image.placement.top;
+                match image.content {
+                    SwashContent::Mask => {
+                        let mut i = 0usize;
+                        for row in 0..image.placement.height as i32 {
+                            for col in 0..image.placement.width as i32 {
+                                let cov = image.data.get(i).copied().unwrap_or(0);
+                                if cov > 0 {
+                                    let a = ((cov as f32 / 255.0) * opacity * 255.0).round() as u32;
+                                    blend(
+                                        pixels,
+                                        width,
+                                        height,
+                                        gx + col,
+                                        gy + row,
+                                        color[0],
+                                        color[1],
+                                        color[2],
+                                        a,
+                                    );
+                                }
+                                i += 1;
+                            }
+                        }
+                    }
+                    SwashContent::Color | SwashContent::SubpixelMask => {
+                        let mut i = 0usize;
+                        for row in 0..image.placement.height as i32 {
+                            for col in 0..image.placement.width as i32 {
+                                if let (Some(&r), Some(&g), Some(&b), Some(&a)) = (
+                                    image.data.get(i),
+                                    image.data.get(i + 1),
+                                    image.data.get(i + 2),
+                                    image.data.get(i + 3),
+                                ) {
+                                    if a > 0 {
+                                        let a = ((a as f32 / 255.0) * opacity * 255.0).round() as u32;
+                                        blend(
+                                            pixels,
+                                            width,
+                                            height,
+                                            gx + col,
+                                            gy + row,
+                                            r,
+                                            g,
+                                            b,
+                                            a,
+                                        );
+                                    }
+                                }
+                                i += 4;
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    /// 预乘 BGRA 源覆盖合成；a 为 0..255 的覆盖率（与颜色相乘前的 alpha）
+    #[allow(clippy::too_many_arguments)]
+    fn blend(
+        pixels: &mut [u8],
+        width: u32,
+        height: u32,
+        x: i32,
+        y: i32,
+        r: u8,
+        g: u8,
+        b: u8,
+        a: u32,
+    ) {
+        if x < 0 || y < 0 || x >= width as i32 || y >= height as i32 || a == 0 {
+            return;
+        }
+        let a = a.min(255);
+        let inv = 255 - a;
+        let idx = ((y as u32 * width + x as u32) * 4) as usize;
+        if idx + 3 >= pixels.len() {
+            return;
+        }
+        let sr = (r as u32 * a) / 255;
+        let sg = (g as u32 * a) / 255;
+        let sb = (b as u32 * a) / 255;
+        let dst_b = pixels[idx] as u32;
+        let dst_g = pixels[idx + 1] as u32;
+        let dst_r = pixels[idx + 2] as u32;
+        let dst_a = pixels[idx + 3] as u32;
+        pixels[idx] = (sb + (dst_b * inv) / 255).min(255) as u8;
+        pixels[idx + 1] = (sg + (dst_g * inv) / 255).min(255) as u8;
+        pixels[idx + 2] = (sr + (dst_r * inv) / 255).min(255) as u8;
+        pixels[idx + 3] = (a + (dst_a * inv) / 255).min(255) as u8;
     }
 }
 
