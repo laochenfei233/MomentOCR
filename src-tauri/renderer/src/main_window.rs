@@ -2,6 +2,7 @@ use crate::icons;
 use crate::toolbar::{self, TextEdit};
 use gpui::{
     canvas, div, point, prelude::*, px, rgb, rgba, size, App, Bounds, ClipboardItem, Context, Corners,
+    TitlebarOptions, WindowDecorations,
     DispatchPhase, ElementInputHandler, Entity, EntityInputHandler, FocusHandle, KeyDownEvent,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Render, RenderImage, Rgba,
     ScrollDelta, ScrollEvent, UTF16Selection, Window, WindowBounds, WindowKind, WindowOptions,
@@ -1275,182 +1276,176 @@ struct MainView {
     focus: FocusHandle,
 }
 
-impl MainView {
-    fn handle_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut App) {
-        if event.button != MouseButton::Left {
+fn handle_down(
+    shared: &Rc<RefCell<UiState>>,
+    focus: &FocusHandle,
+    event: &MouseDownEvent,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    if event.button != MouseButton::Left {
+        return;
+    }
+    let pos = (event.position.x.as_f32(), event.position.y.as_f32());
+    let widgets = {
+        let ui = shared.borrow();
+        build_widgets(&ui)
+    };
+    let hit = hit_test(&widgets, pos).map(|i| widgets[i].clone());
+    let editing_same = {
+        let ui = shared.borrow();
+        match (&hit, &ui.edit) {
+            (Some(w), Some(e)) => matches!(&w.kind, WKind::TextField(f) if *f == e.field),
+            _ => false,
+        }
+    };
+    if !editing_same {
+        commit_edit(shared);
+    }
+    if let Some(w) = &hit {
+        if matches!(w.kind, WKind::Splitter { .. }) && event.button == MouseButton::Left {
+            shared.borrow_mut().dragging_split = true;
             return;
         }
-        let pos = (event.position.x.as_f32(), event.position.y.as_f32());
-        let widgets = {
-            let ui = self.shared.borrow();
-            build_widgets(&ui)
-        };
-        let hit = hit_test(&widgets, pos).map(|i| widgets[i].clone());
-        // 切换/提交当前文本编辑
-        let editing_same = {
-            let ui = self.shared.borrow();
-            match (&hit, &ui.edit) {
-                (Some(w), Some(e)) => matches!(&w.kind, WKind::TextField(f) if *f == e.field),
-                _ => false,
+    }
+    if let Some(w) = hit {
+        match w.kind {
+            WKind::Button { act, .. }
+            | WKind::IconButton { act, .. }
+            | WKind::Checkbox { act, .. }
+            | WKind::Select { act }
+            | WKind::Dropzone { act } => {
+                dispatch(shared, act, window, cx);
             }
-        };
-        if !editing_same {
-            commit_edit(&self.shared);
+            WKind::TextField(field) => {
+                let initial = {
+                    let ui = shared.borrow();
+                    match &field {
+                        Field::Shortcut(k) => ui
+                            .snapshot
+                            .as_ref()
+                            .map(|s| match *k {
+                                "screenshot" => s.settings.shortcuts.screenshot.clone(),
+                                "copy" => s.settings.shortcuts.copy.clone(),
+                                _ => s.settings.shortcuts.translate.clone(),
+                            })
+                            .unwrap_or_default(),
+                        Field::Plugin { plugin, key } => ui
+                            .snapshot
+                            .as_ref()
+                            .map(|s| plugin_field_value(s, plugin, key))
+                            .unwrap_or_default(),
+                        Field::Editor => ui.editor_text.clone(),
+                    }
+                };
+                shared.borrow_mut().edit = Some(EditState {
+                    field,
+                    text: initial,
+                    marked: None,
+                });
+                window.focus(focus, cx);
+            }
+            WKind::Scrim(act) => dispatch(shared, act, window, cx),
+            _ => {}
         }
-        // 分割条拖动优先
-        if let Some(w) = &hit {
-            if matches!(w.kind, WKind::Splitter { .. }) && event.button == MouseButton::Left {
-                self.shared.borrow_mut().dragging_split = true;
-                return;
-            }
-        }
-        if let Some(w) = hit {
-            match w.kind {
-                WKind::Button { act, .. }
-                | WKind::IconButton { act, .. }
-                | WKind::Checkbox { act, .. }
-                | WKind::Select { act }
-                | WKind::Dropzone { act } => {
-                    dispatch(&self.shared, act, window, cx);
-                }
-                WKind::TextField(field) => {
-                    let initial = {
-                        let ui = self.shared.borrow();
-                        match &field {
-                            Field::Shortcut(k) => ui
-                                .snapshot
-                                .as_ref()
-                                .map(|s| match *k {
-                                    "screenshot" => s.settings.shortcuts.screenshot.clone(),
-                                    "copy" => s.settings.shortcuts.copy.clone(),
-                                    _ => s.settings.shortcuts.translate.clone(),
-                                })
-                                .unwrap_or_default(),
-                            Field::Plugin { plugin, key } => ui
-                                .snapshot
-                                .as_ref()
-                                .map(|s| plugin_field_value(s, plugin, key))
-                                .unwrap_or_default(),
-                            Field::Editor => ui.editor_text.clone(),
-                        }
-                    };
-                    self.shared.borrow_mut().edit = Some(EditState {
-                        field,
-                        text: initial,
-                        marked: None,
-                    });
-                    window.focus(&self.focus, cx);
-                }
-                WKind::Scrim(act) => dispatch(&self.shared, act, window, cx),
-                _ => {}
-            }
-            notify(&self.shared, cx);
+        notify(shared, cx);
+        return;
+    }
+    if pos.1 < 40.0 && !shared.borrow().menu_open {
+        // 顶栏空白拖动（原生标题栏已存在，这里主要服务于内容区顶栏拖动）
+        window.start_window_move();
+    } else {
+        shared.borrow_mut().menu_open = false;
+        notify(shared, cx);
+    }
+}
+
+fn handle_move(shared: &Rc<RefCell<UiState>>, event: &MouseMoveEvent, cx: &mut App) {
+    let (dragging, area) = {
+        let ui = shared.borrow();
+        (ui.dragging_split, ui.split_area)
+    };
+    if !dragging {
+        return;
+    }
+    let Some((ax, ay, aw, ah, vertical)) = area else {
+        return;
+    };
+    let pos = (event.position.x.as_f32(), event.position.y.as_f32());
+    {
+        let mut ui = shared.borrow_mut();
+        let Some(snap) = ui.snapshot.as_mut() else {
             return;
-        }
-        // 标题栏空白拖动 / 点空白关闭菜单
-        if pos.1 < 40.0 {
-            window.start_window_move();
+        };
+        let pct = if vertical {
+            ((ax + aw - pos.0) / aw.max(1.0) * 100.0).clamp(15.0, 80.0)
         } else {
-            self.shared.borrow_mut().menu_open = false;
-            notify(&self.shared, cx);
-        }
+            ((ay + ah - pos.1) / ah.max(1.0) * 100.0).clamp(15.0, 80.0)
+        };
+        snap.settings.translate_split = ((pct as f64) * 10.0).round() / 10.0;
     }
+    notify(shared, cx);
+}
 
-    fn handle_move(&mut self, event: &MouseMoveEvent, cx: &mut App) {
-        let (dragging, area) = {
-            let ui = self.shared.borrow();
-            (ui.dragging_split, ui.split_area)
-        };
-        if !dragging {
-            return;
-        }
-        let Some((ax, ay, aw, ah, vertical)) = area else {
-            return;
-        };
-        let pos = (event.position.x.as_f32(), event.position.y.as_f32());
-        {
-            let mut ui = self.shared.borrow_mut();
-            let Some(snap) = ui.snapshot.as_mut() else {
-                return;
-            };
-            let pct = if vertical {
-                ((ax + aw - pos.0) / aw.max(1.0) * 100.0).clamp(15.0, 80.0)
-            } else {
-                ((ay + ah - pos.1) / ah.max(1.0) * 100.0).clamp(15.0, 80.0)
-            };
-            snap.settings.translate_split = ((pct as f64) * 10.0).round() / 10.0;
-        }
-        notify(&self.shared, cx);
-    }
-
-    fn handle_up(&mut self, _cx: &mut App) {
-        let was = {
-            let mut ui = self.shared.borrow_mut();
-            let was = ui.dragging_split;
-            ui.dragging_split = false;
-            if was {
-                if let Some(snap) = &ui.snapshot {
-                    ui.send(&AppToMain::SaveSettings {
-                        settings: snap.settings.clone(),
-                    });
-                }
-            }
-            was
-        };
+fn handle_up(shared: &Rc<RefCell<UiState>>, cx: &mut App) {
+    let was = {
+        let mut ui = shared.borrow_mut();
+        let was = ui.dragging_split;
+        ui.dragging_split = false;
         if was {
-            notify(&self.shared, _cx);
+            if let Some(snap) = &ui.snapshot {
+                ui.send(&AppToMain::SaveSettings {
+                    settings: snap.settings.clone(),
+                });
+            }
         }
+        was
+    };
+    if was {
+        notify(shared, cx);
     }
+}
 
-    fn handle_key(&mut self, event: &KeyDownEvent, cx: &mut App) {
-        let key = event.keystroke.key.to_ascii_lowercase();
-        let marked = self
-            .shared
-            .borrow()
-            .edit
-            .as_ref()
-            .map(|e| e.marked.is_some())
-            .unwrap_or(false);
-        let is_editor = self
-            .shared
-            .borrow()
-            .edit
-            .as_ref()
-            .map(|e| e.field == Field::Editor)
-            .unwrap_or(false);
-        let has_edit = self.shared.borrow().edit.is_some();
-        if has_edit {
-            if marked {
-                return;
-            }
-            match key.as_str() {
-                "escape" | "esc" => commit_edit(&self.shared),
-                "enter" => {
-                    if is_editor {
-                        if let Some(edit) = self.shared.borrow_mut().edit.as_mut() {
-                            edit.text.push('\n');
-                        }
-                    } else {
-                        commit_edit(&self.shared);
-                    }
-                }
-                "backspace" | "delete" => {
-                    if let Some(edit) = self.shared.borrow_mut().edit.as_mut() {
-                        edit.text.pop();
-                    }
-                }
-                _ => {}
-            }
-            notify(&self.shared, cx);
+fn handle_key(shared: &Rc<RefCell<UiState>>, event: &KeyDownEvent, cx: &mut App) {
+    let key = event.keystroke.key.to_ascii_lowercase();
+    let (marked, is_editor, has_edit) = {
+        let ui = shared.borrow();
+        let marked = ui.edit.as_ref().map(|e| e.marked.is_some()).unwrap_or(false);
+        let is_editor = ui.edit.as_ref().map(|e| e.field == Field::Editor).unwrap_or(false);
+        (marked, is_editor, ui.edit.is_some())
+    };
+    if has_edit {
+        if marked {
             return;
         }
-        if key == "escape" || key == "esc" {
-            let mut ui = self.shared.borrow_mut();
+        match key.as_str() {
+            "escape" | "esc" => commit_edit(shared),
+            "enter" => {
+                if is_editor {
+                    if let Some(edit) = shared.borrow_mut().edit.as_mut() {
+                        edit.text.push('\n');
+                    }
+                } else {
+                    commit_edit(shared);
+                }
+            }
+            "backspace" | "delete" => {
+                if let Some(edit) = shared.borrow_mut().edit.as_mut() {
+                    edit.text.pop();
+                }
+            }
+            _ => {}
+        }
+        notify(shared, cx);
+        return;
+    }
+    if key == "escape" || key == "esc" {
+        {
+            let mut ui = shared.borrow_mut();
             ui.menu_open = false;
             ui.history_open = false;
-            drop(ui);
-            notify(&self.shared, cx);
         }
+        notify(shared, cx);
     }
 }
 
@@ -1462,43 +1457,28 @@ fn register_listeners(window: &mut Window, shared: &Rc<RefCell<UiState>>, focus:
             return;
         }
         window.focus(&focus_down, cx);
-        let view = { shared_down.borrow().view.clone() };
-        if let Some(view) = view {
-            view.update(cx, |view, cx| {
-                let _ = &focus_down;
-                view.handle_down(event, window, cx);
-            });
-        }
+        handle_down(&shared_down, &focus_down, event, window, cx);
     });
     let shared_move = shared.clone();
     window.on_mouse_event(move |event: &MouseMoveEvent, phase, _window, cx| {
         if phase != DispatchPhase::Capture {
             return;
         }
-        let view = { shared_move.borrow().view.clone() };
-        if let Some(view) = view {
-            view.update(cx, |view, cx| view.handle_move(event, cx));
-        }
+        handle_move(&shared_move, event, cx);
     });
     let shared_up = shared.clone();
     window.on_mouse_event(move |event: &MouseUpEvent, phase, _window, cx| {
         if phase != DispatchPhase::Capture || event.button != MouseButton::Left {
             return;
         }
-        let view = { shared_up.borrow().view.clone() };
-        if let Some(view) = view {
-            view.update(cx, |view, cx| view.handle_up(cx));
-        }
+        handle_up(&shared_up, cx);
     });
     let shared_key = shared.clone();
     window.on_key_event(move |event: &KeyDownEvent, phase, _window, cx| {
         if phase != DispatchPhase::Bubble {
             return;
         }
-        let view = { shared_key.borrow().view.clone() };
-        if let Some(view) = view {
-            view.update(cx, |view, cx| view.handle_key(event, cx));
-        }
+        handle_key(&shared_key, event, cx);
     });
     let shared_scroll = shared.clone();
     window.on_mouse_event(move |event: &ScrollEvent, phase, _window, cx| {
@@ -1509,17 +1489,19 @@ fn register_listeners(window: &mut Window, shared: &Rc<RefCell<UiState>>, focus:
             ScrollDelta::Pixels(p) => p.y.as_f32(),
             ScrollDelta::Lines(p) => p.y * 20.0,
         };
-        let view = { shared_scroll.borrow().view.clone() };
-        if let Some(view) = view {
-            view.update(cx, |_, cx| {
-                let mut ui = shared_scroll.borrow_mut();
-                if ui.tab == Tab::Settings {
-                    ui.settings_scroll =
-                        (ui.settings_scroll - dy).clamp(0.0, ui.settings_max_scroll);
-                    drop(ui);
-                    cx.notify();
-                }
-            });
+        let changed = {
+            let mut ui = shared_scroll.borrow_mut();
+            if ui.tab == Tab::Settings {
+                let next = (ui.settings_scroll - dy).clamp(0.0, ui.settings_max_scroll);
+                let changed = (next - ui.settings_scroll).abs() > 0.01;
+                ui.settings_scroll = next;
+                changed
+            } else {
+                false
+            }
+        };
+        if changed {
+            notify(&shared_scroll, cx);
         }
     });
 }
@@ -2061,12 +2043,21 @@ fn macos_ns_window(window: &Window) -> Option<*mut objc2::runtime::AnyObject> {
 }
 
 #[cfg(target_os = "macos")]
+fn hide_native(ptr: *mut objc2::runtime::AnyObject) {
+    use objc2::msg_send;
+    use objc2::runtime::AnyObject;
+    // SAFETY: ptr 来自存活窗口
+    unsafe {
+        let _: () = msg_send![ptr, orderOut: std::ptr::null_mut::<AnyObject>()];
+    }
+}
+
+#[cfg(target_os = "macos")]
 fn configure_ns_main(ptr: *mut objc2::runtime::AnyObject) {
     use objc2::msg_send;
     use objc2::runtime::{AnyObject, Bool};
     // SAFETY: ptr 来自存活窗口
     unsafe {
-        let _: () = msg_send![ptr, setStyleMask: 0usize];
         let _: () = msg_send![ptr, setLevel: 0i64];
         let _: () = msg_send![ptr, setHidesOnDeactivate: Bool::NO];
         let _: () = msg_send![ptr, setOpaque: Bool::YES];
@@ -2178,12 +2169,17 @@ pub fn run() {
                     origin: point(px(120.0), px(80.0)),
                     size: size(px(WIN_W), px(WIN_H)),
                 })),
-                titlebar: None,
+                titlebar: Some(TitlebarOptions {
+                    title: Some("须臾OCR".into()),
+                    appears_transparent: false,
+                    traffic_light_position: None,
+                }),
+                window_decorations: Some(WindowDecorations::Server),
                 focus: true,
                 show: true,
                 kind: WindowKind::Normal,
                 is_movable: true,
-                app_owns_titlebar_drag: true,
+                app_owns_titlebar_drag: false,
                 is_resizable: true,
                 is_minimizable: false,
                 window_min_size: Some(size(px(500.0), px(400.0))),
@@ -2206,6 +2202,28 @@ pub fn run() {
                             configure_ns_main(ptr);
                         }
                     }
+                    let st_close = state_window.clone();
+                    window.on_window_should_close(cx, move |_window, _cx| {
+                        let (close_to_tray, ptr) = {
+                            let s = st_close.borrow();
+                            let to_tray = s
+                                .snapshot
+                                .as_ref()
+                                .map(|x| x.settings.quick_action.close_action != "直接退出")
+                                .unwrap_or(true);
+                            (to_tray, s.ns_window)
+                        };
+                        if close_to_tray {
+                            #[cfg(target_os = "macos")]
+                            if let Some(ptr) = ptr {
+                                hide_native(ptr);
+                            }
+                            false
+                        } else {
+                            st_close.borrow().send(&AppToMain::Quit);
+                            true
+                        }
+                    });
                     view
                 })
                 .await;

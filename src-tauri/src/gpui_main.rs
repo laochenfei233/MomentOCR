@@ -514,9 +514,11 @@ pub fn set_banner(banner: Feedback) {
 }
 
 pub fn present(app: &AppHandle) {
-    let _ = app;
     if !send(&MainToApp::RestoreWindow) {
-        // 回退 WebView 主窗口（例如渲染器已退出）
+        // 渲染器异常退出后：尝试重新拉起 GPUI 主窗口；失败再回退 WebView
+        if enabled() && start(app).is_ok() {
+            return;
+        }
         if let Some(win) = app.get_webview_window("main") {
             let _ = win.show();
             let _ = win.unminimize();
