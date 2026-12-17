@@ -4,6 +4,7 @@ mod main_window;
 mod pin;
 mod scroll;
 mod text;
+mod text_edit;
 mod toolbar;
 
 use gpui::{
@@ -19,7 +20,7 @@ use overlay_proto::{
     read_msg, write_msg, Action, FrameShm, MainToRenderer, Mode, MonitorFrame, Rect,
     RendererToMain, SessionId,
 };
-use toolbar::{Btn, HistoryView, TextEdit, ToolbarState};
+use toolbar::{Btn, HistoryView, ToolbarState};
 use std::cell::RefCell;
 use std::ops::Range;
 use std::io::{BufReader, BufWriter};
@@ -595,13 +596,17 @@ fn execute_btn(shared: &Rc<Shared>, btn: Btn) {
                 };
             }
             Btn::Undo => {
-                t.finish_text_edit(&tiles);
-                t.undo();
+                if let Some(edit) = t.text_edit.as_mut() {
+                    edit.undo();
+                } else {
+                    t.undo(&tiles);
+                }
             }
             Btn::Redo => {
-                if t.redo() {
-                    let last = t.annotations.len() - 1;
-                    t.refresh_item(last, &tiles);
+                if let Some(edit) = t.text_edit.as_mut() {
+                    edit.redo();
+                } else {
+                    t.redo(&tiles);
                 }
             }
             Btn::Cancel => {
@@ -943,7 +948,7 @@ fn mark_presented(shared: &Rc<Shared>, session_id: SessionId, index: usize, cx: 
                     if action == "cancel" {
                         handle_escape(&shared_smoke, cx);
                     } else {
-                        handle_mouse_down(&shared_smoke, 0, point(px(60.0), px(60.0)), cx);
+                        handle_mouse_down(&shared_smoke, 0, point(px(60.0), px(60.0)), false, cx);
                         handle_mouse_move(&shared_smoke, 0, point(px(260.0), px(180.0)), cx);
                         handle_mouse_up(&shared_smoke, 0, point(px(260.0), px(180.0)), cx);
                     }
@@ -958,7 +963,13 @@ fn handle_dismiss(shared: &Rc<Shared>, cx: &mut App) {
     end_session(shared, cx);
 }
 
-fn handle_mouse_down(shared: &Rc<Shared>, idx: usize, pos: gpui::Point<gpui::Pixels>, cx: &mut App) {
+fn handle_mouse_down(
+    shared: &Rc<Shared>,
+    idx: usize,
+    pos: gpui::Point<gpui::Pixels>,
+    extend_selection: bool,
+    cx: &mut App,
+) {
     let pos_f = (pos.x.as_f32(), pos.y.as_f32());
     let mut changed = false;
     let mut execute: Option<Btn> = None;
@@ -1023,8 +1034,28 @@ fn handle_mouse_down(shared: &Rc<Shared>, idx: usize, pos: gpui::Point<gpui::Pix
             } else if session.toolbar.action_pending {
                 // 动作提交中：等待宿主回复，不接受新操作
             } else if session.toolbar.text_edit.is_some() {
-                let tiles = tiles_for(session);
-                session.toolbar.finish_text_edit(&tiles);
+                let scale = frame.scale.max(0.01) as f32;
+                let mut placed = false;
+                if let Some(edit) = session.toolbar.text_edit.as_mut() {
+                    let lx = (edit.anchor.0 - frame.x as f64) as f32 / scale;
+                    let ly = (edit.anchor.1 - frame.y as f64) as f32 / scale;
+                    let rx = pos_f.0 - lx;
+                    let ry = pos_f.1 - ly;
+                    let (tw, th) = edit.text_size(&mut session.toolbar.engine);
+                    if rx >= -4.0 && ry >= -2.0 && rx <= tw + 4.0 && ry <= th + 2.0 {
+                        edit.place_cursor_from_point(
+                            &mut session.toolbar.engine,
+                            rx,
+                            ry,
+                            extend_selection,
+                        );
+                        placed = true;
+                    }
+                }
+                if !placed {
+                    let tiles = tiles_for(session);
+                    session.toolbar.finish_text_edit(&tiles);
+                }
             } else if session.toolbar.picking {
                 let tiles = tiles_for(session);
                 let rgb = annotate::sample_source(&tiles, g.0, g.1);
@@ -1034,12 +1065,17 @@ fn handle_mouse_down(shared: &Rc<Shared>, idx: usize, pos: gpui::Point<gpui::Pix
             } else if let Some(tool) = session.toolbar.active_tool {
                 let start = clamp_toolbar_point(session, g);
                 if tool == annotate::Tool::Text {
-                    session.toolbar.text_edit = Some(TextEdit {
-                        anchor: start,
-                        scale: frame.scale.max(0.01) as f32,
-                        text: String::new(),
-                        marked: None,
-                    });
+                    let scale = frame.scale.max(0.01) as f32;
+                    let double = session.toolbar.is_double_click(g, now_ms());
+                    let reedited = double
+                        && session
+                            .toolbar
+                            .hit_annotation(g)
+                            .map(|hit| session.toolbar.begin_text_reedit(hit, scale))
+                            .unwrap_or(false);
+                    if !reedited {
+                        session.toolbar.begin_text_edit(start, scale);
+                    }
                 } else {
                     let scale = frame.scale.max(0.01) as f32;
                     let mut st = session.toolbar.style;
@@ -1054,7 +1090,17 @@ fn handle_mouse_down(shared: &Rc<Shared>, idx: usize, pos: gpui::Point<gpui::Pix
                     session.toolbar.sel_drag = Some(toolbar::SelDrag::Resize { anchor });
                     session.toolbar.selected = None;
                 } else if point_in_rect(g, &sel) {
-                    if let Some(hit) = session.toolbar.hit_annotation(g) {
+                    let scale = frame.scale.max(0.01) as f32;
+                    let double = session.toolbar.is_double_click(g, now_ms());
+                    let mut reedited = false;
+                    if double {
+                        if let Some(hit) = session.toolbar.hit_annotation(g) {
+                            reedited = session.toolbar.begin_text_reedit(hit, scale);
+                        }
+                    }
+                    if reedited {
+                        // 已进入文字重编辑
+                    } else if let Some(hit) = session.toolbar.hit_annotation(g) {
                         session.toolbar.selected = Some(hit);
                         session.toolbar.annot_drag = Some((hit, g));
                     } else {
@@ -1067,7 +1113,7 @@ fn handle_mouse_down(shared: &Rc<Shared>, idx: usize, pos: gpui::Point<gpui::Pix
                     });
                     session.toolbar.selection = None;
                     session.toolbar.annotations.clear();
-                    session.toolbar.undone.clear();
+                    session.toolbar.reset_history();
                     session.toolbar.selected = None;
                     session.toolbar.draft = None;
                 }
@@ -1283,7 +1329,7 @@ fn handle_mouse_up(shared: &Rc<Shared>, idx: usize, pos: gpui::Point<gpui::Pixel
                 }
             } else if let Some(rect) = drag_rect {
                 t.annotations.clear();
-                t.undone.clear();
+                t.reset_history();
                 t.selected = None;
                 t.draft = None;
                 t.selection = if rect.width >= MIN_SELECTION_PX && rect.height >= MIN_SELECTION_PX {
@@ -1328,7 +1374,7 @@ fn handle_escape(shared: &Rc<Shared>, cx: &mut App) {
             let tiles = tiles_for(session);
             let t = &mut session.toolbar;
             if t.text_edit.is_some() {
-                t.text_edit = None;
+                t.cancel_text_edit();
                 changed = true;
             } else if t.confirm_history.is_some() {
                 t.confirm_history = None;
@@ -1345,7 +1391,7 @@ fn handle_escape(shared: &Rc<Shared>, cx: &mut App) {
             } else if t.selection.is_some() {
                 t.selection = None;
                 t.annotations.clear();
-                t.undone.clear();
+                t.reset_history();
                 t.selected = None;
                 t.annot_drag = None;
                 t.sel_drag = None;
@@ -1396,24 +1442,37 @@ fn handle_key(shared: &Rc<Shared>, event: &KeyDownEvent, cx: &mut App) {
         let bounds = toolbar_bounds(session);
         let t = &mut session.toolbar;
         if t.text_edit.is_some() {
-            match key.as_str() {
-                "escape" | "esc" => {
-                    t.text_edit = None;
-                    changed = true;
-                }
-                "enter" => {
+            let mods_k = text_edit::KeyMods {
+                shift: mods.shift,
+                ctrl: mods.control,
+                platform: mods.platform,
+                alt: mods.alt,
+            };
+            let clipboard = if (mods.control || mods.platform) && key == "v" {
+                cx.read_from_clipboard().and_then(|item| item.text())
+            } else {
+                None
+            };
+            let outcome = match t.text_edit.as_mut() {
+                Some(edit) => text_edit::on_key(edit, &key, mods_k, clipboard.as_deref()),
+                None => text_edit::KeyOutcome::Unhandled,
+            };
+            match outcome {
+                text_edit::KeyOutcome::Changed => changed = true,
+                text_edit::KeyOutcome::Commit => {
                     t.finish_text_edit(&tiles);
                     changed = true;
                 }
-                "backspace" | "delete" => {
-                    if let Some(edit) = t.text_edit.as_mut() {
-                        if edit.marked.take().is_none() {
-                            edit.text.pop();
-                            changed = true;
-                        }
-                    }
+                text_edit::KeyOutcome::Cancel => {
+                    t.cancel_text_edit();
+                    changed = true;
                 }
-                _ => {}
+                text_edit::KeyOutcome::Copy(s) => cx.write_to_clipboard(ClipboardItem::new_string(s)),
+                text_edit::KeyOutcome::Cut(s) => {
+                    cx.write_to_clipboard(ClipboardItem::new_string(s));
+                    changed = true;
+                }
+                text_edit::KeyOutcome::Unhandled => {}
             }
             if changed {
                 drop(guard);
@@ -1765,7 +1824,7 @@ fn register_input_listeners(
     window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
         if phase == DispatchPhase::Capture && event.button == MouseButton::Left {
             window.focus(&focus_down, cx);
-            handle_mouse_down(&shared_down, idx, event.position, cx);
+            handle_mouse_down(&shared_down, idx, event.position, event.modifiers.shift, cx);
         }
     });
     let shared_move = shared.clone();
@@ -2029,7 +2088,11 @@ fn paint_canvas(bounds: Bounds<gpui::Pixels>, shared: &Shared, idx: usize, windo
     }
 
     if session.toolbar.enabled {
-        for item in &session.toolbar.annotations {
+        let editing_text = session.toolbar.text_edit.as_ref().and_then(|e| e.edit_index);
+        for (item_idx, item) in session.toolbar.annotations.iter().enumerate() {
+            if editing_text == Some(item_idx) {
+                continue;
+            }
             if let (Some(image), Some(layer)) = (&item.image, &item.layer) {
                 let lx = (layer.x - frame.x as f64) as f32 / scale;
                 let ly = (layer.y - frame.y as f64) as f32 / scale;
@@ -2114,11 +2177,21 @@ fn paint_canvas(bounds: Bounds<gpui::Pixels>, shared: &Shared, idx: usize, windo
     }
 }
 
-fn text_edit_overlay(shared: &Shared, idx: usize) -> Option<(f32, f32, String, f32, [u8; 3])> {
-    let guard = shared.session.borrow();
-    let session = guard.as_ref()?;
+struct TextOverlay {
+    lx: f32,
+    ly: f32,
+    text: String,
+    font_size: f32,
+    color: [u8; 3],
+    opacity: f32,
+    caret: (f32, f32, f32, f32),
+}
+
+fn text_edit_overlay(shared: &Shared, idx: usize) -> Option<TextOverlay> {
+    let mut guard = shared.session.borrow_mut();
+    let session = guard.as_mut()?;
+    let frame = session.monitors.get(idx)?.frame.clone();
     let edit = session.toolbar.text_edit.as_ref()?;
-    let frame = &session.monitors.get(idx)?.frame;
     let scale = frame.scale.max(0.01) as f32;
     let lx = (edit.anchor.0 - frame.x as f64) as f32 / scale;
     let ly = (edit.anchor.1 - frame.y as f64) as f32 / scale;
@@ -2127,18 +2200,24 @@ fn text_edit_overlay(shared: &Shared, idx: usize) -> Option<(f32, f32, String, f
     if lx < 0.0 || ly < 0.0 || lx > logical_w || ly > logical_h {
         return None;
     }
-    let shown = if edit.text.is_empty() {
-        "│".to_string()
-    } else {
-        format!("{}│", edit.text)
-    };
-    Some((
+    let style = edit.style;
+    let cursor = edit.cursor;
+    let text = edit.text.clone();
+    let caret = session
+        .toolbar
+        .text_edit
+        .as_ref()
+        .map(|e| e.caret_rect_at(&mut session.toolbar.engine, cursor))
+        .unwrap_or((0.0, 0.0, 2.0, style.font_size * 1.25));
+    Some(TextOverlay {
         lx,
         ly,
-        shown,
-        session.toolbar.style.font_size,
-        session.toolbar.style.color,
-    ))
+        text,
+        font_size: style.font_size,
+        color: style.color,
+        opacity: style.opacity,
+        caret,
+    })
 }
 
 fn toast_text(shared: &Shared) -> Option<String> {
@@ -2154,7 +2233,7 @@ fn toast_text(shared: &Shared) -> Option<String> {
 
 struct ToolbarUi {
     layout: toolbar::ToolbarLayout,
-    text_edit: Option<(f32, f32, String, f32, [u8; 3])>,
+    text_edit: Option<TextOverlay>,
     toast: Option<String>,
 }
 
@@ -2433,15 +2512,31 @@ impl Render for MonitorView {
                     }
                 }
             }
-            if let Some((lx, ly, text, font_size, color)) = ui.text_edit {
+            if let Some(ov) = ui.text_edit {
+                let text_color = rgba_color(ov.color, ov.opacity.clamp(0.05, 1.0));
+                let (cx, cy, _, ch) = ov.caret;
+                let caret = div()
+                    .absolute()
+                    .left(px(cx))
+                    .top(px(cy + 1.0))
+                    .w(px(1.5))
+                    .h(px((ch - 2.0).max(2.0)))
+                    .bg(text_color);
                 root = root.child(
                     div()
                         .absolute()
-                        .left(px(lx))
-                        .top(px(ly))
-                        .text_size(px(font_size))
-                        .text_color(rgba_color(color, 1.0))
-                        .child(text),
+                        .left(px(ov.lx))
+                        .top(px(ov.ly))
+                        .child(
+                            div()
+                                .absolute()
+                                .left(px(0.0))
+                                .top(px(0.0))
+                                .text_size(px(ov.font_size))
+                                .text_color(text_color)
+                                .child(ov.text.clone()),
+                        )
+                        .child(caret),
                 );
             }
             if let Some(toast) = ui.toast {
@@ -2474,10 +2569,7 @@ impl EntityInputHandler for MonitorView {
     ) -> Option<String> {
         let guard = self.shared.session.borrow();
         let edit = guard.as_ref()?.toolbar.text_edit.as_ref()?;
-        let total = edit.text.encode_utf16().count();
-        let s = toolbar::utf16_to_byte(&edit.text, range.start.min(total));
-        let e = toolbar::utf16_to_byte(&edit.text, range.end.min(total)).max(s);
-        Some(edit.text[s..e].to_string())
+        Some(edit.text_for_range(range))
     }
 
     fn selected_text_range(
@@ -2488,11 +2580,8 @@ impl EntityInputHandler for MonitorView {
     ) -> Option<UTF16Selection> {
         let guard = self.shared.session.borrow();
         let edit = guard.as_ref()?.toolbar.text_edit.as_ref()?;
-        let len = edit.text.encode_utf16().count();
-        Some(UTF16Selection {
-            range: len..len,
-            reversed: false,
-        })
+        let (range, reversed) = edit.utf16_selection();
+        Some(UTF16Selection { range, reversed })
     }
 
     fn marked_text_range(
@@ -2522,7 +2611,7 @@ impl EntityInputHandler for MonitorView {
     ) {
         if let Some(session) = self.shared.session.borrow_mut().as_mut() {
             if let Some(edit) = session.toolbar.text_edit.as_mut() {
-                toolbar::text_replace(edit, range_utf16, text, None);
+                edit.replace(range_utf16, text, None);
             }
         }
         cx.notify();
@@ -2538,7 +2627,7 @@ impl EntityInputHandler for MonitorView {
     ) {
         if let Some(session) = self.shared.session.borrow_mut().as_mut() {
             if let Some(edit) = session.toolbar.text_edit.as_mut() {
-                toolbar::text_replace(edit, range_utf16, new_text, new_selected_range);
+                edit.replace(range_utf16, new_text, new_selected_range);
             }
         }
         cx.notify();
@@ -2546,35 +2635,81 @@ impl EntityInputHandler for MonitorView {
 
     fn bounds_for_range(
         &mut self,
-        _range_utf16: Range<usize>,
+        range_utf16: Range<usize>,
         element_bounds: Bounds<gpui::Pixels>,
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<Bounds<gpui::Pixels>> {
-        let guard = self.shared.session.borrow();
-        let session = guard.as_ref()?;
+        let mut guard = self.shared.session.borrow_mut();
+        let session = guard.as_mut()?;
+        let (frame_x, frame_y, scale) = {
+            let monitor = session.monitors.get(self.index)?;
+            (
+                monitor.frame.x as f64,
+                monitor.frame.y as f64,
+                monitor.frame.scale.max(0.01) as f32,
+            )
+        };
         let edit = session.toolbar.text_edit.as_ref()?;
-        let monitor = session.monitors.get(self.index)?;
-        let scale = monitor.frame.scale.max(0.01) as f32;
-        let lx = (edit.anchor.0 - monitor.frame.x as f64) as f32 / scale;
-        let ly = (edit.anchor.1 - monitor.frame.y as f64) as f32 / scale;
-        let font_h = (session.toolbar.style.font_size * 1.25).max(12.0);
+        let lx = (edit.anchor.0 - frame_x) as f32 / scale;
+        let ly = (edit.anchor.1 - frame_y) as f32 / scale;
+        let rect = edit.range_rect(&mut session.toolbar.engine, range_utf16);
         Some(Bounds {
             origin: point(
-                element_bounds.origin.x + px(lx),
-                element_bounds.origin.y + px(ly),
+                element_bounds.origin.x + px(lx + rect.0),
+                element_bounds.origin.y + px(ly + rect.1),
             ),
-            size: size(px(2.0), px(font_h)),
+            size: size(px(rect.2), px(rect.3)),
         })
     }
 
     fn character_index_for_point(
         &mut self,
-        _point: gpui::Point<gpui::Pixels>,
+        point: gpui::Point<gpui::Pixels>,
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<usize> {
-        None
+        let mut guard = self.shared.session.borrow_mut();
+        let session = guard.as_mut()?;
+        let (frame_x, frame_y, scale) = {
+            let monitor = session.monitors.get(self.index)?;
+            (
+                monitor.frame.x as f64,
+                monitor.frame.y as f64,
+                monitor.frame.scale.max(0.01) as f32,
+            )
+        };
+        let edit = session.toolbar.text_edit.as_ref()?;
+        let lx = (edit.anchor.0 - frame_x) as f32 / scale;
+        let ly = (edit.anchor.1 - frame_y) as f32 / scale;
+        let rx = point.x.as_f32() - lx;
+        let ry = point.y.as_f32() - ly;
+        Some(edit.point_to_utf16(&mut session.toolbar.engine, rx, ry))
+    }
+
+    fn set_selected_text_range(
+        &mut self,
+        range_utf16: Range<usize>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(session) = self.shared.session.borrow_mut().as_mut() {
+            if let Some(edit) = session.toolbar.text_edit.as_mut() {
+                let len = edit.utf16_len();
+                edit.selection_anchor = range_utf16.start.min(len);
+                edit.cursor = range_utf16.end.min(len);
+            }
+        }
+        cx.notify();
+    }
+
+    fn text_length_utf16(
+        &mut self,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<usize> {
+        let guard = self.shared.session.borrow();
+        Some(guard.as_ref()?.toolbar.text_edit.as_ref()?.utf16_len())
     }
 }
 

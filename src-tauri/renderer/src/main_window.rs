@@ -1963,12 +1963,11 @@ impl EntityInputHandler for MainView {
         cx: &mut Context<Self>,
     ) {
         if let Some(edit) = self.shared.borrow_mut().edit.as_mut() {
-            let mut tmp = TextEdit {
-                anchor: (0.0, 0.0),
-                scale: 1.0,
-                text: std::mem::take(&mut edit.text),
-                marked: edit.marked.take(),
-            };
+            let mut tmp = TextEdit::new((0.0, 0.0), 1.0, crate::annotate::Style::default(), None);
+            tmp.text = std::mem::take(&mut edit.text);
+            tmp.marked = edit.marked.take();
+            tmp.selection_anchor = tmp.utf16_len();
+            tmp.cursor = tmp.selection_anchor;
             toolbar::text_replace(&mut tmp, range_utf16, text, None);
             edit.text = tmp.text;
             edit.marked = tmp.marked;
@@ -1985,12 +1984,11 @@ impl EntityInputHandler for MainView {
         cx: &mut Context<Self>,
     ) {
         if let Some(edit) = self.shared.borrow_mut().edit.as_mut() {
-            let mut tmp = TextEdit {
-                anchor: (0.0, 0.0),
-                scale: 1.0,
-                text: std::mem::take(&mut edit.text),
-                marked: edit.marked.take(),
-            };
+            let mut tmp = TextEdit::new((0.0, 0.0), 1.0, crate::annotate::Style::default(), None);
+            tmp.text = std::mem::take(&mut edit.text);
+            tmp.marked = edit.marked.take();
+            tmp.selection_anchor = tmp.utf16_len();
+            tmp.cursor = tmp.selection_anchor;
             toolbar::text_replace(&mut tmp, range_utf16, new_text, new_selected_range);
             edit.text = tmp.text;
             edit.marked = tmp.marked;

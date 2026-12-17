@@ -9,6 +9,7 @@ use gpui::{
     UTF16Selection, Window, WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions,
 };
 use gpui_platform::application;
+use crate::toolbar::HistoryOp;
 use overlay_proto::{read_msg, write_msg, MainToPin, PinToMain};
 use std::cell::RefCell;
 use std::io::{BufReader, BufWriter};
@@ -90,13 +91,6 @@ struct Item {
     image: Option<std::sync::Arc<RenderImage>>,
 }
 
-struct PinTextEdit {
-    anchor: (f64, f64),
-    factor: f32,
-    text: String,
-    marked: Option<Range<usize>>,
-}
-
 struct PinState {
     label: String,
     temp_dir: PathBuf,
@@ -115,9 +109,10 @@ struct PinState {
     active_tool: Option<Tool>,
     style: Style,
     annotations: Vec<Item>,
-    undone: Vec<Annotation>,
+    undo_ops: Vec<HistoryOp>,
+    undone: Vec<HistoryOp>,
     draft: Option<Annotation>,
-    text_edit: Option<PinTextEdit>,
+    text_edit: Option<crate::toolbar::TextEdit>,
     menu: Option<(f32, f32)>,
     toast: Option<(String, u64)>,
     hidden: bool,
@@ -201,19 +196,149 @@ impl PinState {
 
     fn add_annotation(&mut self, a: Annotation) {
         self.undone.clear();
+        let index = self.annotations.len();
         self.annotations.push(Item {
-            annotation: a,
+            annotation: a.clone(),
             layer: None,
             image: None,
         });
-        let idx = self.annotations.len() - 1;
+        self.refresh_layer(index);
+        self.undo_ops
+            .push(HistoryOp::Add { index, annotation: a });
+    }
+
+    fn replace_annotation(&mut self, idx: usize, a: Annotation) {
+        if idx >= self.annotations.len() {
+            return;
+        }
+        let before = self.annotations[idx].annotation.clone();
+        self.annotations[idx].annotation = a.clone();
+        self.undone.clear();
+        self.undo_ops
+            .push(HistoryOp::Replace { index: idx, before, after: a });
         self.refresh_layer(idx);
     }
 
+    fn remove_annotation_at(&mut self, idx: usize) -> bool {
+        if idx >= self.annotations.len() {
+            return false;
+        }
+        let item = self.annotations.remove(idx);
+        self.undone.clear();
+        self.undo_ops
+            .push(HistoryOp::Delete { index: idx, annotation: item.annotation });
+        true
+    }
+
+    fn undo(&mut self) -> bool {
+        let Some(op) = self.undo_ops.pop() else {
+            return false;
+        };
+        match &op {
+            HistoryOp::Add { index, .. } => {
+                if self.annotations.is_empty() {
+                    self.undo_ops.push(op);
+                    return false;
+                }
+                let idx = (*index).min(self.annotations.len() - 1);
+                self.annotations.remove(idx);
+            }
+            HistoryOp::Delete { index, annotation } => {
+                let idx = (*index).min(self.annotations.len());
+                self.annotations.insert(
+                    idx,
+                    Item { annotation: annotation.clone(), layer: None, image: None },
+                );
+                self.refresh_layer(idx);
+            }
+            HistoryOp::Replace { index, before, .. } => {
+                if *index < self.annotations.len() {
+                    self.annotations[*index].annotation = before.clone();
+                    self.refresh_layer(*index);
+                }
+            }
+        }
+        self.undone.push(op);
+        true
+    }
+
+    fn redo(&mut self) -> bool {
+        let Some(op) = self.undone.pop() else {
+            return false;
+        };
+        match &op {
+            HistoryOp::Add { index, annotation } => {
+                let idx = (*index).min(self.annotations.len());
+                self.annotations.insert(
+                    idx,
+                    Item { annotation: annotation.clone(), layer: None, image: None },
+                );
+                self.refresh_layer(idx);
+            }
+            HistoryOp::Delete { index, .. } => {
+                if *index < self.annotations.len() {
+                    self.annotations.remove(*index);
+                }
+            }
+            HistoryOp::Replace { index, after, .. } => {
+                if *index < self.annotations.len() {
+                    self.annotations[*index].annotation = after.clone();
+                    self.refresh_layer(*index);
+                }
+            }
+        }
+        self.undo_ops.push(op);
+        true
+    }
+
+    fn hit_annotation(&mut self, p: (f64, f64)) -> Option<usize> {
+        for idx in (0..self.annotations.len()).rev() {
+            let a = &self.annotations[idx].annotation;
+            if a.contains(p, &mut self.engine) {
+                return Some(idx);
+            }
+        }
+        None
+    }
+
+    fn begin_text_edit(&mut self, anchor: (f64, f64), factor: f32) {
+        self.text_edit = Some(crate::toolbar::TextEdit::new(anchor, factor, self.style, None));
+    }
+
+    fn begin_text_reedit(&mut self, idx: usize, factor: f32) -> bool {
+        let Some(item) = self.annotations.get(idx) else {
+            return false;
+        };
+        let a = &item.annotation;
+        if a.tool != Tool::Text {
+            return false;
+        }
+        let s = factor.max(0.01);
+        let mut logical = self.style;
+        logical.color = a.color;
+        logical.stroke_width = a.stroke_width / s;
+        logical.opacity = a.opacity;
+        logical.font_size = a.font_size / s;
+        logical.font_family = a.font_family;
+        logical.bold = a.bold;
+        logical.italic = a.italic;
+        self.text_edit = Some(crate::toolbar::TextEdit::from_existing(
+            a.start,
+            factor,
+            logical,
+            Some(idx),
+            a.text.clone(),
+        ));
+        true
+    }
+
     fn layers(&self) -> Vec<Layer> {
+        let editing = self.text_edit.as_ref().and_then(|e| e.edit_index);
         self.annotations
             .iter()
-            .filter_map(|i| i.layer.clone())
+            .enumerate()
+            .filter(|(idx, _)| editing != Some(*idx))
+            .filter_map(|(_, i)| i.layer.clone())
             .collect()
     }
 
@@ -235,6 +360,7 @@ impl PinState {
             self.refresh_image();
         }
         self.annotations.clear();
+        self.undo_ops.clear();
         self.undone.clear();
         self.draft = None;
         self.text_edit = None;
@@ -244,17 +370,24 @@ impl PinState {
         let Some(edit) = self.text_edit.take() else {
             return;
         };
-        let text = edit.text.trim_end_matches('\n').to_string();
+        let text = edit.commit_text();
+        let existing = edit.edit_index.filter(|i| *i < self.annotations.len());
         if text.is_empty() {
+            if let Some(idx) = existing {
+                self.remove_annotation_at(idx);
+            }
             return;
         }
-        let mut physical = self.style;
-        physical.font_size *= edit.factor;
-        physical.stroke_width *= edit.factor;
+        let mut physical = edit.style;
+        physical.font_size *= edit.scale;
+        physical.stroke_width *= edit.scale;
         let mut a = Annotation::new(Tool::Text, edit.anchor, &physical);
         a.text = text;
         a.end = edit.anchor;
-        self.add_annotation(a);
+        match existing {
+            Some(idx) => self.replace_annotation(idx, a),
+            None => self.add_annotation(a),
+        }
     }
 
     fn transform_pixels(&mut self, rotate_cw: bool, rotate_ccw: bool, flip_h: bool, flip_v: bool) {
@@ -686,19 +819,17 @@ fn execute_pin_btn(
             PinBtn::Bold => st.style.bold = !st.style.bold,
             PinBtn::Italic => st.style.italic = !st.style.italic,
             PinBtn::Undo => {
-                if let Some(item) = st.annotations.pop() {
-                    st.undone.push(item.annotation);
+                if let Some(edit) = st.text_edit.as_mut() {
+                    edit.undo();
+                } else {
+                    st.undo();
                 }
             }
             PinBtn::Redo => {
-                if let Some(a) = st.undone.pop() {
-                    st.annotations.push(Item {
-                        annotation: a,
-                        layer: None,
-                        image: None,
-                    });
-                    let idx = st.annotations.len() - 1;
-                    st.refresh_layer(idx);
+                if let Some(edit) = st.text_edit.as_mut() {
+                    edit.redo();
+                } else {
+                    st.redo();
                 }
             }
             PinBtn::Done => {
@@ -885,7 +1016,11 @@ fn paint_pin_canvas(bounds: Bounds<gpui::Pixels>, shared: &Rc<RefCell<PinState>>
     let win_h = bounds.size.height.as_f32().max(1.0);
     let sx = win_w / st.base_w as f32;
     let sy = win_h / st.base_h as f32;
-    for item in &st.annotations {
+    let editing_text = st.text_edit.as_ref().and_then(|e| e.edit_index);
+    for (item_idx, item) in st.annotations.iter().enumerate() {
+        if editing_text == Some(item_idx) {
+            continue;
+        }
         if let (Some(image), Some(layer)) = (&item.image, &item.layer) {
             let b = Bounds {
                 origin: point(
@@ -985,25 +1120,43 @@ impl Render for PinView {
             }
         }
         if let Some(edit) = &st.text_edit {
+            let (win_w, win_h) = win_size(window);
             let x = edit.anchor.0 as f32 / st.base_w as f32 * win_w;
             let y = edit.anchor.1 as f32 / st.base_h as f32 * win_h;
-            let shown = if edit.text.is_empty() {
-                "│".to_string()
-            } else {
-                format!("{}│", edit.text)
-            };
+            let mut measure_engine = TextEngine::new();
+            let caret = edit.caret_rect_at(&mut measure_engine, edit.cursor);
+            let style = edit.style;
+            let alpha = (style.opacity.clamp(0.05, 1.0) * 255.0).round() as u32;
+            let text_color = rgba(
+                ((style.color[0] as u32) << 24)
+                    | ((style.color[1] as u32) << 16)
+                    | ((style.color[2] as u32) << 8)
+                    | alpha,
+            );
+            let (cx, cy, _, ch) = caret;
             root = root.child(
                 div()
                     .absolute()
                     .left(px(x))
                     .top(px(y))
-                    .text_size(px(st.style.font_size))
-                    .text_color(rgb(
-                        ((st.style.color[0] as u32) << 16)
-                            | ((st.style.color[1] as u32) << 8)
-                            | st.style.color[2] as u32,
-                    ))
-                    .child(shown),
+                    .child(
+                        div()
+                            .absolute()
+                            .left(px(0.0))
+                            .top(px(0.0))
+                            .text_size(px(style.font_size))
+                            .text_color(text_color)
+                            .child(edit.text.clone()),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .left(px(cx))
+                            .top(px(cy + 1.0))
+                            .w(px(1.5))
+                            .h(px((ch - 2.0).max(2.0)))
+                            .bg(text_color),
+                    ),
             );
         }
         if let Some((mx, my, mw, mh, boxes)) = menu_layout(&st, win_w, win_h) {
@@ -1210,18 +1363,47 @@ fn handle_pin_mouse_down(
             if let Some(b) = hit {
                 action = Some(b.btn);
             } else if st.text_edit.is_some() {
-                st.finish_text_edit();
+                let base_w = st.base_w as f32;
+                let base_h = st.base_h as f32;
+                let mut placed = false;
+                {
+                    let PinState { text_edit, engine, .. } = &mut *st;
+                    if let Some(edit) = text_edit.as_mut() {
+                        let lx = edit.anchor.0 as f32 / base_w * win_w;
+                        let ly = edit.anchor.1 as f32 / base_h * win_h;
+                        let rx = pos.0 - lx;
+                        let ry = pos.1 - ly;
+                        let (tw, th) = edit.text_size(engine);
+                        if rx >= -4.0 && ry >= -2.0 && rx <= tw + 4.0 && ry <= th + 2.0 {
+                            edit.place_cursor_from_point(
+                                engine,
+                                rx,
+                                ry,
+                                event.modifiers.shift,
+                            );
+                            placed = true;
+                        }
+                    }
+                }
+                if !placed {
+                    st.finish_text_edit();
+                }
             } else {
                 let c = st.content_pixel(pos, (win_w, win_h));
                 if let Some(tool) = st.active_tool {
                     let factor = st.base_w as f32 / win_w;
                     if tool == Tool::Text {
-                        st.text_edit = Some(PinTextEdit {
-                            anchor: c,
-                            factor,
-                            text: String::new(),
-                            marked: None,
-                        });
+                        let now = now_ms();
+                        let double = now.saturating_sub(st.last_click_ms) < 400;
+                        st.last_click_ms = now;
+                        let reedited = double
+                            && st
+                                .hit_annotation(c)
+                                .map(|hit| st.begin_text_reedit(hit, factor))
+                                .unwrap_or(false);
+                        if !reedited {
+                            st.begin_text_edit(c, factor);
+                        }
                     } else {
                         let mut ps = st.style;
                         ps.stroke_width *= factor;
@@ -1356,18 +1538,34 @@ fn handle_pin_key(shared: &Rc<RefCell<PinState>>, event: &KeyDownEvent, window: 
     {
         let mut st = shared.borrow_mut();
         if st.text_edit.is_some() {
-            match key.as_str() {
-                "escape" | "esc" => st.text_edit = None,
-                "enter" => st.finish_text_edit(),
-                "backspace" | "delete" => {
-                    if let Some(edit) = st.text_edit.as_mut() {
-                        if edit.marked.take().is_none() {
-                            edit.text.pop();
-                        }
-                    }
+            let mods_k = crate::text_edit::KeyMods {
+                shift: mods.shift,
+                ctrl: mods.control,
+                platform: mods.platform,
+                alt: mods.alt,
+            };
+            let clipboard = if (mods.control || mods.platform) && key == "v" {
+                cx.read_from_clipboard().and_then(|item| item.text())
+            } else {
+                None
+            };
+            let outcome = match st.text_edit.as_mut() {
+                Some(edit) => crate::text_edit::on_key(edit, &key, mods_k, clipboard.as_deref()),
+                None => crate::text_edit::KeyOutcome::Unhandled,
+            };
+            match outcome {
+                crate::text_edit::KeyOutcome::Commit => st.finish_text_edit(),
+                crate::text_edit::KeyOutcome::Cancel => st.text_edit = None,
+                crate::text_edit::KeyOutcome::Copy(s) => {
+                    cx.write_to_clipboard(ClipboardItem::new_string(s));
                 }
-                _ => {}
+                crate::text_edit::KeyOutcome::Cut(s) => {
+                    cx.write_to_clipboard(ClipboardItem::new_string(s));
+                }
+                crate::text_edit::KeyOutcome::Changed | crate::text_edit::KeyOutcome::Unhandled => {}
             }
+            drop(st);
+            notify_pin(shared, cx);
             return;
         }
         if key == "escape" || key == "esc" {
@@ -1386,28 +1584,12 @@ fn handle_pin_key(shared: &Rc<RefCell<PinState>>, event: &KeyDownEvent, window: 
             }
         } else if modifier && key == "z" {
             if mods.shift {
-                if let Some(a) = st.undone.pop() {
-                    st.annotations.push(Item {
-                        annotation: a,
-                        layer: None,
-                        image: None,
-                    });
-                    let idx = st.annotations.len() - 1;
-                    st.refresh_layer(idx);
-                }
-            } else if let Some(item) = st.annotations.pop() {
-                st.undone.push(item.annotation);
+                st.redo();
+            } else {
+                st.undo();
             }
         } else if modifier && key == "y" {
-            if let Some(a) = st.undone.pop() {
-                st.annotations.push(Item {
-                    annotation: a,
-                    layer: None,
-                    image: None,
-                });
-                let idx = st.annotations.len() - 1;
-                st.refresh_layer(idx);
-            }
+            st.redo();
         } else if mods.alt {
             // Alt 组合交给全局 Alt+P 恢复穿透
         } else if st.annotating && key == "space" {
@@ -1453,6 +1635,16 @@ fn handle_pin_key(shared: &Rc<RefCell<PinState>>, event: &KeyDownEvent, window: 
     }
 }
 
+impl PinView {
+    /// 文字编辑区域在窗口逻辑坐标中的左上角
+    fn edit_origin(st: &PinState, edit: &crate::toolbar::TextEdit, win_w: f32, win_h: f32) -> (f32, f32) {
+        (
+            edit.anchor.0 as f32 / st.base_w.max(1) as f32 * win_w,
+            edit.anchor.1 as f32 / st.base_h.max(1) as f32 * win_h,
+        )
+    }
+}
+
 impl EntityInputHandler for PinView {
     fn text_for_range(
         &mut self,
@@ -1463,10 +1655,7 @@ impl EntityInputHandler for PinView {
     ) -> Option<String> {
         let st = self.shared.borrow();
         let edit = st.text_edit.as_ref()?;
-        let total = edit.text.encode_utf16().count();
-        let s = crate::toolbar::utf16_to_byte(&edit.text, range.start.min(total));
-        let e = crate::toolbar::utf16_to_byte(&edit.text, range.end.min(total)).max(s);
-        Some(edit.text[s..e].to_string())
+        Some(edit.text_for_range(range))
     }
 
     fn selected_text_range(
@@ -1477,11 +1666,8 @@ impl EntityInputHandler for PinView {
     ) -> Option<UTF16Selection> {
         let st = self.shared.borrow();
         let edit = st.text_edit.as_ref()?;
-        let len = edit.text.encode_utf16().count();
-        Some(UTF16Selection {
-            range: len..len,
-            reversed: false,
-        })
+        let (range, reversed) = edit.utf16_selection();
+        Some(UTF16Selection { range, reversed })
     }
 
     fn marked_text_range(
@@ -1508,16 +1694,7 @@ impl EntityInputHandler for PinView {
         cx: &mut Context<Self>,
     ) {
         if let Some(edit) = self.shared.borrow_mut().text_edit.as_mut() {
-            let tmp = crate::toolbar::TextEdit {
-                anchor: edit.anchor,
-                scale: 1.0,
-                text: std::mem::take(&mut edit.text),
-                marked: edit.marked.take(),
-            };
-            let mut tmp = tmp;
-            crate::toolbar::text_replace(&mut tmp, range_utf16, text, None);
-            edit.text = tmp.text;
-            edit.marked = tmp.marked;
+            edit.replace(range_utf16, text, None);
         }
         cx.notify();
     }
@@ -1531,42 +1708,72 @@ impl EntityInputHandler for PinView {
         cx: &mut Context<Self>,
     ) {
         if let Some(edit) = self.shared.borrow_mut().text_edit.as_mut() {
-            let mut tmp = crate::toolbar::TextEdit {
-                anchor: edit.anchor,
-                scale: 1.0,
-                text: std::mem::take(&mut edit.text),
-                marked: edit.marked.take(),
-            };
-            crate::toolbar::text_replace(&mut tmp, range_utf16, new_text, new_selected_range);
-            edit.text = tmp.text;
-            edit.marked = tmp.marked;
+            edit.replace(range_utf16, new_text, new_selected_range);
         }
         cx.notify();
     }
 
     fn bounds_for_range(
         &mut self,
-        _range_utf16: Range<usize>,
+        range_utf16: Range<usize>,
         element_bounds: Bounds<gpui::Pixels>,
-        _window: &mut Window,
+        window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<Bounds<gpui::Pixels>> {
+        let (win_w, win_h) = win_size(window);
+        let st = self.shared.borrow();
+        let edit = st.text_edit.as_ref()?;
+        let (lx, ly) = Self::edit_origin(&st, edit, win_w, win_h);
+        let mut engine = TextEngine::new();
+        let rect = edit.range_rect(&mut engine, range_utf16);
         Some(Bounds {
             origin: point(
-                element_bounds.origin.x + px(8.0),
-                element_bounds.origin.y + px(8.0),
+                element_bounds.origin.x + px(lx + rect.0),
+                element_bounds.origin.y + px(ly + rect.1),
             ),
-            size: size(px(2.0), px(18.0)),
+            size: size(px(rect.2), px(rect.3)),
         })
     }
 
     fn character_index_for_point(
         &mut self,
-        _point: gpui::Point<gpui::Pixels>,
+        point: gpui::Point<gpui::Pixels>,
+        window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<usize> {
+        let (win_w, win_h) = win_size(window);
+        let st = self.shared.borrow();
+        let edit = st.text_edit.as_ref()?;
+        let (lx, ly) = Self::edit_origin(&st, edit, win_w, win_h);
+        let mut engine = TextEngine::new();
+        Some(edit.point_to_utf16(
+            &mut engine,
+            point.x.as_f32() - lx,
+            point.y.as_f32() - ly,
+        ))
+    }
+
+    fn set_selected_text_range(
+        &mut self,
+        range_utf16: Range<usize>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(edit) = self.shared.borrow_mut().text_edit.as_mut() {
+            let len = edit.utf16_len();
+            edit.selection_anchor = range_utf16.start.min(len);
+            edit.cursor = range_utf16.end.min(len);
+        }
+        cx.notify();
+    }
+
+    fn text_length_utf16(
+        &mut self,
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<usize> {
-        None
+        let st = self.shared.borrow();
+        Some(st.text_edit.as_ref()?.utf16_len())
     }
 }
 
@@ -1626,6 +1833,7 @@ pub fn run(args: Vec<String>) {
         active_tool: None,
         style: Style::default(),
         annotations: Vec::new(),
+        undo_ops: Vec::new(),
         undone: Vec::new(),
         draft: None,
         text_edit: None,
@@ -1792,6 +2000,7 @@ mod tests {
             active_tool: None,
             style: Style::default(),
             annotations: Vec::new(),
+            undo_ops: Vec::new(),
             undone: Vec::new(),
             draft: None,
             text_edit: None,

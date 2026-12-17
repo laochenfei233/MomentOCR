@@ -4484,6 +4484,7 @@ dependencies = [
  "serde_json",
  "smallvec",
  "smol",
+ "unicode-segmentation",
 ]
 
 [[package]]

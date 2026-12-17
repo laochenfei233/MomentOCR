@@ -3,7 +3,6 @@ use crate::annotate::{
     STROKE_WIDTHS,
 };
 use overlay_proto::{FrameShm, MonitorFrame, Rect, SharedImage};
-use std::ops::Range;
 use std::sync::Arc;
 
 pub const TOOLBAR_H: f32 = 34.0;
@@ -17,15 +16,7 @@ pub struct Item {
     pub image: Option<Arc<gpui::RenderImage>>,
 }
 
-pub struct TextEdit {
-    /// 全局物理坐标（文本左上角）
-    pub anchor: (f64, f64),
-    /// 创建该文字标注的显示器缩放因子（逻辑字号换算为物理像素）
-    pub scale: f32,
-    pub text: String,
-    /// UTF-16 range of IME marked text
-    pub marked: Option<Range<usize>>,
-}
+pub use crate::text_edit::TextEdit;
 
 pub struct HistoryView {
     pub image: Arc<gpui::RenderImage>,
@@ -134,13 +125,21 @@ impl ToolbarLayout {
     }
 }
 
+#[derive(Clone)]
+pub enum HistoryOp {
+    Add { index: usize, annotation: Annotation },
+    Delete { index: usize, annotation: Annotation },
+    Replace { index: usize, before: Annotation, after: Annotation },
+}
+
 pub struct ToolbarState {
     pub enabled: bool,
     pub selection: Option<Rect>,
     pub active_tool: Option<Tool>,
     pub style: Style,
     pub annotations: Vec<Item>,
-    pub undone: Vec<Annotation>,
+    pub undo_ops: Vec<HistoryOp>,
+    pub undone: Vec<HistoryOp>,
     pub draft: Option<Annotation>,
     pub selected: Option<usize>,
     pub picking: bool,
@@ -157,6 +156,7 @@ pub struct ToolbarState {
     pub pending_shms: Vec<FrameShm>,
     pub engine: TextEngine,
     pub last_click_ms: u64,
+    pub last_click_pos: Option<(f64, f64)>,
     pub show_color_picker: bool,
     pub show_style_panel: bool,
 }
@@ -175,6 +175,7 @@ impl ToolbarState {
             active_tool: None,
             style: Style::default(),
             annotations: Vec::new(),
+            undo_ops: Vec::new(),
             undone: Vec::new(),
             draft: None,
             selected: None,
@@ -192,6 +193,7 @@ impl ToolbarState {
             pending_shms: Vec::new(),
             engine: TextEngine::new(),
             last_click_ms: 0,
+            last_click_pos: None,
             show_color_picker: false,
             show_style_panel: false,
         }
@@ -201,10 +203,15 @@ impl ToolbarState {
         self.history.is_some()
     }
 
+    pub fn reset_history(&mut self) {
+        self.undo_ops.clear();
+        self.undone.clear();
+    }
+
     pub fn reset_frame_state(&mut self) {
         self.selection = None;
         self.annotations.clear();
-        self.undone.clear();
+        self.reset_history();
         self.draft = None;
         self.selected = None;
         self.text_edit = None;
@@ -223,12 +230,14 @@ impl ToolbarState {
 
     pub fn add_annotation(&mut self, a: Annotation, tiles: &[annotate::SourceTile]) {
         self.undone.clear();
+        let index = self.annotations.len();
         self.annotations.push(Item {
-            annotation: a,
+            annotation: a.clone(),
             layer: None,
             image: None,
         });
-        self.refresh_item(self.annotations.len() - 1, tiles);
+        self.refresh_item(index, tiles);
+        self.undo_ops.push(HistoryOp::Add { index, annotation: a });
     }
 
     pub fn refresh_item(&mut self, idx: usize, tiles: &[annotate::SourceTile]) {
@@ -248,24 +257,67 @@ impl ToolbarState {
         }
     }
 
-    pub fn undo(&mut self) -> bool {
-        let Some(item) = self.annotations.pop() else {
+    pub fn undo(&mut self, tiles: &[annotate::SourceTile]) -> bool {
+        let Some(op) = self.undo_ops.pop() else {
             return false;
         };
-        self.undone.push(item.annotation);
-        self.selected = None;
+        match &op {
+            HistoryOp::Add { index, .. } => {
+                if self.annotations.is_empty() {
+                    self.undo_ops.push(op);
+                    return false;
+                }
+                let idx = (*index).min(self.annotations.len() - 1);
+                self.annotations.remove(idx);
+                self.selected = None;
+            }
+            HistoryOp::Delete { index, annotation } => {
+                let idx = (*index).min(self.annotations.len());
+                self.annotations.insert(
+                    idx,
+                    Item { annotation: annotation.clone(), layer: None, image: None },
+                );
+                self.refresh_item(idx, tiles);
+                self.selected = Some(idx);
+            }
+            HistoryOp::Replace { index, before, .. } => {
+                if *index < self.annotations.len() {
+                    self.annotations[*index].annotation = before.clone();
+                    self.refresh_item(*index, tiles);
+                }
+            }
+        }
+        self.undone.push(op);
         true
     }
 
-    pub fn redo(&mut self) -> bool {
-        let Some(a) = self.undone.pop() else {
+    pub fn redo(&mut self, tiles: &[annotate::SourceTile]) -> bool {
+        let Some(op) = self.undone.pop() else {
             return false;
         };
-        self.annotations.push(Item {
-            annotation: a,
-            layer: None,
-            image: None,
-        });
+        match &op {
+            HistoryOp::Add { index, annotation } => {
+                let idx = (*index).min(self.annotations.len());
+                self.annotations.insert(
+                    idx,
+                    Item { annotation: annotation.clone(), layer: None, image: None },
+                );
+                self.refresh_item(idx, tiles);
+            }
+            HistoryOp::Delete { index, .. } => {
+                if *index < self.annotations.len() {
+                    self.annotations.remove(*index);
+                    self.selected = None;
+                }
+            }
+            HistoryOp::Replace { index, after, .. } => {
+                if *index < self.annotations.len() {
+                    self.annotations[*index].annotation = after.clone();
+                    self.refresh_item(*index, tiles);
+                }
+            }
+        }
+        self.undo_ops.push(op);
         true
     }
 
@@ -273,12 +325,31 @@ impl ToolbarState {
         let Some(idx) = self.selected.take() else {
             return false;
         };
+        self.remove_annotation_at(idx)
+    }
+
+    fn remove_annotation_at(&mut self, idx: usize) -> bool {
         if idx >= self.annotations.len() {
             return false;
         }
         let item = self.annotations.remove(idx);
-        self.undone.push(item.annotation);
+        self.undone.clear();
+        self.undo_ops.push(HistoryOp::Delete { index: idx, annotation: item.annotation });
+        if self.selected == Some(idx) {
+            self.selected = None;
+        }
         true
+    }
+
+    pub fn replace_annotation(&mut self, idx: usize, a: Annotation, tiles: &[annotate::SourceTile]) {
+        if idx >= self.annotations.len() {
+            return;
+        }
+        let before = self.annotations[idx].annotation.clone();
+        self.annotations[idx].annotation = a.clone();
+        self.undone.clear();
+        self.undo_ops.push(HistoryOp::Replace { index: idx, before, after: a });
+        self.refresh_item(idx, tiles);
     }
 
     pub fn hit_annotation(&mut self, p: (f64, f64)) -> Option<usize> {
@@ -299,28 +370,86 @@ impl ToolbarState {
         self.refresh_item(idx, tiles);
     }
 
+    pub fn begin_text_edit(&mut self, anchor: (f64, f64), scale: f32) {
+        self.text_edit = Some(TextEdit::new(anchor, scale, self.style, None));
+    }
+
+    pub fn is_double_click(&mut self, p: (f64, f64), now: u64) -> bool {
+        let double = now.saturating_sub(self.last_click_ms) < 400
+            && self
+                .last_click_pos
+                .map(|lp| (lp.0 - p.0).hypot(lp.1 - p.1) < 8.0)
+                .unwrap_or(false);
+        self.last_click_ms = now;
+        self.last_click_pos = Some(p);
+        double
+    }
+
+    /// 双击已有文字标注：保留原样式与位置进入重编辑
+    pub fn begin_text_reedit(&mut self, idx: usize, scale: f32) -> bool {
+        let Some(item) = self.annotations.get(idx) else {
+            return false;
+        };
+        let a = &item.annotation;
+        if a.tool != Tool::Text {
+            return false;
+        }
+        let s = scale.max(0.01);
+        let mut logical = self.style;
+        logical.color = a.color;
+        logical.stroke_width = a.stroke_width / s;
+        logical.opacity = a.opacity;
+        logical.font_size = a.font_size / s;
+        logical.font_family = a.font_family;
+        logical.bold = a.bold;
+        logical.italic = a.italic;
+        self.text_edit = Some(TextEdit::from_existing(
+            a.start,
+            scale,
+            logical,
+            Some(idx),
+            a.text.clone(),
+        ));
+        self.selected = None;
+        true
+    }
+
+    pub fn cancel_text_edit(&mut self) {
+        self.text_edit = None;
+    }
+
     pub fn finish_text_edit(&mut self, tiles: &[annotate::SourceTile]) -> bool {
         let Some(edit) = self.text_edit.take() else {
             return false;
         };
-        let text = edit.text.trim_end_matches('\n').to_string();
+        let text = edit.commit_text();
+        let existing = edit.edit_index.filter(|i| *i < self.annotations.len());
         if text.is_empty() {
+            if let Some(idx) = existing {
+                return self.remove_annotation_at(idx);
+            }
             return false;
         }
-        let mut physical = self.style;
+        let mut physical = edit.style;
         physical.font_size *= edit.scale;
         physical.stroke_width *= edit.scale;
         let mut a = Annotation::new(Tool::Text, edit.anchor, &physical);
         a.text = text;
         a.end = edit.anchor;
-        self.add_annotation(a, tiles);
+        match existing {
+            Some(idx) => self.replace_annotation(idx, a, tiles),
+            None => self.add_annotation(a, tiles),
+        }
         true
     }
 
     pub fn layers(&self) -> Vec<Layer> {
+        let editing = self.text_edit.as_ref().and_then(|e| e.edit_index);
         self.annotations
             .iter()
-            .filter_map(|item| item.layer.clone())
+            .enumerate()
+            .filter(|(idx, _)| editing != Some(*idx))
+            .filter_map(|(_, item)| item.layer.clone())
             .collect()
     }
 
@@ -688,89 +817,11 @@ pub fn layout(
     })
 }
 
-pub fn utf16_to_byte(s: &str, utf16_idx: usize) -> usize {
-    let mut units = 0usize;
-    for (byte_idx, ch) in s.char_indices() {
-        if units >= utf16_idx {
-            return byte_idx;
-        }
-        units += ch.len_utf16();
-    }
-    s.len()
-}
-
-pub fn byte_to_utf16(s: &str, byte_idx: usize) -> usize {
-    s.char_indices()
-        .take_while(|(i, _)| *i < byte_idx.min(s.len()))
-        .map(|(_, c)| c.len_utf16())
-        .sum()
-}
-
-pub fn text_replace(
-    edit: &mut TextEdit,
-    range_utf16: Option<Range<usize>>,
-    new_text: &str,
-    new_selected_range: Option<Range<usize>>,
-) {
-    let len_utf16 = edit.text.encode_utf16().count();
-    let range = range_utf16.unwrap_or(len_utf16..len_utf16);
-    let start = utf16_to_byte(&edit.text, range.start.min(len_utf16));
-    let end = utf16_to_byte(&edit.text, range.end.min(len_utf16)).max(start);
-    let mut updated = String::with_capacity(edit.text.len() + new_text.len());
-    updated.push_str(&edit.text[..start]);
-    updated.push_str(new_text);
-    updated.push_str(&edit.text[end..]);
-    edit.text = updated;
-    edit.marked = new_selected_range.map(|r| {
-        let base = byte_to_utf16(&edit.text, start);
-        let inserted_utf16 = new_text.encode_utf16().count();
-        let m_start = r.start.min(inserted_utf16);
-        let m_end = r.end.min(inserted_utf16);
-        base + m_start..base + m_end
-    });
-}
+pub use crate::text_edit::{text_replace, utf16_to_byte};
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn utf16_helpers_handle_chinese_and_emoji() {
-        let s = "a中😀b";
-        // a=1, 中=1, 😀=2, b=1 -> 5 code units
-        assert_eq!(s.encode_utf16().count(), 5);
-        assert_eq!(utf16_to_byte(s, 0), 0);
-        assert_eq!(utf16_to_byte(s, 1), 1);
-        assert_eq!(utf16_to_byte(s, 2), 4);
-        assert_eq!(utf16_to_byte(s, 4), 8);
-        assert_eq!(utf16_to_byte(s, 5), 9);
-        assert_eq!(byte_to_utf16(s, 4), 2);
-        assert_eq!(byte_to_utf16(s, 9), 5);
-    }
-
-    #[test]
-    fn text_replace_supports_ime_marked_then_commit() {
-        let mut edit = TextEdit {
-            anchor: (0.0, 0.0),
-            scale: 1.0,
-            text: String::new(),
-            marked: None,
-        };
-        // 输入拼音预编辑 nihao
-        text_replace(&mut edit, None, "nihao", Some(0..5));
-        assert_eq!(edit.text, "nihao");
-        assert_eq!(edit.marked, Some(0..5));
-        // 替换为“你好”并提交
-        text_replace(&mut edit, Some(0..5), "你好", None);
-        assert_eq!(edit.text, "你好");
-        assert_eq!(edit.marked, None);
-        // 追加 emoji（代理对）
-        text_replace(&mut edit, None, "😀", Some(0..2));
-        assert_eq!(edit.text, "你好😀");
-        assert_eq!(edit.marked, Some(2..4));
-        text_replace(&mut edit, Some(2..4), "", None);
-        assert_eq!(edit.text, "你好");
-    }
 
     #[test]
     fn layout_flips_above_when_selection_near_bottom() {
@@ -807,11 +858,82 @@ mod tests {
         a.end = (10.0, 10.0);
         state.add_annotation(a, &tiles);
         assert_eq!(state.annotations.len(), 1);
-        assert!(state.undo());
+        assert!(state.undo(&tiles));
         assert_eq!(state.annotations.len(), 0);
         assert_eq!(state.undone.len(), 1);
-        assert!(state.redo());
+        assert!(state.redo(&tiles));
         assert_eq!(state.annotations.len(), 1);
         assert_eq!(state.undone.len(), 0);
+    }
+
+    #[test]
+    fn text_reedit_preserves_style_position_and_one_history_step() {
+        let mut state = ToolbarState::new(true);
+        let tiles: Vec<annotate::SourceTile> = Vec::new();
+        let mut st = Style::default();
+        st.color = [0x00, 0x7A, 0xFF];
+        st.font_size = 24.0;
+        st.bold = true;
+        state.style = st;
+        state.begin_text_edit((10.0, 20.0), 2.0);
+        state.text_edit.as_mut().unwrap().replace(None, "第一版", None);
+        assert!(state.finish_text_edit(&tiles));
+        assert_eq!(state.annotations.len(), 1);
+        assert_eq!(state.annotations[0].annotation.font_size, 48.0);
+        // 工具栏样式改了也不影响重编辑对象
+        state.style.font_size = 16.0;
+        state.style.color = [0, 0, 0];
+        assert!(state.begin_text_reedit(0, 2.0));
+        {
+            let edit = state.text_edit.as_mut().unwrap();
+            assert_eq!(edit.style.font_size, 24.0);
+            assert_eq!(edit.style.color, [0x00, 0x7A, 0xFF]);
+            assert_eq!(edit.text, "第一版");
+            edit.select_all();
+            edit.replace(None, "第二版", None);
+        }
+        // 编辑中旧对象不参与合图
+        assert!(state.layers().is_empty());
+        assert!(state.finish_text_edit(&tiles));
+        assert_eq!(state.annotations.len(), 1);
+        assert_eq!(state.annotations[0].annotation.text, "第二版");
+        assert_eq!(state.annotations[0].annotation.font_size, 48.0);
+        assert_eq!(state.annotations[0].annotation.start, (10.0, 20.0));
+        // 撤销回到第一版，重做回到第二版
+        assert!(state.undo(&tiles));
+        assert_eq!(state.annotations[0].annotation.text, "第一版");
+        assert!(state.redo(&tiles));
+        assert_eq!(state.annotations[0].annotation.text, "第二版");
+    }
+
+    #[test]
+    fn clearing_reedited_text_deletes_with_undo() {
+        let mut state = ToolbarState::new(true);
+        let tiles: Vec<annotate::SourceTile> = Vec::new();
+        state.begin_text_edit((1.0, 2.0), 1.0);
+        state.text_edit.as_mut().unwrap().replace(None, "文字", None);
+        assert!(state.finish_text_edit(&tiles));
+        assert!(state.begin_text_reedit(0, 1.0));
+        state.text_edit.as_mut().unwrap().replace(Some(0..2), "", None);
+        assert!(state.finish_text_edit(&tiles));
+        assert!(state.annotations.is_empty());
+        assert!(state.undo(&tiles));
+        assert_eq!(state.annotations.len(), 1);
+        assert_eq!(state.annotations[0].annotation.text, "文字");
+    }
+
+    #[test]
+    fn cancel_reedit_keeps_original() {
+        let mut state = ToolbarState::new(true);
+        let tiles: Vec<annotate::SourceTile> = Vec::new();
+        state.begin_text_edit((1.0, 2.0), 1.0);
+        state.text_edit.as_mut().unwrap().replace(None, "原文", None);
+        assert!(state.finish_text_edit(&tiles));
+        assert!(state.begin_text_reedit(0, 1.0));
+        state.text_edit.as_mut().unwrap().replace(Some(0..2), "改", None);
+        state.cancel_text_edit();
+        assert_eq!(state.annotations.len(), 1);
+        assert_eq!(state.annotations[0].annotation.text, "原文");
+        assert_eq!(state.undo_ops.len(), 1);
     }
 }
