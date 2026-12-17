@@ -332,10 +332,15 @@ mod mac {
                 },
             );
             let line_height = (font_size * 1.25).max(font_size + 2.0) as f64;
+            // 所有行共用同一条基线度量（取代表字符的 ascent），避免中英文/emoji
+            // 回退字体 ascent 不同导致同一文本块内每行基线高低不一
+            let (reference_line, reference_ascent) =
+                make_line("国Mg", font_size, family, bold, italic, color, opacity);
+            CFRelease(reference_line);
             for (i, line_text) in text.split('\n').enumerate() {
-                let (line, ascent) =
+                let (line, _ascent) =
                     make_line(line_text, font_size, family, bold, italic, color, opacity);
-                let baseline = i as f64 * line_height + ascent + 1.0;
+                let baseline = i as f64 * line_height + reference_ascent + 1.0;
                 CGContextSetTextPosition(ctx, 1.0, baseline);
                 CTLineDraw(line, ctx);
                 CFRelease(line);

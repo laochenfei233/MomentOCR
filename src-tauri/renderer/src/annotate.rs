@@ -255,29 +255,37 @@ impl Annotation {
             Tool::Line => {
                 let (x0, y0) = to_local(self.start.0, self.start.1);
                 let (x1, y1) = to_local(self.end.0, self.end.1);
-                stroke_segment(&mut pixels, w, h, (x0, y0), (x1, y1), self.stroke_width, self.color, self.opacity);
+                stroke_segments(
+                    &mut pixels,
+                    w,
+                    h,
+                    &[((x0, y0), (x1, y1))],
+                    self.stroke_width,
+                    self.color,
+                    self.opacity,
+                );
             }
             Tool::Arrow => {
                 let (x0, y0) = to_local(self.start.0, self.start.1);
                 let (x1, y1) = to_local(self.end.0, self.end.1);
-                stroke_segment(&mut pixels, w, h, (x0, y0), (x1, y1), self.stroke_width, self.color, self.opacity);
                 let dx = x1 - x0;
                 let dy = y1 - y0;
                 let angle = dy.atan2(dx);
                 let head = 15.0 * (self.stroke_width.max(3.0) as f64 / 3.0);
+                let mut segs = vec![((x0, y0), (x1, y1))];
                 for sign in [-1.0f64, 1.0] {
                     let a = angle + sign * std::f64::consts::FRAC_PI_6;
-                    stroke_segment(
-                        &mut pixels,
-                        w,
-                        h,
-                        (x1, y1),
-                        (x1 - head * a.cos(), y1 - head * a.sin()),
-                        self.stroke_width,
-                        self.color,
-                        self.opacity,
-                    );
+                    segs.push(((x1, y1), (x1 - head * a.cos(), y1 - head * a.sin())));
                 }
+                stroke_segments(
+                    &mut pixels,
+                    w,
+                    h,
+                    &segs,
+                    self.stroke_width,
+                    self.color,
+                    self.opacity,
+                );
             }
             Tool::Rectangle => {
                 let (x0, y0) = to_local(self.start.0.min(self.end.0), self.start.1.min(self.end.1));
@@ -404,16 +412,18 @@ fn set_pixel(buf: &mut [u8], w: u32, x: u32, y: u32, rgb: [u8; 3], alpha: f32) {
     buf[idx + 3] = (a * 255.0 + dst_a * inv).min(255.0).round() as u8;
 }
 
-fn stroke_segment(
-    buf: &mut [u8],
+/// 向覆盖率掩码写入一段圆头胶囊笔画，取最大值避免相邻段重叠处变深
+fn coverage_segment(
+    mask: &mut [u8],
     w: u32,
     h: u32,
     p0: (f64, f64),
     p1: (f64, f64),
     width: f32,
-    rgb: [u8; 3],
-    opacity: f32,
 ) {
+    if w == 0 || h == 0 {
+        return;
+    }
     let half = width.max(1.0) as f64 / 2.0;
     let min_x = ((p0.0.min(p1.0) - half - 1.0).floor() as i32).max(0);
     let max_x = ((p0.0.max(p1.0) + half + 1.0).ceil() as i32).min(w as i32 - 1);
@@ -436,8 +446,43 @@ fn stroke_segment(
             let dist = ((px - cx).powi(2) + (py - cy).powi(2)).sqrt();
             let coverage = (half + 0.5 - dist).clamp(0.0, 1.0) as f32;
             if coverage > 0.0 {
-                set_pixel(buf, w, x as u32, y as u32, rgb, opacity * coverage);
+                let v = (coverage * 255.0).round().clamp(0.0, 255.0) as u8;
+                let idx = y as usize * w as usize + x as usize;
+                if v > mask[idx] {
+                    mask[idx] = v;
+                }
             }
+        }
+    }
+}
+
+/// 一组线段共用一份覆盖率掩码，最后按像素混合一次：
+/// 这样折线拐点、箭头尖端、闭合矩形/椭圆都不会因重复叠加出现一串深浅不一的圆点。
+#[allow(clippy::too_many_arguments)]
+fn stroke_segments(
+    buf: &mut [u8],
+    w: u32,
+    h: u32,
+    segments: &[((f64, f64), (f64, f64))],
+    width: f32,
+    rgb: [u8; 3],
+    opacity: f32,
+) {
+    if segments.is_empty() || w == 0 || h == 0 {
+        return;
+    }
+    let mut mask = vec![0u8; w as usize * h as usize];
+    for &(p0, p1) in segments {
+        coverage_segment(&mut mask, w, h, p0, p1, width);
+    }
+    for y in 0..h {
+        let row = y as usize * w as usize;
+        for x in 0..w {
+            let m = mask[row + x as usize];
+            if m == 0 {
+                continue;
+            }
+            set_pixel(buf, w, x, y, rgb, opacity * (m as f32 / 255.0));
         }
     }
 }
@@ -456,12 +501,11 @@ fn stroke_polyline(
         return;
     }
     if pts.len() == 1 {
-        stroke_segment(buf, w, h, pts[0], pts[0], width, rgb, opacity);
+        stroke_segments(buf, w, h, &[(pts[0], pts[0])], width, rgb, opacity);
         return;
     }
-    for pair in pts.windows(2) {
-        stroke_segment(buf, w, h, pair[0], pair[1], width, rgb, opacity);
-    }
+    let segs: Vec<((f64, f64), (f64, f64))> = pts.windows(2).map(|p| (p[0], p[1])).collect();
+    stroke_segments(buf, w, h, &segs, width, rgb, opacity);
 }
 
 pub enum TilePixels {
@@ -713,5 +757,38 @@ mod tests {
         let highlighter = Annotation::new(Tool::Highlighter, (0.0, 0.0), &style);
         assert!(highlighter.effective_stroke() >= 20.0);
         assert!(highlighter.alpha() < 1.0);
+    }
+
+    #[test]
+    fn polyline_joint_has_no_double_blended_bead() {
+        let (w, h) = (40u32, 20u32);
+        let color = [0xFF, 0x3B, 0x30];
+        let mut single = vec![0u8; (w * h * 4) as usize];
+        stroke_segments(
+            &mut single,
+            w,
+            h,
+            &[((2.0, 10.0), (38.0, 10.0))],
+            8.0,
+            color,
+            0.4,
+        );
+        let mut jointed = vec![0u8; (w * h * 4) as usize];
+        let segs: Vec<((f64, f64), (f64, f64))> = (0..8)
+            .map(|i| {
+                let x0 = 2.0 + 36.0 * i as f64 / 8.0;
+                let x1 = 2.0 + 36.0 * (i + 1) as f64 / 8.0;
+                ((x0, 10.0), (x1, 10.0))
+            })
+            .collect();
+        stroke_segments(&mut jointed, w, h, &segs, 8.0, color, 0.4);
+        // 折线内部每个像素与单段笔画完全一致：不会在接缝处叠加出更深的圆点
+        for x in 5..35u32 {
+            let i = ((10 * w + x) * 4) as usize;
+            assert_eq!(single[i + 3], jointed[i + 3], "alpha at x={x}");
+            assert_eq!(single[i], jointed[i], "blue at x={x}");
+        }
+        let center = ((10 * w + 20) * 4) as usize;
+        assert_eq!(single[center + 3], (0.4f32 * 255.0).round() as u8);
     }
 }

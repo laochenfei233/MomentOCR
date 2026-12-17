@@ -2181,29 +2181,49 @@ fn paint_canvas(bounds: Bounds<gpui::Pixels>, shared: &Shared, idx: usize, windo
 struct TextOverlay {
     lx: f32,
     ly: f32,
-    text: String,
-    font_size: f32,
-    color: [u8; 3],
-    opacity: f32,
+    image: Arc<RenderImage>,
+    w: f32,
+    h: f32,
     caret: (f32, f32, f32, f32),
+    caret_color: [u8; 3],
+    caret_opacity: f32,
 }
 
 fn text_edit_overlay(shared: &Shared, idx: usize) -> Option<TextOverlay> {
     let mut guard = shared.session.borrow_mut();
     let session = guard.as_mut()?;
     let frame = session.monitors.get(idx)?.frame.clone();
-    let edit = session.toolbar.text_edit.as_ref()?;
     let scale = frame.scale.max(0.01) as f32;
-    let lx = (edit.anchor.0 - frame.x as f64) as f32 / scale;
-    let ly = (edit.anchor.1 - frame.y as f64) as f32 / scale;
-    let logical_w = frame.width as f32 / scale;
-    let logical_h = frame.height as f32 / scale;
-    if lx < 0.0 || ly < 0.0 || lx > logical_w || ly > logical_h {
-        return None;
+    let (lx, ly, style, cursor, text) = {
+        let edit = session.toolbar.text_edit.as_ref()?;
+        let lx = (edit.anchor.0 - frame.x as f64) as f32 / scale;
+        let ly = (edit.anchor.1 - frame.y as f64) as f32 / scale;
+        let logical_w = frame.width as f32 / scale;
+        let logical_h = frame.height as f32 / scale;
+        if lx < 0.0 || ly < 0.0 || lx > logical_w || ly > logical_h {
+            return None;
+        }
+        (lx, ly, edit.style, edit.cursor, edit.text.clone())
+    };
+    // 预览直接用与合图相同的栅格化路径（物理字号），保证编辑中与提交后排版一致
+    let physical_fs = style.font_size * scale;
+    let (tw, th, pixels) = session.toolbar.engine.rasterize(
+        &text,
+        physical_fs,
+        style.font_family,
+        style.bold,
+        style.italic,
+        style.color,
+        style.opacity,
+    );
+    let image = annotate::Layer {
+        x: 0.0,
+        y: 0.0,
+        width: tw,
+        height: th,
+        pixels,
     }
-    let style = edit.style;
-    let cursor = edit.cursor;
-    let text = edit.text.clone();
+    .to_image();
     let caret = session
         .toolbar
         .text_edit
@@ -2213,11 +2233,12 @@ fn text_edit_overlay(shared: &Shared, idx: usize) -> Option<TextOverlay> {
     Some(TextOverlay {
         lx,
         ly,
-        text,
-        font_size: style.font_size,
-        color: style.color,
-        opacity: style.opacity,
+        image,
+        w: tw as f32 / scale,
+        h: th as f32 / scale,
         caret,
+        caret_color: style.color,
+        caret_opacity: style.opacity,
     })
 }
 
@@ -2516,7 +2537,7 @@ impl Render for MonitorView {
                 }
             }
             if let Some(ov) = ui.text_edit {
-                let text_color = rgba_color(ov.color, ov.opacity.clamp(0.05, 1.0));
+                let text_color = rgba_color(ov.caret_color, ov.caret_opacity.clamp(0.05, 1.0));
                 let (cx, cy, _, ch) = ov.caret;
                 let caret = div()
                     .absolute()
@@ -2531,13 +2552,12 @@ impl Render for MonitorView {
                         .left(px(ov.lx))
                         .top(px(ov.ly))
                         .child(
-                            div()
+                            gpui::img(ov.image)
                                 .absolute()
                                 .left(px(0.0))
                                 .top(px(0.0))
-                                .text_size(px(ov.font_size))
-                                .text_color(text_color)
-                                .child(ov.text.clone()),
+                                .w(px(ov.w))
+                                .h(px(ov.h)),
                         )
                         .child(caret),
                 );

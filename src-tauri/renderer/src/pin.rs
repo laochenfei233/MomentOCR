@@ -1121,11 +1121,33 @@ impl Render for PinView {
         }
         if let Some(edit) = &st.text_edit {
             let (win_w, win_h) = win_size(window);
-            let x = edit.anchor.0 as f32 / st.base_w as f32 * win_w;
-            let y = edit.anchor.1 as f32 / st.base_h as f32 * win_h;
-            let mut measure_engine = TextEngine::new();
-            let caret = edit.caret_rect_at(&mut measure_engine, edit.cursor);
+            let base_w = st.base_w.max(1) as f32;
+            let base_h = st.base_h.max(1) as f32;
+            let x = edit.anchor.0 as f32 / base_w * win_w;
+            let y = edit.anchor.1 as f32 / base_h * win_h;
+            let mut text_engine = TextEngine::new();
             let style = edit.style;
+            let factor = edit.scale.max(0.01);
+            let (tw, th, pixels) = text_engine.rasterize(
+                &edit.text,
+                style.font_size * factor,
+                style.font_family,
+                style.bold,
+                style.italic,
+                style.color,
+                style.opacity,
+            );
+            let image = Layer {
+                x: 0.0,
+                y: 0.0,
+                width: tw,
+                height: th,
+                pixels,
+            }
+            .to_image();
+            let caret = edit.caret_rect_at(&mut text_engine, edit.cursor);
+            let w_logical = tw as f32 / factor;
+            let h_logical = th as f32 / factor;
             let alpha = (style.opacity.clamp(0.05, 1.0) * 255.0).round() as u32;
             let text_color = rgba(
                 ((style.color[0] as u32) << 24)
@@ -1140,13 +1162,12 @@ impl Render for PinView {
                     .left(px(x))
                     .top(px(y))
                     .child(
-                        div()
+                        gpui::img(image)
                             .absolute()
                             .left(px(0.0))
                             .top(px(0.0))
-                            .text_size(px(style.font_size))
-                            .text_color(text_color)
-                            .child(edit.text.clone()),
+                            .w(px(w_logical))
+                            .h(px(h_logical)),
                     )
                     .child(
                         div()
