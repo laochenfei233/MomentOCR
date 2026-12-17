@@ -6,6 +6,7 @@ mod scroll;
 mod text;
 mod text_edit;
 mod toolbar;
+mod viewer;
 
 use gpui::{
     canvas, div, fill, outline, point, prelude::*, px, rgb, rgba, size, App, Bounds,
@@ -2727,6 +2728,10 @@ fn main() {
     }
     if args.get(1).map(|s| s.as_str()) == Some("scroll") {
         scroll::run(args);
+        return;
+    }
+    if args.get(1).map(|s| s.as_str()) == Some("viewer") {
+        viewer::run(args);
         return;
     }
     if args.get(1).map(|s| s.as_str()) == Some("main") {
