@@ -18,6 +18,10 @@ commits: null
 
 进展（2026-12-17，T2–T6 部分实现）：新增 `overlay-proto` 的 `MainSettings`/`MainSnapshot`/`MainToApp`/`AppToMain` 协议与插件元数据；宿主新增 `main_state.rs`（设置/历史 JSON 持久化于应用数据目录 `gpui-main/`，文件权限 0600；旧 WebView localStorage 经 `gpui_legacy_state_needed` / `gpui_import_legacy_state` 一次性迁移并写 `migrated.flag`；快照对 `apiKey` 脱敏并保留已配置标记，保存时保留旧非空密钥；OCR 11 个引擎与翻译 10 个服务按原前端规则分派，复用既有 Rust 命令与文件读取白名单）和 `gpui_main.rs`（长驻 `renderer main` 子进程、快照广播、文件选择/识别/翻译/复制/历史/更新检查与安装/截图动作回主窗口/隐藏采集窗口确认与恢复、托盘与二次启动路由到 GPUI 主窗口、`MOMENTOCR_MAIN=webview` 回退）。`lib.rs` 在 macOS 且渲染器存在时默认切换到 GPUI 主窗口（先隐藏旧 WebView，需迁移时留作一次性导出后销毁），`snipaste-ocr` 与 `snipaste-error` 在 GPUI 主窗口模式下直接进入宿主编排。渲染器新增 `main_window.rs`（固定 920×700 窗口：四入口顶栏与菜单、更新横幅与快捷键告警、截图/文件/截图工具页、原文可编辑区与译文分栏及可拖动分割线、历史分页弹窗与恢复/清空、设置四页[通用/OCR/翻译/快捷键]与即时保存、中文输入法接入、标题栏拖动、截图前隐藏/恢复共享类型）。已通过：`overlay-proto` 3、`moment-renderer` 22、`moment-ocr --lib` 47（2 ignored）项测试，`cargo check --workspace --all-targets`，`npm run build`。已知简化/偏差：窗口不可缩放且编辑区无滚动条；设置中未纳入本地组件（Python 运行时/OCR/本地翻译模型）安装与模型列表拉取，仅保留插件参数与引擎切换；快捷键以文本组合串编辑而非按键录制；API Key 存于受应用数据权限保护的 JSON 文件而非系统钥匙串；迁移依赖旧 WebView 隐藏加载 120ms 后导出；GPU/WebView 主界面真机切换、托盘/快捷键/隐藏采集、输入法与更新安装均未实机验证；Windows/Linux 仍走 WebView 主窗口；独立评审与性能对比未做。
 
+## Report
+
+视觉还原（2026-12-17）：按旧版 WebView 设计还原主窗口——默认窗口 670×550（最小 500×400、可缩放），Feather 线性 SVG 图标（顶栏相机/文件夹/图片/翻译/☰ 菜单、底栏复制/设置、文件上传、关于页应用图标 Logo），浅色三栏布局（顶栏/结果/底栏），截图页蓝色主按钮、文件页 220px 侧栏拖放区与文件列表、截图工具页开始截图与最近截图/长截图卡片、识别结果头部/语言徽标/可编辑原文/可拖动分割线/独立翻译框、旧版历史记录弹窗、设置页左侧 200px 导航与白色卡片（常规/配置/截图/接口/快捷键/更新/关于，接口页双列避免溢出）、旧版更新横幅与配色字体。工具栏覆盖层改回浅色玻璃单行布局 + SVG 工具/操作图标/颜色圆点 + 配色与样式浮层；贴图窗口工具栏/右键菜单与长截图 HUD 改用旧版 SVG 图标。新增 `icon` 模块内嵌 SVG 渲染（gpui `svg().data(...)`）；`AppToMain` 增加 `ClearFiles`/`ClearCache`，选择文件后自动识别首张（与旧版一致）。已通过 `moment-renderer` 23 项、`moment-ocr --lib` 49 项（2 ignored）测试与 `npm run build`；已安装并确认 GPUI 主窗口 onscreen、670×550。未完成：窗口截图像素级视觉核对受本机会话权限限制未做，需实机目检；设置中本地组件安装/模型列表拉取仍省略。
+
 ## [S1] Problem
 
 当前 src/App.tsx 同时负责窗口、OCR 调度、历史、翻译和更新反馈。只替换界面会让隐藏的 React 页面继续承担业务；如果直接关掉页面，快捷键、旧数据和截图结果会失去接收者。目标是用户从框选到编辑、翻译、复制都能在原生界面完成，升级后无需重新配置。

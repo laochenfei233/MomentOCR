@@ -38,24 +38,26 @@ pub struct HistoryView {
 #[derive(Clone, Debug)]
 pub enum Btn {
     Tool(Tool),
+    Swatch,
+    StyleBtn,
     Undo,
     Redo,
-    LongScreenshot,
-    Pin,
     Save,
     Copy,
+    Pin,
+    LongScreenshot,
     Ocr,
     Cancel,
     Color(usize),
     Width(usize),
-    Opacity(usize),
     FontSize(usize),
     Bold,
     Italic,
+    Family(usize),
     ConfirmHistory(bool),
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct HitBox {
     pub x: f32,
     pub y: f32,
@@ -63,8 +65,13 @@ pub struct HitBox {
     pub h: f32,
     pub btn: Btn,
     pub active: bool,
+    pub disabled: bool,
     pub label: String,
+    pub icon: Option<&'static str>,
+    pub primary: bool,
     pub swatch: Option<[u8; 3]>,
+    pub circle: bool,
+    pub dot: Option<f32>,
 }
 
 pub struct ToolbarLayout {
@@ -74,33 +81,56 @@ pub struct ToolbarLayout {
     pub w: f32,
     pub h: f32,
     pub boxes: Vec<HitBox>,
+    pub popover_boxes: Vec<HitBox>,
+    pub popover_rects: Vec<(f32, f32, f32, f32)>,
+    pub decor_labels: Vec<(f32, f32, String)>,
     pub confirm_boxes: Vec<HitBox>,
 }
 
 impl ToolbarLayout {
     pub fn hit(&self, lx: f32, ly: f32) -> Option<Btn> {
-        for b in self.boxes.iter().chain(self.confirm_boxes.iter()) {
-            if b.label == "__panel__" {
-                continue;
+        let hit_box = |b: &HitBox| {
+            !b.disabled
+                && b.label != "__panel__"
+                && lx >= b.x
+                && ly >= b.y
+                && lx <= b.x + b.w
+                && ly <= b.y + b.h
+        };
+        for b in &self.popover_boxes {
+            if hit_box(b) {
+                return Some(b.btn.clone());
             }
-            if lx >= b.x && ly >= b.y && lx <= b.x + b.w && ly <= b.y + b.h {
+        }
+        for b in &self.confirm_boxes {
+            if hit_box(b) {
+                return Some(b.btn.clone());
+            }
+        }
+        for b in &self.boxes {
+            if hit_box(b) {
                 return Some(b.btn.clone());
             }
         }
         None
     }
 
-    /// 指针是否落在工具栏/确认面板空白处（吞掉点击，避免穿透到画布）
+    /// 指针是否落在工具栏/浮层/确认面板内（含空白处），用于吞掉穿透点击
     pub fn panel_contains(&self, lx: f32, ly: f32) -> bool {
-        let in_panel = lx >= self.x && ly >= self.y && lx <= self.x + self.w && ly <= self.y + self.h;
-        let in_confirm = self.confirm_boxes.iter().any(|b| {
-            b.label == "__panel__"
-                && lx >= b.x
-                && ly >= b.y
-                && lx <= b.x + b.w
-                && ly <= b.y + b.h
-        });
-        in_panel || in_confirm
+        let in_rect = |x: f32, y: f32, w: f32, h: f32| {
+            lx >= x && ly >= y && lx <= x + w && ly <= y + h
+        };
+        if in_rect(self.x, self.y, self.w, self.h) {
+            return true;
+        }
+        for (x, y, w, h) in &self.popover_rects {
+            if in_rect(*x, *y, *w, *h) {
+                return true;
+            }
+        }
+        self.confirm_boxes.iter().any(|b| {
+            b.label == "__panel__" && in_rect(b.x, b.y, b.w, b.h)
+        })
     }
 }
 
@@ -127,6 +157,8 @@ pub struct ToolbarState {
     pub pending_shms: Vec<FrameShm>,
     pub engine: TextEngine,
     pub last_click_ms: u64,
+    pub show_color_picker: bool,
+    pub show_style_panel: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -160,6 +192,8 @@ impl ToolbarState {
             pending_shms: Vec::new(),
             engine: TextEngine::new(),
             last_click_ms: 0,
+            show_color_picker: false,
+            show_style_panel: false,
         }
     }
 
@@ -179,6 +213,8 @@ impl ToolbarState {
         self.annot_drag = None;
         self.confirm_history = None;
         self.action_pending = false;
+        self.show_color_picker = false;
+        self.show_style_panel = false;
     }
 
     pub fn set_toast(&mut self, msg: impl Into<String>, now_ms: u64) {
@@ -333,7 +369,7 @@ pub fn owner_monitor(selection: Option<Rect>, monitors: &[MonitorFrame], cursor_
     cursor_monitor.min(monitors.len().saturating_sub(1))
 }
 
-/// 计算工具栏在指定显示器窗口内的逻辑像素布局
+/// 计算工具栏在指定显示器窗口内的逻辑像素布局（对齐旧版浅色玻璃单行工具栏 + 浮层）
 pub fn layout(
     state: &ToolbarState,
     monitors: &[MonitorFrame],
@@ -346,105 +382,280 @@ pub fn layout(
     let logical_h = m.height as f32 / scale;
     let sel_x = (sel.x - m.x as f64) as f32 / scale;
     let sel_y = (sel.y - m.y as f64) as f32 / scale;
+    let sel_w = sel.width as f32 / scale;
     let sel_h = sel.height as f32 / scale;
 
-    let rows: Vec<Vec<(Btn, f32, String, Option<[u8; 3]>)>> = vec![
-        Tool::ALL
-            .iter()
-            .map(|&t| (Btn::Tool(t), 44.0, t.label().to_string(), None))
-            .collect(),
-        vec![
-            (Btn::Undo, 40.0, "撤销".to_string(), None),
-            (Btn::Redo, 40.0, "重做".to_string(), None),
-            (Btn::LongScreenshot, 56.0, "长截图".to_string(), None),
-            (Btn::Pin, 40.0, "贴图".to_string(), None),
-            (Btn::Save, 40.0, "保存".to_string(), None),
-            (Btn::Copy, 40.0, "复制".to_string(), None),
-            (Btn::Ocr, 40.0, "识别".to_string(), None),
-            (Btn::Cancel, 40.0, "取消".to_string(), None),
-        ],
-        {
-            let mut row: Vec<(Btn, f32, String, Option<[u8; 3]>)> = Vec::new();
-            for (i, c) in PALETTE.iter().enumerate() {
-                row.push((Btn::Color(i), 20.0, String::new(), Some(*c)));
-            }
-            for (i, w) in STROKE_WIDTHS.iter().enumerate() {
-                row.push((Btn::Width(i), 22.0, format!("{w:.0}"), None));
-            }
-            for (i, _) in FONT_SIZES.iter().enumerate() {
-                row.push((Btn::FontSize(i), 26.0, format!("{:.0}", FONT_SIZES[i]), None));
-            }
-            row.push((Btn::Bold, 24.0, "B".to_string(), None));
-            row.push((Btn::Italic, 24.0, "I".to_string(), None));
-            row
-        },
+    let btn = 30.0f32;
+    let gap = 2.0f32;
+    let pad = 5.0f32;
+    let sep_w = 11.0f32;
+    // (kind marker: 0=item width, 1=separator)
+    let plan: Vec<(bool, f32)> = vec![
+        (true, btn), (true, btn), (true, btn), (true, btn), (true, btn),
+        (true, btn), (true, btn), (true, btn), (true, btn),
+        (false, sep_w),
+        (true, btn), (true, btn),
+        (false, sep_w),
+        (true, btn), (true, btn),
+        (false, sep_w),
+        (true, btn), (true, btn), (true, btn), (true, btn),
+        (true, 64.0), (true, btn),
     ];
-
-    let row_width = |row: &[(Btn, f32, String, Option<[u8; 3]>)], gap: f32| -> f32 {
-        row.iter().map(|(_, w, _, _)| *w).sum::<f32>() + gap * (row.len().saturating_sub(1) as f32)
-    };
-    let gap = 2.0;
-    let mut panel_w = 0.0f32;
-    for (i, row) in rows.iter().enumerate() {
-        panel_w = panel_w.max(row_width(row, if i == 2 { 2.0 } else { gap }));
+    let bar_w = plan.iter().map(|(_, w)| *w).sum::<f32>()
+        + gap * (plan.len().saturating_sub(1) as f32)
+        + pad * 2.0;
+    let bar_h = btn + pad * 2.0;
+    let bar_x = (sel_x + sel_w / 2.0 - bar_w / 2.0)
+        .clamp(4.0, (logical_w - bar_w - 4.0).max(4.0));
+    let mut bar_y = sel_y + sel_h + 8.0;
+    if bar_y + bar_h > logical_h - 4.0 {
+        bar_y = sel_y - 8.0 - bar_h;
     }
-    panel_w = (panel_w + PAD * 2.0).min((logical_w - 8.0).max(120.0));
-    let panel_h = PAD * 2.0 + rows.len() as f32 * ROW_H + (rows.len() as f32 - 1.0) * 4.0;
-
-    let px = (sel_x + 4.0).clamp(4.0, (logical_w - panel_w - 4.0).max(4.0));
-    let mut py = sel_y + sel_h + 6.0;
-    if py + panel_h > logical_h - 4.0 {
-        py = sel_y - 6.0 - panel_h;
-    }
-    py = py.clamp(4.0, (logical_h - panel_h - 4.0).max(4.0));
+    let bar_y = bar_y.clamp(4.0, (logical_h - bar_h - 4.0).max(4.0));
 
     let mut boxes = Vec::new();
-    let mut y = py + PAD;
-    for (row_i, row) in rows.iter().enumerate() {
-        let row_gap = 2.0;
-        let mut x = px + PAD;
-        let mut last_group: Option<u8> = None;
-        for (btn, w, label, swatch) in row {
-            let group = match btn {
-                Btn::Color(_) => 0,
-                Btn::Width(_) => 1,
-                Btn::FontSize(_) => 2,
-                Btn::Bold | Btn::Italic => 3,
-                _ => 4,
-            };
-            if row_i == 2 {
-                if let Some(last) = last_group {
-                    if last != group {
-                        x += 4.0;
-                    }
-                }
-                last_group = Some(group);
-            }
-            let active = match btn {
-                Btn::Tool(t) => state.active_tool == Some(*t),
-                Btn::Undo => false,
-                Btn::Redo => false,
-                Btn::Color(i) => state.style.color == PALETTE[*i],
-                Btn::Width(i) => (state.style.stroke_width - STROKE_WIDTHS[*i]).abs() < 0.01,
-                Btn::Opacity(i) => (state.style.opacity - OPACITIES[*i]).abs() < 0.01,
-                Btn::FontSize(i) => (state.style.font_size - FONT_SIZES[*i]).abs() < 0.01,
-                Btn::Bold => state.style.bold,
-                Btn::Italic => state.style.italic,
-                _ => false,
-            };
-            boxes.push(HitBox {
-                x,
-                y,
-                w: *w,
-                h: ROW_H,
-                btn: btn.clone(),
-                active,
-                label: label.clone(),
-                swatch: *swatch,
-            });
-            x += *w + row_gap;
+    let mut x = bar_x + pad;
+    let y = bar_y + pad;
+    let mut swatch_x = bar_x;
+    let mut style_x = bar_x;
+    let mut push = |boxes: &mut Vec<HitBox>,
+                    x: &mut f32,
+                    w: f32,
+                    btn_kind: Btn,
+                    active: bool,
+                    disabled: bool,
+                    label: &str,
+                    icon: Option<&'static str>,
+                    primary: bool,
+                    swatch: Option<[u8; 3]>,
+                    circle: bool,
+                    dot: Option<f32>| {
+        boxes.push(HitBox {
+            x: *x,
+            y,
+            w,
+            h: btn,
+            btn: btn_kind,
+            active,
+            disabled,
+            label: label.to_string(),
+            icon,
+            primary,
+            swatch,
+            circle,
+            dot,
+        });
+        *x += w + gap;
+    };
+    for (i, (is_item, w)) in plan.iter().enumerate() {
+        if !*is_item {
+            x += *w + gap;
+            continue;
         }
-        y += ROW_H + 4.0;
+        // 按顺序映射为控件（与上方 plan 一一对应）
+        let idx = i;
+        let count_item = |upto: usize| plan[..upto].iter().filter(|(it, _)| *it).count();
+        match count_item(idx) {
+            0..=8 => {
+                let tool = Tool::ALL[count_item(idx)];
+                push(
+                    &mut boxes,
+                    &mut x,
+                    *w,
+                    Btn::Tool(tool),
+                    state.active_tool == Some(tool),
+                    false,
+                    "",
+                    Some(crate::icons::tool_icon_name(tool)),
+                    false,
+                    None,
+                    false,
+                    None,
+                );
+            }
+            9 => {
+                swatch_x = x;
+                push(
+                    &mut boxes,
+                    &mut x,
+                    *w,
+                    Btn::Swatch,
+                    false,
+                    false,
+                    "",
+                    None,
+                    false,
+                    Some(state.style.color),
+                    true,
+                    None,
+                );
+            }
+            10 => {
+                style_x = x;
+                push(
+                    &mut boxes,
+                    &mut x,
+                    *w,
+                    Btn::StyleBtn,
+                    state.show_style_panel,
+                    false,
+                    "",
+                    Some("style"),
+                    false,
+                    None,
+                    false,
+                    None,
+                );
+            }
+            11 => push(&mut boxes, &mut x, *w, Btn::Undo, false, state.annotations.is_empty(), "", Some("undo"), false, None, false, None),
+            12 => push(&mut boxes, &mut x, *w, Btn::Redo, false, state.undone.is_empty(), "", Some("redo"), false, None, false, None),
+            13 => push(&mut boxes, &mut x, *w, Btn::Save, false, false, "", Some("save"), false, None, false, None),
+            14 => push(&mut boxes, &mut x, *w, Btn::Copy, false, false, "", Some("copy"), false, None, false, None),
+            15 => push(&mut boxes, &mut x, *w, Btn::Pin, false, false, "", Some("pin"), false, None, false, None),
+            16 => push(&mut boxes, &mut x, *w, Btn::LongScreenshot, false, false, "", Some("long_screenshot"), false, None, false, None),
+            17 => push(&mut boxes, &mut x, *w, Btn::Ocr, false, false, "识别", Some("scan_text"), true, None, false, None),
+            _ => push(&mut boxes, &mut x, *w, Btn::Cancel, false, false, "", Some("x"), false, None, false, None),
+        }
+    }
+
+    let mut popover_boxes = Vec::new();
+    let mut popover_rects = Vec::new();
+    let mut decor_labels = Vec::new();
+    if state.show_color_picker {
+        let pw = 154.0f32;
+        let ph = 67.0f32;
+        let px0 = (swatch_x - 8.0).clamp(4.0, (logical_w - pw - 4.0).max(4.0));
+        let mut py0 = bar_y + bar_h + 10.0;
+        if py0 + ph > logical_h - 4.0 {
+            py0 = bar_y - 10.0 - ph;
+        }
+        let py0 = py0.clamp(4.0, (logical_h - ph - 4.0).max(4.0));
+        popover_rects.push((px0, py0, pw, ph));
+        for (i, c) in PALETTE.iter().enumerate() {
+            let col = (i % 5) as f32;
+            let row = (i / 5) as f32;
+            popover_boxes.push(HitBox {
+                x: px0 + 8.0 + col * 29.0,
+                y: py0 + 8.0 + row * 29.0,
+                w: 22.0,
+                h: 22.0,
+                btn: Btn::Color(i),
+                active: state.style.color == *c,
+                disabled: false,
+                label: String::new(),
+                icon: None,
+                primary: false,
+                swatch: Some(*c),
+                circle: true,
+                dot: None,
+            });
+        }
+    }
+    if state.show_style_panel {
+        let pw = 252.0f32;
+        let ph = 108.0f32;
+        let px0 = (style_x - 10.0).clamp(4.0, (logical_w - pw - 4.0).max(4.0));
+        let mut py0 = bar_y + bar_h + 10.0;
+        if py0 + ph > logical_h - 4.0 {
+            py0 = bar_y - 10.0 - ph;
+        }
+        let py0 = py0.clamp(4.0, (logical_h - ph - 4.0).max(4.0));
+        popover_rects.push((px0, py0, pw, ph));
+        decor_labels.push((px0 + 10.0, py0 + 14.0, "线宽".to_string()));
+        decor_labels.push((px0 + 10.0, py0 + 46.0, "字号".to_string()));
+        decor_labels.push((px0 + 10.0, py0 + 78.0, "字形".to_string()));
+        for (i, w) in STROKE_WIDTHS.iter().enumerate() {
+            popover_boxes.push(HitBox {
+                x: px0 + 48.0 + i as f32 * 30.0,
+                y: py0 + 10.0,
+                w: 26.0,
+                h: 24.0,
+                btn: Btn::Width(i),
+                active: (state.style.stroke_width - *w).abs() < 0.01,
+                disabled: false,
+                label: String::new(),
+                icon: None,
+                primary: false,
+                swatch: None,
+                circle: false,
+                dot: Some(3.0 + *w * 0.8),
+            });
+        }
+        decor_labels.push((
+            px0 + 200.0,
+            py0 + 14.0,
+            format!("{:.0}px", state.style.stroke_width),
+        ));
+        for (i, fs) in FONT_SIZES.iter().enumerate().take(3) {
+            popover_boxes.push(HitBox {
+                x: px0 + 48.0 + i as f32 * 32.0,
+                y: py0 + 42.0,
+                w: 30.0,
+                h: 24.0,
+                btn: Btn::FontSize(i),
+                active: (state.style.font_size - *fs).abs() < 0.01,
+                disabled: false,
+                label: format!("{fs:.0}"),
+                icon: None,
+                primary: false,
+                swatch: None,
+                circle: false,
+                dot: None,
+            });
+        }
+        popover_boxes.push(HitBox {
+            x: px0 + 48.0,
+            y: py0 + 74.0,
+            w: 26.0,
+            h: 24.0,
+            btn: Btn::Bold,
+            active: state.style.bold,
+            disabled: false,
+            label: "B".to_string(),
+            icon: None,
+            primary: false,
+            swatch: None,
+            circle: false,
+            dot: None,
+        });
+        popover_boxes.push(HitBox {
+            x: px0 + 76.0,
+            y: py0 + 74.0,
+            w: 26.0,
+            h: 24.0,
+            btn: Btn::Italic,
+            active: state.style.italic,
+            disabled: false,
+            label: "I".to_string(),
+            icon: None,
+            primary: false,
+            swatch: None,
+            circle: false,
+            dot: None,
+        });
+        for (i, label) in ["黑", "宋", "等"].iter().enumerate() {
+            let active = matches!(
+                (i, state.style.font_family),
+                (0, annotate::FontFamily::Sans)
+                    | (1, annotate::FontFamily::Serif)
+                    | (2, annotate::FontFamily::Mono)
+            );
+            popover_boxes.push(HitBox {
+                x: px0 + 112.0 + i as f32 * 30.0,
+                y: py0 + 74.0,
+                w: 26.0,
+                h: 24.0,
+                btn: Btn::Family(i),
+                active,
+                disabled: false,
+                label: label.to_string(),
+                icon: None,
+                primary: false,
+                swatch: None,
+                circle: false,
+                dot: None,
+            });
+        }
     }
 
     let mut confirm_boxes = Vec::new();
@@ -453,45 +664,26 @@ pub fn layout(
         let ch = 74.0f32;
         let cx = ((logical_w - cw) / 2.0).max(4.0);
         let cy = ((logical_h - ch) / 2.0).max(4.0);
-        confirm_boxes.push(HitBox {
-            x: cx,
-            y: cy,
-            w: cw,
-            h: ch,
-            btn: Btn::ConfirmHistory(false),
-            active: false,
-            label: "__panel__".to_string(),
-            swatch: None,
-        });
-        confirm_boxes.push(HitBox {
-            x: cx + 16.0,
-            y: cy + 40.0,
-            w: 120.0,
-            h: 26.0,
-            btn: Btn::ConfirmHistory(true),
-            active: false,
-            label: "放弃标注并切换".to_string(),
-            swatch: None,
-        });
-        confirm_boxes.push(HitBox {
-            x: cx + cw - 92.0,
-            y: cy + 40.0,
-            w: 76.0,
-            h: 26.0,
-            btn: Btn::ConfirmHistory(false),
-            active: false,
-            label: "取消".to_string(),
-            swatch: None,
-        });
+        let mk = |x: f32, y: f32, w: f32, h: f32, btn: Btn, label: &str| HitBox {
+            x, y, w, h, btn, active: false, disabled: false,
+            label: label.to_string(), icon: None, primary: false,
+            swatch: None, circle: false, dot: None,
+        };
+        confirm_boxes.push(mk(cx, cy, cw, ch, Btn::ConfirmHistory(false), "__panel__"));
+        confirm_boxes.push(mk(cx + 16.0, cy + 40.0, 120.0, 26.0, Btn::ConfirmHistory(true), "放弃标注并切换"));
+        confirm_boxes.push(mk(cx + cw - 92.0, cy + 40.0, 76.0, 26.0, Btn::ConfirmHistory(false), "取消"));
     }
 
     Some(ToolbarLayout {
         monitor: owner,
-        x: px,
-        y: py,
-        w: panel_w,
-        h: panel_h,
+        x: bar_x,
+        y: bar_y,
+        w: bar_w,
+        h: bar_h,
         boxes,
+        popover_boxes,
+        popover_rects,
+        decor_labels,
         confirm_boxes,
     })
 }

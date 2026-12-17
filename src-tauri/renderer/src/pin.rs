@@ -65,6 +65,23 @@ struct HitBox {
     btn: PinBtn,
     active: bool,
     swatch: Option<[u8; 3]>,
+    icon: Option<&'static str>,
+    primary: bool,
+}
+
+impl HitBox {
+    fn btn_is_menu_item(&self) -> bool {
+        matches!(
+            self.btn,
+            PinBtn::MenuCopy
+                | PinBtn::MenuSave
+                | PinBtn::MenuTopmost
+                | PinBtn::MenuAnnotate
+                | PinBtn::MenuPick
+                | PinBtn::MenuThrough
+                | PinBtn::MenuClose
+        )
+    }
 }
 
 struct Item {
@@ -465,6 +482,8 @@ fn toolbar_layout(state: &PinState, win_w: f32, win_h: f32) -> Vec<HitBox> {
             btn: PinBtn::Tool(t),
             active: state.active_tool == Some(t),
             swatch: None,
+            icon: Some(crate::icons::tool_icon_name(t)),
+            primary: false,
         });
         x += 38.0;
     }
@@ -479,6 +498,8 @@ fn toolbar_layout(state: &PinState, win_w: f32, win_h: f32) -> Vec<HitBox> {
             btn: PinBtn::Color(i),
             active: state.style.color == *c,
             swatch: Some(*c),
+            icon: None,
+            primary: false,
         });
         x += 20.0;
     }
@@ -493,6 +514,8 @@ fn toolbar_layout(state: &PinState, win_w: f32, win_h: f32) -> Vec<HitBox> {
             btn: PinBtn::Width(i),
             active: (state.style.stroke_width - STROKE_WIDTHS[i]).abs() < 0.01,
             swatch: None,
+            icon: None,
+            primary: false,
         });
         x += 26.0;
     }
@@ -510,15 +533,17 @@ fn toolbar_layout(state: &PinState, win_w: f32, win_h: f32) -> Vec<HitBox> {
             btn: PinBtn::FontSize(i),
             active: (state.style.font_size - FONT_SIZES[i]).abs() < 0.01,
             swatch: None,
+            icon: None,
+            primary: false,
         });
         x += 30.0;
     }
     for (btn, label, active, w) in [
         (PinBtn::Bold, "B".to_string(), state.style.bold, 24.0),
         (PinBtn::Italic, "I".to_string(), state.style.italic, 24.0),
-        (PinBtn::Undo, "撤销".to_string(), false, 36.0),
-        (PinBtn::Redo, "重做".to_string(), false, 36.0),
-        (PinBtn::Done, "完成".to_string(), false, 42.0),
+        (PinBtn::Undo, String::new(), false, 30.0),
+        (PinBtn::Redo, String::new(), false, 30.0),
+        (PinBtn::Done, "完成".to_string(), false, 56.0),
     ] {
         boxes.push(HitBox {
             x,
@@ -526,9 +551,16 @@ fn toolbar_layout(state: &PinState, win_w: f32, win_h: f32) -> Vec<HitBox> {
             w,
             h: 24.0,
             label,
-            btn,
+            btn: btn.clone(),
             active,
             swatch: None,
+            icon: match btn {
+                PinBtn::Undo => Some("undo"),
+                PinBtn::Redo => Some("redo"),
+                PinBtn::Done => Some("check"),
+                _ => None,
+            },
+            primary: matches!(btn, PinBtn::Done),
         });
         x += w + 2.0;
     }
@@ -545,6 +577,16 @@ fn push_menu_box(
     active: bool,
     w: f32,
 ) {
+    let icon = match &btn {
+        PinBtn::MenuCopy => Some("copy"),
+        PinBtn::MenuSave => Some("save"),
+        PinBtn::MenuTopmost => Some("check"),
+        PinBtn::MenuAnnotate => Some("pen"),
+        PinBtn::MenuPick => Some("pipette"),
+        PinBtn::MenuThrough => Some("through"),
+        PinBtn::MenuClose => Some("x"),
+        _ => None,
+    };
     boxes.push(HitBox {
         x,
         y: *y,
@@ -554,6 +596,8 @@ fn push_menu_box(
         btn,
         active,
         swatch: None,
+        icon,
+        primary: false,
     });
     *y += 28.0;
 }
@@ -583,6 +627,8 @@ fn menu_layout(state: &PinState, win_w: f32, win_h: f32) -> Option<(f32, f32, f3
             btn: PinBtn::MenuOpacity(i),
             active: (state.opacity - v).abs() < 0.01,
             swatch: None,
+            icon: None,
+            primary: false,
         });
     }
     push_menu_box(&mut boxes, x, &mut y, "标注 (空格)", PinBtn::MenuAnnotate, false, full);
@@ -886,35 +932,57 @@ impl Render for PinView {
         let _ = win_w;
         if st.annotating {
             let boxes = toolbar_layout(&st, win_w, win_h);
-            let mut any = false;
+            let pw = boxes.iter().map(|b| b.x + b.w).fold(0.0f32, f32::max) + 8.0;
+            let ph = 74.0f32;
+            root = root.child(
+                div()
+                    .absolute()
+                    .left(px(4.0))
+                    .top(px(4.0))
+                    .w(px(pw))
+                    .h(px(ph))
+                    .bg(rgba(0xFCFCFDEB))
+                    .rounded(px(12.0))
+                    .border_1()
+                    .border_color(rgba(0x00000014)),
+            );
             for b in &boxes {
-                any = true;
-                let bg = if b.active {
-                    rgb(0x0a84ff)
-                } else if let Some(c) = b.swatch {
-                    rgb(((c[0] as u32) << 16) | ((c[1] as u32) << 8) | c[2] as u32)
-                } else {
-                    rgb(0x2c2c2e)
-                };
+                let is_swatch = b.swatch.is_some();
                 let mut el = div()
                     .absolute()
                     .left(px(b.x))
                     .top(px(b.y))
                     .w(px(b.w))
                     .h(px(b.h))
-                    .bg(bg)
-                    .rounded_sm()
+                    .rounded(px(8.0))
                     .flex()
                     .items_center()
                     .justify_center()
-                    .text_color(rgb(0xffffff))
-                    .text_size(px(11.0));
-                if !b.label.is_empty() {
-                    el = el.child(b.label.clone());
+                    .gap_1();
+                if b.primary {
+                    el = el.bg(rgb(0x007AFF));
+                } else if b.active {
+                    el = el.bg(rgb(0x007AFF));
+                }
+                if let Some(c) = b.swatch {
+                    let inner = div()
+                        .w(px(16.0))
+                        .h(px(16.0))
+                        .rounded(px(999.0))
+                        .bg(rgb(((c[0] as u32) << 16) | ((c[1] as u32) << 8) | c[2] as u32));
+                    el = el.child(inner);
+                } else if let Some(icon) = b.icon {
+                    let color = if b.active || b.primary { rgb(0xFFFFFF) } else { rgb(0x3A3A3C) };
+                    el = el.child(crate::icons::icon(icon, 16.0, color));
+                    if !b.label.is_empty() {
+                        el = el.child(div().text_size(px(12.0)).text_color(color).child(b.label.clone()));
+                    }
+                } else if !is_swatch && !b.label.is_empty() {
+                    let color = if b.active { rgb(0xFFFFFF) } else { rgb(0x3A3A3C) };
+                    el = el.child(div().text_size(px(11.5)).text_color(color).child(b.label.clone()));
                 }
                 root = root.child(el);
             }
-            let _ = any;
         }
         if let Some(edit) = &st.text_edit {
             let x = edit.anchor.0 as f32 / st.base_w as f32 * win_w;
@@ -946,15 +1014,17 @@ impl Render for PinView {
                     .top(px(my))
                     .w(px(mw))
                     .h(px(mh))
-                    .bg(rgb(0x1c1c1e))
-                    .rounded_sm(),
+                    .bg(rgba(0xFCFCFDEB))
+                    .rounded(px(12.0))
+                    .border_1()
+                    .border_color(rgba(0x00000014)),
             );
             root = root.child(
                 div()
                     .absolute()
                     .left(px(mx + 10.0))
                     .top(px(my + 92.0))
-                    .text_color(rgb(0xffffff))
+                    .text_color(rgb(0x6E6E73))
                     .text_size(px(11.0))
                     .child("不透明度"),
             );
@@ -962,20 +1032,30 @@ impl Render for PinView {
                 if b.w <= 0.0 {
                     continue;
                 }
-                let bg = if b.active { rgb(0x0a84ff) } else { rgb(0x2c2c2e) };
+                let color = if b.active { rgb(0xFFFFFF) } else { rgb(0x1C1C1E) };
                 let mut el = div()
                     .absolute()
                     .left(px(b.x))
                     .top(px(b.y))
                     .w(px(b.w))
                     .h(px(b.h))
-                    .bg(bg)
-                    .rounded_sm()
+                    .rounded(px(7.0))
                     .flex()
                     .items_center()
                     .justify_center()
-                    .text_color(rgb(0xffffff))
-                    .text_size(px(11.0));
+                    .gap_1()
+                    .text_color(color)
+                    .text_size(px(12.0));
+                if b.active {
+                    el = el.bg(rgb(0x007AFF));
+                }
+                if let Some(icon) = b.icon {
+                    if b.btn_is_menu_item() {
+                        el = el.px(px(8.0)).justify_start().child(crate::icons::icon(icon, 14.0, color));
+                    } else {
+                        el = el.child(crate::icons::icon(icon, 14.0, color));
+                    }
+                }
                 if !b.label.is_empty() {
                     el = el.child(b.label.clone());
                 }

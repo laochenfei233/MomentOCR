@@ -294,7 +294,7 @@ impl Render for HudView {
         let mut root = div()
             .size_full()
             .relative()
-            .bg(rgba(0xF2F2F7F2))
+            .bg(rgba(0xFCFCFDF0))
             .rounded(px(10.0))
             .child(canvas_el);
         // 状态行
@@ -348,23 +348,28 @@ impl Render for HudView {
                 .text_color(tip_color)
                 .child(tip),
         );
-        // 按钮行
-        for (x, y, w, h, btn, label) in hud_buttons() {
+        // 按钮行（旧版图标按钮）
+        for (x, y, w, h, btn, _label) in hud_buttons() {
             if btn == HudBtn::Auto && !st.auto_supported {
                 continue;
             }
-            let active = btn == HudBtn::Auto && is_auto;
-            let bg = if active { rgb(0x34C759) } else { rgb(0xE5E5EA) };
-            let fg = if active { rgb(0xFFFFFF) } else { rgb(0x1C1C1E) };
-            let text = match btn {
+            let icon = match btn {
+                HudBtn::Save => "save",
+                HudBtn::Copy => "copy",
+                HudBtn::Pin => "pin",
+                HudBtn::Ocr => "scan_text",
                 HudBtn::Auto => {
                     if is_auto {
-                        "暂停".to_string()
+                        "pause"
                     } else {
-                        label.to_string()
+                        "play"
                     }
                 }
-                _ => label.to_string(),
+            };
+            let fg = if btn == HudBtn::Auto && is_auto {
+                rgb(0x34C759)
+            } else {
+                rgb(0x3A3A3C)
             };
             root = root.child(
                 div()
@@ -373,14 +378,11 @@ impl Render for HudView {
                     .top(px(y))
                     .w(px(w))
                     .h(px(h))
-                    .bg(bg)
-                    .rounded_sm()
+                    .rounded(px(8.0))
                     .flex()
                     .items_center()
                     .justify_center()
-                    .text_color(fg)
-                    .text_size(px(12.0))
-                    .child(text),
+                    .child(crate::icons::icon(icon, 16.0, fg)),
             );
         }
         drop(st);

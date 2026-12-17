@@ -1,9 +1,10 @@
+use crate::icons;
 use crate::toolbar::{self, TextEdit};
 use gpui::{
-    canvas, div, point, prelude::*, px, rgb, rgba, size, App, Bounds, ClipboardItem, Context,
+    canvas, div, point, prelude::*, px, rgb, rgba, size, App, Bounds, ClipboardItem, Context, Corners,
     DispatchPhase, ElementInputHandler, Entity, EntityInputHandler, FocusHandle, KeyDownEvent,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Render, UTF16Selection, Window,
-    WindowBounds, WindowKind, WindowOptions,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Render, RenderImage, Rgba,
+    ScrollDelta, ScrollEvent, UTF16Selection, Window, WindowBounds, WindowKind, WindowOptions,
 };
 use gpui_platform::application;
 use overlay_proto::{
@@ -15,8 +16,8 @@ use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Mutex;
 
-const WIN_W: f32 = 920.0;
-const WIN_H: f32 = 700.0;
+const WIN_W: f32 = 670.0;
+const WIN_H: f32 = 550.0;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tab {
@@ -29,9 +30,12 @@ enum Tab {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SettingsPage {
     General,
-    Ocr,
-    Translate,
+    Config,
+    Screenshot,
+    Api,
     Shortcuts,
+    Update,
+    About,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -44,6 +48,7 @@ enum Field {
 #[derive(Clone)]
 enum Act {
     SetTab(Tab),
+    SettingsBack,
     SettingsPage(SettingsPage),
     ToggleMenu,
     ToggleHistory,
@@ -52,6 +57,8 @@ enum Act {
     ClearHistory,
     RestoreHistory(String),
     CloseBanner,
+    ClearFiles,
+    ClearCache,
     CheckUpdate,
     InstallUpdate,
     DismissUpdate,
@@ -80,38 +87,66 @@ enum Act {
     CycleFontSize,
     CycleFontStyle,
     CycleAlign,
-    SplitDelta(i32),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum BtnStyle {
     Primary,
+    Action,
+    Link,
+    LinkDanger,
     Secondary,
-    Danger,
     Accent,
     Ghost,
-    Chip,
+    Danger,
+    Success,
+    MenuItem,
+    MenuDanger,
+    SidebarActive,
+    SidebarIdle,
+    BannerAction,
+    BannerDanger,
+    BannerGhost,
+    HistoryItem,
+    MenuGlyph,
+    BackLink,
+    ListItem,
+    Badge,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum TextTone {
     Normal,
     Muted,
+    Gray2,
     Error,
     Ok,
-    Title,
+    Blue,
+    Orange,
+    BannerBlue,
+    BannerRed,
+    White,
 }
 
 #[derive(Clone)]
 enum WKind {
-    Button(Act, BtnStyle),
+    Button { act: Act, style: BtnStyle, icon: Option<&'static str> },
+    IconButton { act: Act, icon: &'static str, size: f32, active: bool },
     TextField(Field),
-    EditorArea,
-    TranslationArea,
-    Label(TextTone),
-    Panel,
-    Splitter,
+    ReadonlyText,
+    Label,
+    Panel {
+        bg: Rgba,
+        border: Option<(Rgba, f32)>,
+        radius: f32,
+    },
+    Checkbox { act: Act, checked: bool },
+    Select { act: Act },
+    Dropzone { act: Act },
     Scrim(Act),
+    Splitter { vertical: bool, dragging: bool, area: (f32, f32, f32, f32) },
+    Logo { size: f32 },
+    Spinner,
 }
 
 #[derive(Clone)]
@@ -125,6 +160,10 @@ struct Widget {
     value: String,
     active: bool,
     editing: bool,
+    tone: TextTone,
+    font_size: f32,
+    bold: bool,
+    center: bool,
 }
 
 struct EditState {
@@ -136,6 +175,7 @@ struct EditState {
 struct UiState {
     snapshot: Option<MainSnapshot>,
     tab: Tab,
+    prev_tab: Tab,
     settings_page: SettingsPage,
     history_open: bool,
     history_page: usize,
@@ -148,6 +188,12 @@ struct UiState {
     banner_dismissed: bool,
     writer: Mutex<BufWriter<std::io::Stdout>>,
     view: Option<Entity<MainView>>,
+    win_w: f32,
+    win_h: f32,
+    settings_scroll: f32,
+    settings_max_scroll: f32,
+    split_area: Option<(f32, f32, f32, f32, bool)>,
+    logo: Option<std::sync::Arc<RenderImage>>,
     #[cfg(target_os = "macos")]
     ns_window: Option<*mut objc2::runtime::AnyObject>,
 }
@@ -169,7 +215,7 @@ impl UiState {
             self.banner_seen = banner_key;
             self.banner_dismissed = false;
         }
-        let pages = snap.history.len().div_ceil(8).max(1);
+        let pages = snap.history.len().div_ceil(6).max(1);
         if self.history_page >= pages {
             self.history_page = pages - 1;
         }
@@ -242,720 +288,685 @@ struct Builder<'a> {
 
 impl<'a> Builder<'a> {
     fn new(ui: &'a UiState) -> Self {
-        Self {
-            ui,
-            widgets: Vec::new(),
-        }
+        Self { ui, widgets: Vec::new() }
     }
-    fn push(
-        &mut self,
-        x: f32,
-        y: f32,
-        w: f32,
-        h: f32,
-        kind: WKind,
-        label: impl Into<String>,
-        value: impl Into<String>,
-        active: bool,
-    ) {
+    fn push(&mut self, x: f32, y: f32, w: f32, h: f32, kind: WKind) -> &mut Widget {
         self.widgets.push(Widget {
-            x,
-            y,
-            w,
-            h,
+            x, y, w, h,
             kind,
-            label: label.into(),
-            value: value.into(),
-            active,
+            label: String::new(),
+            value: String::new(),
+            active: false,
             editing: false,
+            tone: TextTone::Normal,
+            font_size: 13.0,
+            bold: false,
+            center: false,
         });
+        self.widgets.last_mut().unwrap()
+    }
+    fn label(&mut self, x: f32, y: f32, w: f32, h: f32, text: &str, size: f32, tone: TextTone, bold: bool) {
+        let wgt = self.push(x, y, w, h, WKind::Label);
+        wgt.label = text.to_string();
+        wgt.font_size = size;
+        wgt.tone = tone;
+        wgt.bold = bold;
+    }
+    fn label_c(&mut self, x: f32, y: f32, w: f32, h: f32, text: &str, size: f32, tone: TextTone, bold: bool) {
+        self.label(x, y, w, h, text, size, tone, bold);
+        self.widgets.last_mut().unwrap().center = true;
+    }
+    fn panel(&mut self, x: f32, y: f32, w: f32, h: f32, bg: Rgba, radius: f32, border: Option<(Rgba, f32)>) {
+        self.push(x, y, w, h, WKind::Panel { bg, border, radius });
     }
     fn button(&mut self, x: f32, y: f32, w: f32, h: f32, text: &str, act: Act, style: BtnStyle) {
-        self.push(x, y, w, h, WKind::Button(act, style), text, "", false);
+        let wgt = self.push(x, y, w, h, WKind::Button { act, style, icon: None });
+        wgt.label = text.to_string();
     }
-    fn button_active(
-        &mut self,
-        x: f32,
-        y: f32,
-        w: f32,
-        h: f32,
-        text: &str,
-        act: Act,
-        active: bool,
-    ) {
-        let style = if active { BtnStyle::Accent } else { BtnStyle::Secondary };
-        self.push(x, y, w, h, WKind::Button(act, style), text, "", active);
+    fn button_icon(&mut self, x: f32, y: f32, w: f32, h: f32, text: &str, icon: Option<&'static str>, act: Act, style: BtnStyle) {
+        let wgt = self.push(x, y, w, h, WKind::Button { act, style, icon });
+        wgt.label = text.to_string();
     }
-    fn label(&mut self, x: f32, y: f32, w: f32, h: f32, text: &str, tone: TextTone) {
-        self.push(x, y, w, h, WKind::Label(tone), text, "", false);
+    fn icon_button(&mut self, x: f32, y: f32, w: f32, h: f32, icon: &'static str, size: f32, act: Act, active: bool) {
+        self.push(x, y, w, h, WKind::IconButton { act, icon, size, active });
     }
-    fn field(
-        &mut self,
-        x: f32,
-        y: f32,
-        w: f32,
-        h: f32,
-        field: Field,
-        label: &str,
-        value: String,
-        placeholder: &str,
-    ) {
-        let editing = self
-            .ui
-            .edit
-            .as_ref()
-            .map(|e| e.field == field)
-            .unwrap_or(false);
-        let mut widget = Widget {
-            x,
-            y,
-            w,
-            h,
-            kind: WKind::TextField(field),
-            label: label.to_string(),
-            value: if value.is_empty() {
-                placeholder.to_string()
-            } else {
-                value
-            },
-            active: false,
-            editing,
+    fn field(&mut self, x: f32, y: f32, w: f32, h: f32, field: Field, value: String, placeholder: &str) {
+        let editing = self.ui.edit.as_ref().map(|e| e.field == field).unwrap_or(false);
+        let edit_text = if editing {
+            self.ui.edit.as_ref().map(|e| format!("{}│", e.text))
+        } else {
+            None
         };
-        if let (true, Some(edit)) = (editing, self.ui.edit.as_ref()) {
-            widget.value = format!("{}│", edit.text);
+        let is_placeholder = value.is_empty();
+        let wgt = self.push(x, y, w, h, WKind::TextField(field));
+        wgt.value = if let Some(t) = edit_text {
+            t
+        } else if is_placeholder {
+            placeholder.to_string()
+        } else {
+            value
+        };
+        wgt.active = is_placeholder;
+        wgt.editing = editing;
+    }
+    fn readonly(&mut self, x: f32, y: f32, w: f32, h: f32, text: String, placeholder: bool) {
+        let wgt = self.push(x, y, w, h, WKind::ReadonlyText);
+        wgt.value = text;
+        wgt.active = placeholder;
+    }
+    fn checkbox(&mut self, x: f32, y: f32, w: f32, label: &str, act: Act, checked: bool) {
+        let wgt = self.push(x, y, w, 28.0, WKind::Checkbox { act, checked });
+        wgt.label = label.to_string();
+    }
+    fn select(&mut self, x: f32, y: f32, w: f32, h: f32, value: &str, act: Act) {
+        let wgt = self.push(x, y, w, h, WKind::Select { act });
+        wgt.value = value.to_string();
+    }
+    fn dropzone(&mut self, x: f32, y: f32, w: f32, h: f32, act: Act) {
+        self.push(x, y, w, h, WKind::Dropzone { act });
+    }
+}
+
+fn fmt_timestamp(ms: i64) -> String {
+    let secs = ms.div_euclid(1000);
+    let days = secs.div_euclid(86400);
+    let sod = secs.rem_euclid(86400);
+    let z = days + 719468;
+    let era = z.div_euclid(146097);
+    let doe = z.rem_euclid(146097);
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    format!("{y:04}-{m:02}-{d:02} {:02}:{:02}", sod / 3600, (sod % 3600) / 60)
+}
+
+fn build_update_banner(b: &mut Builder, snap: &MainSnapshot, y: f32, win_w: f32) -> f32 {
+    if snap.update_phase == "idle" {
+        return 0.0;
+    }
+    let is_err = snap.update_phase == "error";
+    let h = 38.0;
+    if is_err {
+        b.panel(0.0, y, win_w, h, rgba(0xFFF1F0FF), 0.0, None);
+        b.panel(0.0, y + h - 1.0, win_w, 1.0, rgba(0xF5C2BEFF), 0.0, None);
+    } else {
+        b.panel(0.0, y, win_w, h, rgba(0xF2F7FFFF), 0.0, None);
+        b.panel(0.0, y + h - 1.0, win_w, 1.0, rgba(0xD6E4FFFF), 0.0, None);
+    }
+    let text = match snap.update_phase.as_str() {
+        "checking" => "正在检查更新…".to_string(),
+        "available" => format!("发现新版本 v{}", snap.update_version.clone().unwrap_or_default()),
+        "downloading" => format!(
+            "正在下载 v{}…{}",
+            snap.update_version.clone().unwrap_or_default(),
+            if snap.update_percent >= 0 { format!(" {}%", snap.update_percent) } else { String::new() }
+        ),
+        "installing" => snap.update_message.clone().unwrap_or_else(|| "正在安装，应用即将重启…".to_string()),
+        "done" => snap.update_message.clone().unwrap_or_else(|| "已是最新版本".to_string()),
+        "error" => snap.update_message.clone().unwrap_or_else(|| "检查更新失败".to_string()),
+        _ => String::new(),
+    };
+    let busy = matches!(snap.update_phase.as_str(), "checking" | "downloading" | "installing");
+    let tone = if is_err { TextTone::BannerRed } else { TextTone::BannerBlue };
+    let mut cursor = win_w - 12.0;
+    if !busy {
+        b.button(cursor - 24.0, y + 7.0, 24.0, 24.0, "✕", Act::DismissUpdate, BtnStyle::BannerGhost);
+        cursor -= 30.0;
+    }
+    if snap.update_phase == "available" {
+        b.button(cursor - 84.0, y + 7.0, 84.0, 24.0, "下载并安装", Act::InstallUpdate, BtnStyle::BannerAction);
+        cursor -= 90.0;
+    } else if snap.update_phase == "error" {
+        b.button(cursor - 52.0, y + 7.0, 52.0, 24.0, "重试", Act::CheckUpdate, BtnStyle::BannerDanger);
+        cursor -= 58.0;
+    } else if snap.update_phase == "downloading" {
+        let track_x = cursor - 120.0;
+        let track_y = y + 17.0;
+        b.panel(track_x, track_y, 120.0, 4.0, rgba(0x0B57D02E), 2.0, None);
+        let pct = if snap.update_percent >= 0 { snap.update_percent.min(100) as f32 / 100.0 } else { 0.35 };
+        b.panel(track_x, track_y, (120.0 * pct).max(2.0), 4.0, rgb(0x0B57D0), 2.0, None);
+        cursor -= 126.0;
+    }
+    b.label(12.0, y + 10.0, (cursor - 20.0).max(60.0), 20.0, &text, 12.0, tone, false);
+    h
+}
+
+fn build_shortcut_banner(b: &mut Builder, snap: &MainSnapshot, y: f32, win_w: f32) -> f32 {
+    if snap.shortcut_issues.is_empty() {
+        return 0.0;
+    }
+    let msg = snap.shortcut_issues.iter().map(|i| i.message.as_str()).collect::<Vec<_>>().join("；");
+    let h = 32.0;
+    b.panel(0.0, y, win_w, h, rgba(0xFF950014), 0.0, None);
+    b.panel(0.0, y + h - 1.0, win_w, 1.0, rgba(0xFF950040), 0.0, None);
+    b.label(16.0, y + 8.0, win_w - 92.0, 18.0, &format!("⚠ {msg}"), 12.0, TextTone::Orange, false);
+    b.button(win_w - 68.0, y + 5.0, 56.0, 22.0, "去设置", Act::SetTab(Tab::Settings), BtnStyle::Link);
+    h
+}
+
+fn build_host_banner(b: &mut Builder, ui: &UiState, snap: &MainSnapshot, y: f32, win_w: f32) -> f32 {
+    let Some(banner) = &snap.banner else { return 0.0; };
+    if ui.banner_dismissed {
+        return 0.0;
+    }
+    let h = 30.0;
+    if banner.ok {
+        b.panel(0.0, y, win_w, h, rgba(0x34C75914), 0.0, None);
+    } else {
+        b.panel(0.0, y, win_w, h, rgba(0xFF3B3014), 0.0, None);
+    }
+    b.label(12.0, y + 7.0, win_w - 50.0, 18.0, &banner.message, 12.0,
+        if banner.ok { TextTone::Ok } else { TextTone::Error }, false);
+    b.button(win_w - 36.0, y + 4.0, 24.0, 22.0, "✕", Act::CloseBanner, BtnStyle::BannerGhost);
+    h
+}
+
+fn build_work(b: &mut Builder, ui: &UiState, snap: &MainSnapshot, content_y: f32, content_bottom: f32) {
+    let win_w = ui.win_w;
+    let mut result_rect = (0.0f32, content_y, win_w, (content_bottom - content_y).max(60.0));
+    match ui.tab {
+        Tab::Screenshot => {
+            b.panel(0.0, content_y, win_w, 64.0, rgb(0xFFFFFF), 0.0, None);
+            b.panel(0.0, content_y + 63.0, win_w, 1.0, rgb(0xE5E5EA), 0.0, None);
+            b.button(12.0, content_y + 12.0, win_w - 24.0, 40.0, "截图", Act::StartShot("instant"), BtnStyle::Primary);
+            result_rect = (0.0, content_y + 64.0, win_w, (content_bottom - content_y - 64.0).max(60.0));
         }
-        self.widgets.push(widget);
+        Tab::File => {
+            let sidebar_w = 220.0f32;
+            b.panel(0.0, content_y, sidebar_w, content_bottom - content_y, rgb(0xFFFFFF), 0.0, None);
+            b.panel(sidebar_w - 1.0, content_y, 1.0, content_bottom - content_y, rgb(0xE5E5EA), 0.0, None);
+            b.dropzone(12.0, content_y + 12.0, sidebar_w - 24.0, 112.0, Act::PickFiles);
+            if snap.files.is_empty() {
+                result_rect = (sidebar_w, content_y, win_w - sidebar_w, (content_bottom - content_y).max(60.0));
+            } else {
+                let list_y = content_y + 138.0;
+                b.label(12.0, list_y, 100.0, 16.0, &format!("文件 ({})", snap.files.len()), 10.0, TextTone::Gray2, false);
+                b.button(sidebar_w - 52.0, list_y - 2.0, 40.0, 18.0, "清空", Act::ClearFiles, BtnStyle::LinkDanger);
+                let mut y = list_y + 20.0;
+                for (i, path) in snap.files.iter().take(4).enumerate() {
+                    let name = std::path::Path::new(path).file_name().and_then(|s| s.to_str()).unwrap_or(path);
+                    b.button(12.0, y, sidebar_w - 52.0, 28.0, &truncate(name, 20), Act::RecognizeFile(i), BtnStyle::ListItem);
+                    b.button(sidebar_w - 38.0, y, 26.0, 28.0, "×", Act::RemoveFile(i), BtnStyle::LinkDanger);
+                    y += 30.0;
+                }
+                result_rect = (sidebar_w, content_y, win_w - sidebar_w, (content_bottom - content_y).max(60.0));
+            }
+        }
+        Tab::Snipaste => {
+            b.panel(0.0, content_y, win_w, 64.0, rgb(0xFFFFFF), 0.0, None);
+            b.panel(0.0, content_y + 63.0, win_w, 1.0, rgb(0xE5E5EA), 0.0, None);
+            b.button(12.0, content_y + 12.0, 160.0, 40.0, "开始截图", Act::StartShot("toolbar"), BtnStyle::Primary);
+            b.label(184.0, content_y + 16.0, win_w - 196.0, 36.0, "框选区域后在工具栏选择：标注 / 贴图 / 识别，或点「长截图」开始滚动拼接", 11.0, TextTone::Muted, false);
+            let mut y = content_y + 64.0;
+            if snap.last_shot_path.is_some() || snap.long_result.is_some() {
+                let has_shot = snap.last_shot_path.is_some();
+                let has_long = snap.long_result.is_some();
+                let section_h = 12.0 + (if has_shot { 20.0 + 8.0 + 70.0 + 10.0 } else { 0.0 })
+                    + (if has_long { 20.0 + 12.0 } else { 0.0 }) + 8.0;
+                b.panel(0.0, y, win_w, section_h, rgb(0xFFFFFF), 0.0, None);
+                b.panel(0.0, y + section_h - 1.0, win_w, 1.0, rgb(0xE5E5EA), 0.0, None);
+                let mut sy = y + 12.0;
+                if has_shot {
+                    b.label(12.0, sy + 2.0, 60.0, 18.0, "最近截图", 12.0, TextTone::Muted, true);
+                    let mut ax = 76.0;
+                    for (label, action) in [("保存", "save"), ("复制", "copy"), ("贴图", "pin"), ("识别", "ocr")] {
+                        b.button(ax, sy, 46.0, 22.0, label, Act::ShotAction("last", action), BtnStyle::Action);
+                        ax += 52.0;
+                    }
+                    sy += 28.0;
+                    b.panel(12.0, sy, win_w - 24.0, 70.0, rgba(0xF2F2F7FF), 8.0, Some((rgb(0xE5E5EA), 1.0)));
+                    let name = snap.last_shot_path.as_ref().and_then(|p| std::path::Path::new(p).file_name()).and_then(|s| s.to_str()).unwrap_or("最近截图");
+                    b.label_c(12.0, sy + 26.0, win_w - 24.0, 18.0, name, 11.0, TextTone::Gray2, false);
+                    sy += 80.0;
+                }
+                if has_long {
+                    b.label(12.0, sy + 2.0, 74.0, 18.0, "最近长截图", 12.0, TextTone::Muted, true);
+                    let dims = snap.long_result.as_ref().map(|r| format!("{} × {} px · {} 帧", r.width, r.height, r.frames)).unwrap_or_default();
+                    b.label(88.0, sy + 3.0, 220.0, 16.0, &dims, 11.0, TextTone::Muted, false);
+                    let mut ax = win_w - 12.0 - 5.0 * 50.0 + 4.0;
+                    for (label, action) in [("保存", "save"), ("复制", "copy"), ("贴图", "pin"), ("识别", "ocr"), ("清除", "clear")] {
+                        let style = if action == "clear" { BtnStyle::Action } else { BtnStyle::Action };
+                        b.button(ax, sy, 46.0, 22.0, label, Act::ShotAction("long", action), style);
+                        ax += 50.0;
+                    }
+                }
+                y += section_h;
+            }
+            result_rect = (0.0, y, win_w, (content_bottom - y).max(60.0));
+        }
+        Tab::Settings => {}
+    }
+    build_result(b, ui, snap, result_rect.0, result_rect.1, result_rect.2, result_rect.3);
+}
+
+fn build_result(b: &mut Builder, ui: &UiState, snap: &MainSnapshot, x: f32, y: f32, w: f32, h: f32) {
+    b.panel(x, y, w, h, rgb(0xFFFFFF), 0.0, None);
+    let mut ry = y;
+    let mut rh = h;
+    if let Some(fb) = &snap.translation_feedback {
+        let bh = 32.0;
+        if fb.ok {
+            b.panel(x, ry, w, bh, rgba(0x34C75914), 0.0, None);
+        } else {
+            b.panel(x, ry, w, bh, rgba(0xFF3B3014), 0.0, None);
+        }
+        b.label(x + 16.0, ry + 8.0, w - 32.0, 18.0, &format!("{} {}", if fb.ok { "✓" } else { "⚠" }, fb.message), 12.0,
+            if fb.ok { TextTone::Ok } else { TextTone::Error }, false);
+        ry += bh;
+        rh -= bh;
+    }
+    if snap.processing {
+        b.push(x, y + (rh / 2.0 - 14.0).max(0.0), w, 28.0, WKind::Spinner);
+        return;
+    }
+    let has_result = !snap.result_text.is_empty() || snap.result_error.is_some();
+    if !has_result {
+        let logo_sz = 64.0f32;
+        b.push(x + w / 2.0 - logo_sz / 2.0, y + rh / 2.0 - 52.0, logo_sz, logo_sz, WKind::Logo { size: logo_sz });
+        b.label_c(x, y + rh / 2.0 + 22.0, w, 20.0, "截图后显示识别结果", 13.0, TextTone::Gray2, false);
+        return;
+    }
+    // 头部
+    b.label(x + 16.0, ry + 9.0, 80.0, 20.0, "识别结果", 13.0, TextTone::Normal, true);
+    if !snap.result_language.is_empty() {
+        let lang = truncate(&snap.result_language, 8);
+        let bw = (lang.chars().count() as f32 * 6.5 + 12.0).max(28.0);
+        b.panel(x + 88.0, ry + 9.0, bw, 18.0, rgb(0xF2F2F7), 6.0, None);
+        b.label_c(x + 88.0, ry + 11.0, bw, 14.0, &lang, 10.0, TextTone::Muted, false);
+    }
+    if snap.result_confidence > 0.0 {
+        b.label(x + 150.0, ry + 11.0, 60.0, 14.0, &format!("{:.0}%", snap.result_confidence * 100.0), 10.0, TextTone::Gray2, false);
+    }
+    b.button(x + w - 60.0, ry + 6.0, 44.0, 24.0, "复制", Act::CopyEditor, BtnStyle::Link);
+    b.panel(x, ry + 36.0, w, 1.0, rgb(0xE5E5EA), 0.0, None);
+    ry += 37.0;
+    rh -= 37.0;
+    if let Some(err) = &snap.result_error {
+        let eh = 34.0;
+        b.panel(x, y + h - eh, w, eh, rgba(0xFF3B3014), 0.0, None);
+        b.panel(x, y + h - eh, w, 1.0, rgba(0xFF3B3033), 0.0, None);
+        b.label(x + 16.0, y + h - eh + 8.0, w - 32.0, 18.0, &format!("⚠ {err}"), 12.0, TextTone::Error, false);
+        rh -= eh;
+    }
+    if rh < 40.0 || w < 80.0 {
+        return;
+    }
+    let show_translation = !snap.translation.is_empty();
+    let is_right = show_translation && snap.settings.language.translate_layout == "右侧";
+    let split = (snap.settings.translate_split / 100.0).clamp(0.15, 0.80) as f32;
+    let editor_value = ui.editor_text.clone();
+    let editor_field = |b: &mut Builder, ex: f32, ey: f32, ew: f32, eh: f32| {
+        b.field(ex, ey, ew, eh, Field::Editor, editor_value.clone(), "识别结果将显示在这里...");
+    };
+    if !show_translation {
+        editor_field(b, x + 20.0, ry + 16.0, w - 40.0, rh - 32.0);
+        return;
+    }
+    if is_right {
+        let trans_w = ((w - 6.0) * split).max(70.0);
+        let editor_w = (w - 6.0 - trans_w).max(70.0);
+        editor_field(b, x + 20.0, ry + 16.0, editor_w - 40.0, rh - 32.0);
+        b.push(x + editor_w, ry, 6.0, rh, WKind::Splitter { vertical: true, dragging: ui.dragging_split, area: (x, ry, w, rh) });
+        b.panel(x + editor_w + 6.0, ry, trans_w, rh, rgb(0xFAFAFA), 0.0, None);
+        build_translation_panel(b, snap, x + editor_w + 6.0, ry, trans_w, rh);
+    } else {
+        let trans_h = ((rh - 6.0) * split).max(60.0);
+        let editor_h = (rh - 6.0 - trans_h).max(60.0);
+        editor_field(b, x + 20.0, ry + 16.0, w - 40.0, editor_h - 32.0);
+        b.push(x, ry + editor_h, w, 6.0, WKind::Splitter { vertical: false, dragging: ui.dragging_split, area: (x, ry, w, rh) });
+        b.panel(x, ry + editor_h + 6.0, w, trans_h, rgb(0xFAFAFA), 0.0, None);
+        build_translation_panel(b, snap, x, ry + editor_h + 6.0, w, trans_h);
+    }
+}
+
+fn build_translation_panel(b: &mut Builder, snap: &MainSnapshot, tx: f32, ty: f32, tw: f32, th: f32) {
+    b.label(tx + 16.0, ty + 9.0, 60.0, 20.0, "翻译结果", 13.0, TextTone::Normal, true);
+    let target = snap.settings.language.translate_target.clone();
+    let badge_w = (target.chars().count() as f32 * 10.0 + 26.0).max(52.0);
+    b.button(tx + 84.0, ty + 6.0, badge_w, 22.0, &format!("→ {target}"), Act::CycleTarget(1), BtnStyle::Badge);
+    b.button(tx + tw - 60.0, ty + 6.0, 44.0, 24.0, "复制", Act::CopyTranslation, BtnStyle::Link);
+    b.panel(tx, ty + 32.0, tw, 1.0, rgb(0xE5E5EA), 0.0, None);
+    let text = snap.translation.clone();
+    if text.is_empty() {
+        b.readonly(tx + 16.0, ty + 42.0, (tw - 32.0).max(20.0), (th - 50.0).max(16.0), "点击顶部「翻译」按钮生成译文".to_string(), true);
+    } else {
+        b.readonly(tx + 16.0, ty + 42.0, (tw - 32.0).max(20.0), (th - 50.0).max(16.0), text, false);
     }
 }
 
 fn build_widgets(ui: &UiState) -> Vec<Widget> {
     let mut b = Builder::new(ui);
     let Some(snap) = &ui.snapshot else {
-        b.label(40.0, 300.0, 840.0, 40.0, "正在加载…", TextTone::Muted);
+        b.label_c(0.0, ui.win_h / 2.0 - 10.0, ui.win_w, 24.0, "正在加载…", 13.0, TextTone::Muted, false);
         return b.widgets;
     };
-    let settings = &snap.settings;
-    // 顶栏
-    b.label(0.0, 0.0, 920.0, 44.0, "", TextTone::Normal);
-    for (tab, label, x) in [
-        (Tab::Screenshot, "截图识别", 12.0),
-        (Tab::File, "文件识别", 112.0),
-        (Tab::Snipaste, "截图工具", 212.0),
-    ] {
-        b.button_active(x, 6.0, 96.0, 32.0, label, Act::SetTab(tab), ui.tab == tab);
-    }
-    b.button(592.0, 6.0, 88.0, 32.0, &format!("历史 ({})", snap.history.len()), Act::ToggleHistory, BtnStyle::Secondary);
-    b.button(686.0, 6.0, 64.0, 32.0, "翻译", Act::Translate, BtnStyle::Secondary);
-    b.button_active(756.0, 6.0, 72.0, 32.0, "设置", Act::SetTab(Tab::Settings), ui.tab == Tab::Settings);
-    b.button(834.0, 6.0, 74.0, 32.0, "菜单 ▾", Act::ToggleMenu, BtnStyle::Secondary);
-
-    let mut content_y = 48.0f32;
-    // 快捷键问题横幅
-    if !snap.shortcut_issues.is_empty() {
-        let msg = snap
-            .shortcut_issues
-            .iter()
-            .map(|i| i.message.as_str())
-            .collect::<Vec<_>>()
-            .join("；");
-        b.label(16.0, content_y, 720.0, 24.0, &format!("⚠ {msg}"), TextTone::Error);
-        b.button(760.0, content_y, 70.0, 24.0, "去设置", Act::SetTab(Tab::Settings), BtnStyle::Ghost);
-        content_y += 28.0;
-    }
-    // 更新横幅
-    if snap.update_phase != "idle" {
-        let text = match snap.update_phase.as_str() {
-            "checking" => "正在检查更新…".to_string(),
-            "available" => format!(
-                "发现新版本 v{}",
-                snap.update_version.clone().unwrap_or_default()
-            ),
-            "downloading" => format!(
-                "正在下载 v{}…{}",
-                snap.update_version.clone().unwrap_or_default(),
-                if snap.update_percent >= 0 {
-                    format!(" {}%", snap.update_percent)
-                } else {
-                    String::new()
-                }
-            ),
-            "installing" => snap
-                .update_message
-                .clone()
-                .unwrap_or_else(|| "正在安装，应用即将重启…".to_string()),
-            "done" => snap
-                .update_message
-                .clone()
-                .unwrap_or_else(|| "已是最新版本".to_string()),
-            "error" => snap
-                .update_message
-                .clone()
-                .unwrap_or_else(|| "检查更新失败".to_string()),
-            _ => String::new(),
-        };
-        b.label(16.0, content_y, 650.0, 28.0, &text, if snap.update_phase == "error" { TextTone::Error } else { TextTone::Normal });
-        let busy = matches!(snap.update_phase.as_str(), "checking" | "downloading" | "installing");
-        let mut bx = 680.0;
-        if snap.update_phase == "available" {
-            b.button(bx, content_y, 96.0, 28.0, "下载并安装", Act::InstallUpdate, BtnStyle::Primary);
-            bx += 102.0;
-        }
-        if !busy {
-            b.button(bx, content_y, 76.0, 28.0, "检查更新", Act::CheckUpdate, BtnStyle::Secondary);
-            b.button(842.0, content_y, 60.0, 28.0, "关闭", Act::DismissUpdate, BtnStyle::Ghost);
-        }
-        content_y += 38.0;
-    }
-    // 错误/提示横幅
-    if let Some(banner) = &snap.banner {
-        if !ui.banner_dismissed {
-            b.label(
-                16.0,
-                content_y,
-                820.0,
-                24.0,
-                &banner.message,
-                if banner.ok { TextTone::Ok } else { TextTone::Error },
-            );
-            b.button(850.0, content_y, 54.0, 24.0, "关闭", Act::CloseBanner, BtnStyle::Ghost);
-            content_y += 30.0;
-        }
-    }
-
-    match ui.tab {
-        Tab::Settings => build_settings(&mut b, ui, snap, content_y),
-        _ => build_work(&mut b, ui, snap, content_y),
-    }
-
-    // 底部状态栏
-    let count = if settings.config.word_count_mode == "字符模式" {
-        ui.editor_text.chars().count()
+    let win_w = ui.win_w;
+    let win_h = ui.win_h;
+    if ui.tab == Tab::Settings {
+        build_settings(&mut b, ui, snap);
     } else {
-        ui.editor_text.split_whitespace().count()
-    };
-    b.label(16.0, 668.0, 300.0, 26.0, &format!("字数：{count}"), TextTone::Muted);
-    b.button(776.0, 666.0, 64.0, 28.0, "复制", Act::CopyEditor, BtnStyle::Secondary);
-    b.button(846.0, 666.0, 64.0, 28.0, "设置", Act::SetTab(Tab::Settings), BtnStyle::Secondary);
+        // 顶栏
+        b.panel(0.0, 0.0, win_w, 40.0, rgba(0xFFFFFFF5), 0.0, None);
+        b.panel(0.0, 39.5, win_w, 1.0, rgb(0xE5E5EA), 0.0, None);
+        for (tab, icon, x) in [
+            (Tab::Screenshot, "camera", 12.0),
+            (Tab::File, "folder", 48.0),
+            (Tab::Snipaste, "image", 84.0),
+        ] {
+            b.icon_button(x, 6.0, 36.0, 28.0, icon, 16.0, Act::SetTab(tab), ui.tab == tab);
+        }
+        let menu_x = win_w - 12.0 - 28.0;
+        b.button(menu_x, 8.0, 28.0, 24.0, "☰", Act::ToggleMenu, BtnStyle::MenuGlyph);
+        b.icon_button(menu_x - 40.0, 6.0, 36.0, 28.0, "translate", 16.0, Act::Translate, false);
 
-    // 菜单弹层
-    if ui.menu_open {
-        b.push(756.0, 42.0, 148.0, 144.0, WKind::Panel, "", "", false);
-        b.button(760.0, 46.0, 140.0, 26.0, "设置", Act::SetTab(Tab::Settings), BtnStyle::Ghost);
-        b.button(760.0, 74.0, 140.0, 26.0, "历史记录", Act::ToggleHistory, BtnStyle::Ghost);
-        b.button(760.0, 102.0, 140.0, 26.0, "检查更新", Act::CheckUpdate, BtnStyle::Ghost);
-        b.button(760.0, 130.0, 140.0, 26.0, "隐藏窗口", Act::HideWindow, BtnStyle::Ghost);
-        b.button(760.0, 158.0, 140.0, 26.0, "退出", Act::Quit, BtnStyle::Ghost);
-    }
-    // 历史弹窗
-    if ui.history_open {
-        b.push(0.0, 0.0, WIN_W, WIN_H, WKind::Scrim(Act::ToggleHistoryScrim), "", "", false);
-        b.push(264.0, 110.0, 392.0, 486.0, WKind::Panel, "", "", false);
-        b.label(280.0, 122.0, 200.0, 26.0, "历史记录", TextTone::Title);
-        b.button(530.0, 122.0, 52.0, 26.0, "清空", Act::ClearHistory, BtnStyle::Danger);
-        b.button(588.0, 122.0, 52.0, 26.0, "关闭", Act::ToggleHistory, BtnStyle::Secondary);
-        if snap.history.is_empty() {
-            b.label(280.0, 200.0, 360.0, 30.0, "暂无历史记录", TextTone::Muted);
+        let mut y = 40.0;
+        y += build_update_banner(&mut b, snap, y, win_w);
+        y += build_shortcut_banner(&mut b, snap, y, win_w);
+        y += build_host_banner(&mut b, ui, snap, y, win_w);
+        let footer_h = 26.0;
+        let content_bottom = win_h - footer_h;
+        build_work(&mut b, ui, snap, y, content_bottom);
+        // 底栏
+        b.panel(0.0, content_bottom, win_w, footer_h, rgba(0xFFFFFFF5), 0.0, None);
+        b.panel(0.0, content_bottom, win_w, 1.0, rgb(0xE5E5EA), 0.0, None);
+        let count = if snap.settings.config.word_count_mode == "字符模式" {
+            ui.editor_text.chars().count()
         } else {
-            let page = ui.history_page.min(snap.history.len().saturating_sub(1) / 8);
-            let start = page * 8;
-            for (i, entry) in snap.history.iter().skip(start).take(8).enumerate() {
-                let y = 162.0 + i as f32 * 42.0;
-                let preview = truncate(&entry.data.replace('\n', " "), 34);
-                b.button(
-                    280.0,
-                    y,
-                    360.0,
-                    36.0,
-                    &format!("{preview}     恢复"),
-                    Act::RestoreHistory(entry.id.clone()),
-                    BtnStyle::Secondary,
-                );
+            ui.editor_text.split_whitespace().count()
+        };
+        b.label(12.0, content_bottom + 5.0, 200.0, 16.0, &format!("字数：{count}"), 12.0, TextTone::Muted, false);
+        b.icon_button(win_w - 32.0, content_bottom + 4.0, 20.0, 18.0, "settings", 12.0, Act::SetTab(Tab::Settings), false);
+        b.icon_button(win_w - 56.0, content_bottom + 4.0, 20.0, 18.0, "copy", 12.0, Act::CopyEditor, false);
+    }
+
+    // 下拉菜单
+    if ui.menu_open {
+        let mw = 160.0f32;
+        let mx = win_w - 12.0 - mw;
+        let my = 40.0;
+        let mh = 152.0;
+        b.panel(mx, my, mw, mh, rgba(0xFFFFFFF5), 12.0, Some((rgb(0xE5E5EA), 1.0)));
+        b.button(mx, my + 4.0, mw, 32.0, "设置", Act::SetTab(Tab::Settings), BtnStyle::MenuItem);
+        b.button(mx, my + 36.0, mw, 32.0, &format!("历史记录 ({})", snap.history.len()), Act::ToggleHistory, BtnStyle::MenuItem);
+        b.button(mx, my + 68.0, mw, 32.0, "检查更新", Act::CheckUpdate, BtnStyle::MenuItem);
+        b.panel(mx + 8.0, my + 104.0, mw - 16.0, 1.0, rgba(0x00000014), 0.0, None);
+        b.button(mx, my + 110.0, mw, 32.0, "退出", Act::Quit, BtnStyle::MenuDanger);
+    }
+    // 历史记录弹窗
+    if ui.history_open {
+        let cw = 400.0f32.min(win_w - 40.0);
+        let ch = 460.0f32.min(win_h - 40.0);
+        let cx = (win_w - cw) / 2.0;
+        let cy = (win_h - ch) / 2.0;
+        b.push(0.0, 0.0, win_w, win_h, WKind::Scrim(Act::ToggleHistoryScrim));
+        b.panel(cx, cy, cw, ch, rgb(0xFFFFFF), 12.0, Some((rgb(0xE5E5EA), 1.0)));
+        b.label(cx + 16.0, cy + 12.0, 200.0, 22.0, "历史记录", 15.0, TextTone::Normal, true);
+        b.button(cx + cw - 92.0, cy + 10.0, 36.0, 24.0, "清空", Act::ClearHistory, BtnStyle::LinkDanger);
+        b.button(cx + cw - 50.0, cy + 10.0, 36.0, 24.0, "关闭", Act::ToggleHistory, BtnStyle::BannerGhost);
+        b.panel(cx, cy + 44.0, cw, 1.0, rgb(0xE5E5EA), 0.0, None);
+        if snap.history.is_empty() {
+            b.label_c(cx, cy + 120.0, cw, 24.0, "暂无历史记录", 13.0, TextTone::Gray2, false);
+        } else {
+            let page = ui.history_page.min(snap.history.len().saturating_sub(1) / 6);
+            let start = page * 6;
+            let row_h = 54.0;
+            let list_top = cy + 45.0;
+            let pager_h = if snap.history.len() > 6 { 38.0 } else { 0.0 };
+            let max_rows = (((ch - 45.0 - pager_h) / row_h).floor() as usize).max(1);
+            for (i, entry) in snap.history.iter().skip(start).take(max_rows.min(6)).enumerate() {
+                let ry = list_top + i as f32 * row_h;
+                b.label(cx + 16.0, ry + 8.0, 220.0, 16.0, &fmt_timestamp(entry.timestamp), 11.0, TextTone::Gray2, false);
+                b.label(cx + cw - 62.0, ry + 8.0, 50.0, 16.0, "点击恢复", 10.0, TextTone::Blue, false);
+                b.label(cx + 16.0, ry + 26.0, cw - 32.0, 18.0, &truncate(&entry.data.replace('\n', " "), 40), 12.0, TextTone::Normal, false);
+                b.push(cx + 1.0, ry, cw - 2.0, row_h - 1.0, WKind::Button {
+                    act: Act::RestoreHistory(entry.id.clone()),
+                    style: BtnStyle::HistoryItem,
+                    icon: None,
+                });
             }
-            if snap.history.len() > 8 {
-                let pages = snap.history.len().div_ceil(8);
-                b.button(280.0, 542.0, 84.0, 28.0, "‹ 上一页", Act::HistoryPage(-1), BtnStyle::Secondary);
-                b.label(372.0, 542.0, 120.0, 28.0, &format!("{}/{}", page + 1, pages), TextTone::Muted);
-                b.button(496.0, 542.0, 84.0, 28.0, "下一页 ›", Act::HistoryPage(1), BtnStyle::Secondary);
+            if snap.history.len() > 6 {
+                let pages = snap.history.len().div_ceil(6);
+                let py = cy + ch - 34.0;
+                b.button(cx + 16.0, py, 76.0, 24.0, "‹ 上一页", Act::HistoryPage(-1), BtnStyle::Secondary);
+                b.label_c(cx + 100.0, py + 3.0, cw - 200.0, 18.0, &format!("{}/{}", page + 1, pages), 11.0, TextTone::Muted, false);
+                b.button(cx + cw - 92.0, py, 76.0, 24.0, "下一页 ›", Act::HistoryPage(1), BtnStyle::Secondary);
             }
         }
     }
     b.widgets
 }
 
-fn build_work(b: &mut Builder, ui: &UiState, snap: &MainSnapshot, y0: f32) {
-    let settings = &snap.settings;
-    // 顶部工具行
-    let ocr_name = active_ocr_meta(snap)
-        .map(|p| p.name.clone())
-        .unwrap_or_else(|| settings.active_ocr_plugin.clone());
-    let mut row_y = y0;
-    match ui.tab {
-        Tab::Screenshot => {
-            b.button(16.0, row_y, 30.0, 32.0, "‹", Act::CycleOcr(-1), BtnStyle::Secondary);
-            b.label(52.0, row_y + 4.0, 260.0, 26.0, &format!("识别引擎：{ocr_name}"), TextTone::Normal);
-            b.button(300.0, row_y, 30.0, 32.0, "›", Act::CycleOcr(1), BtnStyle::Secondary);
-            if snap.processing {
-                b.label(350.0, row_y + 4.0, 160.0, 26.0, "识别中…", TextTone::Ok);
-            }
-            row_y += 42.0;
-        }
-        Tab::File => {
-            b.button(16.0, row_y, 96.0, 32.0, "选择图片", Act::PickFiles, BtnStyle::Primary);
-            b.label(122.0, row_y + 4.0, 64.0, 26.0, "识别引擎", TextTone::Muted);
-            b.button(188.0, row_y, 30.0, 32.0, "‹", Act::CycleOcr(-1), BtnStyle::Secondary);
-            b.label(224.0, row_y + 4.0, 220.0, 26.0, &ocr_name, TextTone::Normal);
-            b.button(450.0, row_y, 30.0, 32.0, "›", Act::CycleOcr(1), BtnStyle::Secondary);
-            if snap.processing {
-                b.label(500.0, row_y + 4.0, 160.0, 26.0, "识别中…", TextTone::Ok);
-            }
-            row_y += 40.0;
-            if snap.files.is_empty() {
-                b.label(16.0, row_y, 400.0, 24.0, "尚未选择图片文件", TextTone::Muted);
-                row_y += 28.0;
-            } else {
-                for (i, path) in snap.files.iter().take(3).enumerate() {
-                    let name = std::path::Path::new(path)
-                        .file_name()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or(path);
-                    let x = 16.0 + i as f32 * 296.0;
-                    b.label(x, row_y, 190.0, 28.0, &truncate(name, 18), TextTone::Normal);
-                    b.button(x + 196.0, row_y, 48.0, 28.0, "识别", Act::RecognizeFile(i), BtnStyle::Secondary);
-                    b.button(x + 248.0, row_y, 30.0, 28.0, "×", Act::RemoveFile(i), BtnStyle::Ghost);
-                }
-                row_y += 36.0;
-            }
-        }
-        Tab::Snipaste => {
-            b.button(16.0, row_y, 108.0, 34.0, "框选即识别", Act::StartShot("instant"), BtnStyle::Primary);
-            b.button(132.0, row_y, 108.0, 34.0, "截图工具栏", Act::StartShot("toolbar"), BtnStyle::Secondary);
-            let card_y = row_y + 42.0;
-            b.push(16.0, card_y, 432.0, 100.0, WKind::Panel, "", "", false);
-            b.label(28.0, card_y + 8.0, 300.0, 24.0, "最近截图", TextTone::Title);
-            let last_desc = snap
-                .last_shot_path
-                .as_ref()
-                .and_then(|p| std::path::Path::new(p).file_name())
-                .and_then(|s| s.to_str())
-                .map(|s| s.to_string())
-                .unwrap_or_else(|| "暂无截图".to_string());
-            b.label(28.0, card_y + 34.0, 380.0, 22.0, &last_desc, TextTone::Muted);
-            for (i, (label, action)) in [
-                ("保存", "save"),
-                ("复制", "copy"),
-                ("贴图", "pin"),
-                ("识别", "ocr"),
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                b.button(
-                    28.0 + i as f32 * 92.0,
-                    card_y + 62.0,
-                    84.0,
-                    28.0,
-                    label,
-                    Act::ShotAction("last", action),
-                    BtnStyle::Secondary,
-                );
-            }
-            b.push(460.0, card_y, 444.0, 100.0, WKind::Panel, "", "", false);
-            b.label(472.0, card_y + 8.0, 300.0, 24.0, "最近长截图", TextTone::Title);
-            let long_desc = snap
-                .long_result
-                .as_ref()
-                .map(|r| format!("{}×{} 像素 · {} 帧", r.width, r.height, r.frames))
-                .unwrap_or_else(|| "暂无长截图".to_string());
-            b.label(472.0, card_y + 34.0, 380.0, 22.0, &long_desc, TextTone::Muted);
-            for (i, (label, action)) in [
-                ("保存", "save"),
-                ("复制", "copy"),
-                ("贴图", "pin"),
-                ("识别", "ocr"),
-                ("清除", "clear"),
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                b.button(
-                    472.0 + i as f32 * 84.0,
-                    card_y + 62.0,
-                    78.0,
-                    28.0,
-                    label,
-                    Act::ShotAction("long", action),
-                    if action == "clear" { BtnStyle::Danger } else { BtnStyle::Secondary },
-                );
-            }
-            row_y = card_y + 112.0;
-        }
-        Tab::Settings => {}
-    }
-
-    // 原文 / 翻译区
-    let footer_y = 666.0;
-    let area_top = row_y;
-    let area_h = (footer_y - area_top - 8.0).max(140.0);
-    let is_right = settings.language.translate_layout == "右侧";
-    let split = (settings.translate_split / 100.0).clamp(0.15, 0.80) as f32;
-    let (editor_rect, splitter_rect, trans_rect);
-    if is_right {
-        let total_w = 888.0;
-        let editor_w = ((total_w - 12.0) * split).max(120.0);
-        editor_rect = (16.0, area_top, editor_w, area_h);
-        splitter_rect = (16.0 + editor_w, area_top, 12.0, area_h);
-        trans_rect = (16.0 + editor_w + 12.0, area_top, (total_w - 12.0 - editor_w).max(120.0), area_h);
-    } else {
-        let editor_h = ((area_h - 12.0) * split).max(70.0);
-        editor_rect = (16.0, area_top, 888.0, editor_h);
-        splitter_rect = (16.0, area_top + editor_h, 888.0, 12.0);
-        trans_rect = (16.0, area_top + editor_h + 12.0, 888.0, (area_h - 12.0 - editor_h).max(70.0));
-    }
-    // 原文面板
-    let (ex, ey, ew, eh) = editor_rect;
-    b.push(ex, ey, ew, eh, WKind::Panel, "", "", false);
-    b.label(ex + 12.0, ey + 6.0, 180.0, 24.0, "识别结果", TextTone::Title);
-    b.button(ex + ew - 66.0, ey + 4.0, 56.0, 26.0, "复制", Act::CopyEditor, BtnStyle::Secondary);
-    if snap.result_error.is_some() {
-        b.label(
-            ex + 12.0,
-            ey + 30.0,
-            ew - 24.0,
-            20.0,
-            &truncate(snap.result_error.as_deref().unwrap_or(""), 50),
-            TextTone::Error,
-        );
-    }
-    let editor_value = ui
-        .editor_text
-        .clone();
-    let editor_placeholder = "识别结果将显示在这里…".to_string();
-    let edit_matches = ui
-        .edit
-        .as_ref()
-        .map(|e| e.field == Field::Editor)
-        .unwrap_or(false);
-    let mut editor_widget = Widget {
-        x: ex + 8.0,
-        y: ey + 34.0,
-        w: (ew - 16.0).max(40.0),
-        h: (eh - 42.0).max(40.0),
-        kind: WKind::EditorArea,
-        label: "editor".to_string(),
-        value: if edit_matches {
-            format!("{}│", ui.edit.as_ref().unwrap().text)
-        } else if editor_value.is_empty() {
-            editor_placeholder
-        } else {
-            editor_value
-        },
-        active: false,
-        editing: edit_matches,
-    };
-    editor_widget.active = edit_matches;
-    b.widgets.push(editor_widget);
-    // 分割条
-    b.push(
-        splitter_rect.0,
-        splitter_rect.1,
-        splitter_rect.2,
-        splitter_rect.3,
-        WKind::Splitter,
-        "",
-        "",
-        false,
-    );
-    // 翻译面板
-    let (tx, ty, tw, th) = trans_rect;
-    b.push(tx, ty, tw, th, WKind::Panel, "", "", false);
-    b.label(tx + 12.0, ty + 6.0, 120.0, 24.0, "翻译结果", TextTone::Title);
-    b.button(
-        tx + 118.0,
-        ty + 4.0,
-        96.0,
-        26.0,
-        &format!("→ {}", settings.language.translate_target),
-        Act::CycleTarget(1),
-        BtnStyle::Secondary,
-    );
-    b.button(tx + tw - 66.0, ty + 4.0, 56.0, 26.0, "复制", Act::CopyTranslation, BtnStyle::Secondary);
-    let mut trans_y = ty + 34.0;
-    if let Some(fb) = &snap.translation_feedback {
-        b.label(
-            tx + 12.0,
-            trans_y,
-            tw - 24.0,
-            20.0,
-            &fb.message,
-            if fb.ok { TextTone::Ok } else { TextTone::Error },
-        );
-        trans_y += 22.0;
-    }
-    let translation = snap.translation.clone();
-    b.push(
-        tx + 8.0,
-        trans_y,
-        (tw - 16.0).max(40.0),
-        (ty + th - trans_y - 8.0).max(30.0),
-        WKind::TranslationArea,
-        "",
-        if translation.is_empty() {
-            "点击顶部「翻译」按钮生成译文".to_string()
-        } else {
-            translation
-        },
-        false,
-    );
-    let _ = (ocr_name, settings);
+fn settings_card_start(b: &mut Builder, x: f32, y: f32, w: f32, h: f32, title: &str) -> f32 {
+    b.panel(x, y, w, h, rgb(0xFFFFFF), 12.0, Some((rgba(0x0000000A), 0.5)));
+    b.label(x + 16.0, y + 14.0, w - 32.0, 20.0, title, 15.0, TextTone::Normal, true);
+    y + 14.0 + 20.0 + 6.0
 }
 
-fn build_settings(b: &mut Builder, ui: &UiState, snap: &MainSnapshot, y0: f32) {
-    let settings = &snap.settings;
-    for (page, label, x, w) in [
-        (SettingsPage::General, "通用", 16.0, 80.0),
-        (SettingsPage::Ocr, "OCR 引擎", 102.0, 96.0),
-        (SettingsPage::Translate, "翻译服务", 204.0, 96.0),
-        (SettingsPage::Shortcuts, "快捷键", 306.0, 86.0),
-    ] {
-        b.button_active(x, y0, w, 30.0, label, Act::SettingsPage(page), ui.settings_page == page);
+fn settings_select_row(b: &mut Builder, x: f32, y: f32, w: f32, label_w: f32, label: &str, value: &str, act: Act) {
+    b.label(x, y + 6.0, label_w, 20.0, label, 13.0, TextTone::Normal, false);
+    b.select(x + label_w + 8.0, y, (w - label_w - 8.0).max(70.0), 32.0, value, act);
+}
+
+fn settings_checkbox_row(b: &mut Builder, x: f32, y: f32, w: f32, label: &str, act: Act, checked: bool) {
+    b.checkbox(x, y, w, label, act, checked);
+}
+
+fn settings_fields(b: &mut Builder, x: f32, y: f32, w: f32, plugin: &str, keys: &[(&'static str, &'static str)], snap: &MainSnapshot) -> f32 {
+    let mut cy = y;
+    let configured = snap.configured_keys.iter().any(|p| p == plugin);
+    for (key, label) in keys {
+        b.label(x, cy, w, 16.0, label, 12.0, TextTone::Muted, false);
+        let value = plugin_field_value(snap, plugin, key);
+        let placeholder = if *key == "apiKey" {
+            if configured { "已配置（留空保持不变）" } else { "未配置" }
+        } else {
+            match *key {
+                "baseUrl" => active_ocr_meta(snap).or_else(|| active_translate_meta(snap)).and_then(|p| p.default_base_url.as_deref()).unwrap_or("默认"),
+                "model" => active_ocr_meta(snap).or_else(|| active_translate_meta(snap)).and_then(|p| p.default_model.as_deref()).unwrap_or("默认模型"),
+                "maxTokens" => "1024",
+                "endpoint" => "http://localhost:11434",
+                _ => "",
+            }
+        };
+        b.field(x, cy + 18.0, w, 30.0, Field::Plugin { plugin: plugin.to_string(), key }, value, placeholder);
+        cy += 52.0;
     }
-    let mut y = y0 + 44.0;
-    let mut toggle_row = |b: &mut Builder, label: &str, on: bool, act: Act, y: &mut f32| {
-        b.label(28.0, *y + 3.0, 320.0, 24.0, label, TextTone::Normal);
-        b.button_active(360.0, *y, 90.0, 30.0, if on { "已开启" } else { "已关闭" }, act, on);
-        *y += 38.0;
-    };
-    let mut cycle_row = |b: &mut Builder, label: &str, value: &str, act: Act, y: &mut f32| {
-        b.label(28.0, *y + 3.0, 320.0, 24.0, label, TextTone::Normal);
-        b.button(360.0, *y, 220.0, 30.0, &format!("{value}  ▸"), act, BtnStyle::Secondary);
-        *y += 38.0;
-    };
+    cy
+}
+
+fn build_settings(b: &mut Builder, ui: &UiState, snap: &MainSnapshot) {
+    let win_w = ui.win_w;
+    let win_h = ui.win_h;
+    // 旧版设置页顶栏：返回 + 居中标题
+    b.panel(0.0, 0.0, win_w, 40.0, rgba(0xFFFFFFF5), 0.0, None);
+    b.panel(0.0, 39.5, win_w, 1.0, rgb(0xE5E5EA), 0.0, None);
+    b.button(8.0, 8.0, 86.0, 24.0, "← 返回", Act::SettingsBack, BtnStyle::BackLink);
+    b.label_c(win_w / 2.0 - 60.0, 11.0, 120.0, 20.0, "设置", 14.0, TextTone::Normal, false);
+    let mut cy = 40.0;
+    cy += build_update_banner(b, snap, cy, win_w);
+    // 左侧导航
+    b.panel(0.0, cy, 200.0, win_h - cy, rgb(0xF2F2F7), 0.0, None);
+    b.panel(199.5, cy, 1.0, win_h - cy, rgb(0xE5E5EA), 0.0, None);
+    let pages = [
+        (SettingsPage::General, "常规"),
+        (SettingsPage::Config, "配置"),
+        (SettingsPage::Screenshot, "截图"),
+        (SettingsPage::Api, "接口"),
+        (SettingsPage::Shortcuts, "快捷键"),
+        (SettingsPage::Update, "更新"),
+        (SettingsPage::About, "关于"),
+    ];
+    for (i, (page, label)) in pages.iter().enumerate() {
+        let y = cy + 12.0 + i as f32 * 34.0;
+        let style = if ui.settings_page == *page { BtnStyle::SidebarActive } else { BtnStyle::SidebarIdle };
+        b.button(8.0, y, 184.0, 32.0, label, Act::SettingsPage(*page), style);
+    }
+    // 右侧内容区（可滚动，按内容裁剪）
+    let content_x = 201.0f32;
+    let content_w = win_w - content_x;
+    b.panel(content_x, cy, content_w, win_h - cy, rgb(0xF2F2F7), 0.0, None);
+    let mut page = Builder::new(ui);
+    let x0 = content_x + 20.0;
+    let card_w = (content_w - 40.0).max(200.0);
+    let inner_x = x0 + 16.0;
+    let inner_w = card_w - 32.0;
+    let settings = &snap.settings;
+    let mut y = cy + 12.0;
     match ui.settings_page {
         SettingsPage::General => {
-            toggle_row(b, "开机自启", settings.startup.auto_start, Act::ToggleAutoStart, &mut y);
-            toggle_row(b, "识别后自动复制", settings.after_recognize.auto_copy, Act::ToggleAutoCopy, &mut y);
-            toggle_row(b, "首行缩进", settings.style.first_line_indent, Act::ToggleFirstLineIndent, &mut y);
-            toggle_row(b, "翻译结果显示在右侧", settings.language.translate_layout == "右侧", Act::ToggleTranslateRight, &mut y);
-            toggle_row(b, "截图前隐藏主窗口", settings.screenshot.hide_main_window, Act::ToggleHideMain, &mut y);
-            toggle_row(b, "字数统计使用字符模式", settings.config.word_count_mode == "字符模式", Act::ToggleCharCount, &mut y);
-            toggle_row(b, "关闭窗口时最小化到托盘", settings.quick_action.close_action == "最小化到托盘", Act::ToggleCloseToTray, &mut y);
-            toggle_row(b, "托盘单击显示窗口", settings.quick_action.tray_click == "显示窗口", Act::ToggleTrayShow, &mut y);
-            toggle_row(b, "macOS Dock 栏驻留", settings.quick_action.dock_icon != "隐藏", Act::ToggleDockResident, &mut y);
-            cycle_row(b, "正文字号", &settings.style.font_size, Act::CycleFontSize, &mut y);
-            cycle_row(b, "正文字体", &settings.style.font_style, Act::CycleFontStyle, &mut y);
-            cycle_row(b, "段落对齐", &settings.style.paragraph_align, Act::CycleAlign, &mut y);
-            b.label(28.0, y + 3.0, 320.0, 24.0, "翻译区占比", TextTone::Normal);
-            b.button(360.0, y, 36.0, 30.0, "−", Act::SplitDelta(-5), BtnStyle::Secondary);
-            b.label(402.0, y + 3.0, 90.0, 24.0, &format!("{:.0}%", settings.translate_split), TextTone::Normal);
-            b.button(490.0, y, 36.0, 30.0, "+", Act::SplitDelta(5), BtnStyle::Secondary);
+            let h = 84.0;
+            let mut py = settings_card_start(&mut page, x0, y, card_w, h, "启动时");
+            settings_checkbox_row(&mut page, inner_x, py, inner_w, "开机时自动启动", Act::ToggleAutoStart, settings.startup.auto_start);
+            y += h + 10.0;
+            let mut py = settings_card_start(&mut page, x0, y, card_w, h, "识别后");
+            settings_checkbox_row(&mut page, inner_x, py, inner_w, "识别后复制到剪贴板", Act::ToggleAutoCopy, settings.after_recognize.auto_copy);
+            y += h + 10.0;
+            let h = 158.0;
+            let mut py = settings_card_start(&mut page, x0, y, card_w, h, "语言设置");
+            settings_select_row(&mut page, inner_x, py, inner_w, 80.0, "翻译目标", &settings.language.translate_target, Act::CycleTarget(1));
+            py += 36.0;
+            settings_select_row(&mut page, inner_x, py, inner_w, 80.0, "翻译结果显示", &settings.language.translate_layout, Act::ToggleTranslateRight);
+            py += 38.0;
+            page.label(inner_x, py, inner_w, 28.0, "翻译结果独立成框，显示在识别原文的下方或右侧", 11.0, TextTone::Gray2, false);
         }
-        SettingsPage::Ocr => {
-            let name = active_ocr_meta(snap)
-                .map(|p| p.name.clone())
-                .unwrap_or_else(|| settings.active_ocr_plugin.clone());
-            cycle_row(b, "当前 OCR 引擎", &name, Act::CycleOcr(1), &mut y);
-            let plugin = settings.active_ocr_plugin.clone();
-            let configured = snap.configured_keys.contains(&plugin);
-            b.field(
-                28.0,
-                y,
-                640.0,
-                34.0,
-                Field::Plugin {
-                    plugin: plugin.clone(),
-                    key: "apiKey",
-                },
-                "API Key",
-                plugin_field_value(snap, &plugin, "apiKey"),
-                if configured {
-                    "已配置（留空保持不变）"
-                } else {
-                    "未配置"
-                },
-            );
-            // field() 不显示标签，这里在左侧放标签；为便于布局改用两列：标签行 + 输入框
-            // 简化：输入框放在标签下方
-            b.widgets.pop();
-            b.label(28.0, y, 260.0, 22.0, "API Key", TextTone::Normal);
-            b.field(
-                360.0,
-                y - 2.0,
-                420.0,
-                32.0,
-                Field::Plugin {
-                    plugin: plugin.clone(),
-                    key: "apiKey",
-                },
-                "",
-                plugin_field_value(snap, &plugin, "apiKey"),
-                if configured { "已配置（留空保持不变）" } else { "未配置" },
-            );
-            y += 42.0;
-            b.label(28.0, y, 260.0, 22.0, "Base URL", TextTone::Normal);
-            b.field(
-                360.0,
-                y - 2.0,
-                420.0,
-                32.0,
-                Field::Plugin {
-                    plugin: plugin.clone(),
-                    key: "baseUrl",
-                },
-                "",
-                plugin_field_value(snap, &plugin, "baseUrl"),
-                active_ocr_meta(snap).and_then(|p| p.default_base_url.as_deref()).unwrap_or("默认"),
-            );
-            y += 42.0;
-            b.label(28.0, y, 260.0, 22.0, "模型", TextTone::Normal);
-            b.field(
-                360.0,
-                y - 2.0,
-                420.0,
-                32.0,
-                Field::Plugin {
-                    plugin: plugin.clone(),
-                    key: "model",
-                },
-                "",
-                plugin_field_value(snap, &plugin, "model"),
-                active_ocr_meta(snap).and_then(|p| p.default_model.as_deref()).unwrap_or("默认模型"),
-            );
-            y += 42.0;
-            b.label(28.0, y, 260.0, 22.0, "最大 Tokens", TextTone::Normal);
-            b.field(
-                360.0,
-                y - 2.0,
-                420.0,
-                32.0,
-                Field::Plugin {
-                    plugin: plugin.clone(),
-                    key: "maxTokens",
-                },
-                "",
-                plugin_field_value(snap, &plugin, "maxTokens"),
-                "1024",
-            );
-            y += 42.0;
-            if plugin == "local-llm" {
-                b.label(28.0, y, 260.0, 22.0, "Ollama Endpoint", TextTone::Normal);
-                b.field(
-                    360.0,
-                    y - 2.0,
-                    420.0,
-                    32.0,
-                    Field::Plugin {
-                        plugin: plugin.clone(),
-                        key: "endpoint",
-                    },
-                    "",
-                    plugin_field_value(snap, &plugin, "endpoint"),
-                    "http://localhost:11434",
-                );
-                y += 42.0;
+        SettingsPage::Config => {
+            let cell_w = (inner_w - 12.0) / 2.0;
+            let col2 = inner_x + cell_w + 12.0;
+            let h = 124.0;
+            let mut py = settings_card_start(&mut page, x0, y, card_w, h, "样式");
+            settings_select_row(&mut page, inner_x, py, cell_w, 56.0, "字体大小", &settings.style.font_size, Act::CycleFontSize);
+            settings_select_row(&mut page, col2, py, cell_w, 56.0, "字体样式", &settings.style.font_style, Act::CycleFontStyle);
+            py += 34.0;
+            settings_checkbox_row(&mut page, inner_x, py + 2.0, cell_w, "首行缩进", Act::ToggleFirstLineIndent, settings.style.first_line_indent);
+            settings_select_row(&mut page, col2, py, cell_w, 56.0, "段落对齐", &settings.style.paragraph_align, Act::CycleAlign);
+            y += h + 10.0;
+            let h = 88.0;
+            let mut py = settings_card_start(&mut page, x0, y, card_w, h, "设置");
+            settings_select_row(&mut page, inner_x, py, 300.0, 70.0, "字数统计", &settings.config.word_count_mode, Act::ToggleCharCount);
+            y += h + 10.0;
+            let h = 124.0;
+            let mut py = settings_card_start(&mut page, x0, y, card_w, h, "快捷操作");
+            settings_select_row(&mut page, inner_x, py, cell_w, 56.0, "关闭软件", &settings.quick_action.close_action, Act::ToggleCloseToTray);
+            settings_select_row(&mut page, col2, py, cell_w, 56.0, "单击托盘", &settings.quick_action.tray_click, Act::ToggleTrayShow);
+            py += 34.0;
+            settings_select_row(&mut page, inner_x, py, cell_w, 56.0, "Dock 栏", &settings.quick_action.dock_icon, Act::ToggleDockResident);
+            y += h + 10.0;
+            let h = 120.0;
+            let mut py = settings_card_start(&mut page, x0, y, card_w, h, "数据管理");
+            page.button(inner_x, py, 76.0, 28.0, "清除缓存", Act::ClearCache, BtnStyle::Danger);
+            page.label(inner_x, py + 36.0, inner_w, 16.0, "清除临时文件和识别历史", 11.0, TextTone::Gray2, false);
+        }
+        SettingsPage::Screenshot => {
+            let h = 84.0;
+            let mut py = settings_card_start(&mut page, x0, y, card_w, h, "截图设置");
+            settings_checkbox_row(&mut page, inner_x, py, inner_w, "截图时隐藏主窗口", Act::ToggleHideMain, settings.screenshot.hide_main_window);
+            py += 28.0;
+            let _ = py;
+        }
+        SettingsPage::Api => {
+            let ocr_plugin = settings.active_ocr_plugin.clone();
+            let ocr_name = active_ocr_meta(snap).map(|p| p.name.clone()).unwrap_or_else(|| ocr_plugin.clone());
+            let ocr_fields: Vec<(&'static str, &'static str)> = match ocr_plugin.as_str() {
+                "local-llm" => vec![("endpoint", "Ollama 地址"), ("model", "模型名称")],
+                "openai-vision" => vec![("apiKey", "API Key"), ("model", "模型"), ("maxTokens", "最大Token数")],
+                "qwen-vision" | "zhipu-vision" | "doubao-vision" | "gemini-vision" | "mimo-vision" | "claude-vision" => {
+                    vec![("apiKey", "API Key"), ("model", "模型"), ("baseUrl", "Base URL"), ("maxTokens", "最大Token数")]
+                }
+                _ => vec![],
+            };
+            let half_w = ((card_w - 12.0) / 2.0).max(180.0);
+            let inner_half = half_w - 32.0;
+            let card_h = 40.0 + 84.0 + ocr_fields.len() as f32 * 52.0 + 16.0;
+            let mut py = settings_card_start(&mut page, x0, y, half_w, card_h, "OCR 引擎");
+            page.label(inner_x, py, inner_half, 16.0, "选择引擎:", 12.0, TextTone::Muted, false);
+            page.select(inner_x, py + 18.0, inner_half, 32.0, &ocr_name, Act::CycleOcr(1));
+            page.label(inner_x, py + 58.0, inner_half, 18.0, "用于截图与文件识别", 11.0, TextTone::Gray2, false);
+            if !ocr_fields.is_empty() {
+                settings_fields(&mut page, inner_x, py + 84.0, inner_half, &ocr_plugin, &ocr_fields, snap);
+            } else {
+                page.label(inner_x, py + 84.0, inner_half, 18.0, "本地引擎，无需 API Key", 12.0, TextTone::Gray2, false);
             }
-            b.label(
-                28.0,
-                y + 6.0,
-                760.0,
-                40.0,
-                "本地引擎（PaddleOCR / RapidOCR / Indra / 本地LLM）需已安装对应组件；\nAPI Key 仅保存在本机应用数据目录，不会出现在界面快照或日志中。",
-                TextTone::Muted,
-            );
-        }
-        SettingsPage::Translate => {
-            let name = active_translate_meta(snap)
-                .map(|p| p.name.clone())
-                .unwrap_or_else(|| settings.active_translation_plugin.clone());
-            cycle_row(b, "当前翻译服务", &name, Act::CycleTranslate(1), &mut y);
-            let plugin = settings.active_translation_plugin.clone();
-            let configured = snap.configured_keys.contains(&plugin);
-            b.label(28.0, y, 260.0, 22.0, "API Key", TextTone::Normal);
-            b.field(
-                360.0,
-                y - 2.0,
-                420.0,
-                32.0,
-                Field::Plugin {
-                    plugin: plugin.clone(),
-                    key: "apiKey",
-                },
-                "",
-                plugin_field_value(snap, &plugin, "apiKey"),
-                if configured { "已配置（留空保持不变）" } else { "未配置（本地/Google 无需）" },
-            );
-            y += 42.0;
-            b.label(28.0, y, 260.0, 22.0, "Base URL", TextTone::Normal);
-            b.field(
-                360.0,
-                y - 2.0,
-                420.0,
-                32.0,
-                Field::Plugin {
-                    plugin: plugin.clone(),
-                    key: "baseUrl",
-                },
-                "",
-                plugin_field_value(snap, &plugin, "baseUrl"),
-                active_translate_meta(snap).and_then(|p| p.default_base_url.as_deref()).unwrap_or("默认"),
-            );
-            y += 42.0;
-            b.label(28.0, y, 260.0, 22.0, "模型", TextTone::Normal);
-            b.field(
-                360.0,
-                y - 2.0,
-                420.0,
-                32.0,
-                Field::Plugin {
-                    plugin: plugin.clone(),
-                    key: "model",
-                },
-                "",
-                plugin_field_value(snap, &plugin, "model"),
-                active_translate_meta(snap).and_then(|p| p.default_model.as_deref()).unwrap_or("默认模型"),
-            );
-            y += 42.0;
-            cycle_row(b, "翻译目标语言", &settings.language.translate_target, Act::CycleTarget(1), &mut y);
-            b.label(
-                28.0,
-                y + 6.0,
-                760.0,
-                40.0,
-                "Google 翻译使用语言代码；大模型与本地 HY-MT 使用中文语言名。",
-                TextTone::Muted,
-            );
+            let tr_plugin = settings.active_translation_plugin.clone();
+            let tr_name = active_translate_meta(snap).map(|p| p.name.clone()).unwrap_or_else(|| tr_plugin.clone());
+            let tr_fields: Vec<(&'static str, &'static str)> = match tr_plugin.as_str() {
+                "google-translate" | "hymt-translate" => vec![],
+                _ => vec![("apiKey", "API Key"), ("model", "模型"), ("baseUrl", "Base URL")],
+            };
+            let card_h = 40.0 + 84.0 + tr_fields.len() as f32 * 52.0 + 16.0;
+            let rx = x0 + half_w + 12.0;
+            let rinner = rx + 16.0;
+            let mut py = settings_card_start(&mut page, rx, y, half_w, card_h, "翻译服务");
+            page.label(rinner, py, inner_half, 16.0, "选择翻译:", 12.0, TextTone::Muted, false);
+            page.select(rinner, py + 18.0, inner_half, 32.0, &tr_name, Act::CycleTranslate(1));
+            page.label(rinner, py + 58.0, inner_half, 18.0, "译文显示在独立翻译框", 11.0, TextTone::Gray2, false);
+            if !tr_fields.is_empty() {
+                settings_fields(&mut page, rinner, py + 84.0, inner_half, &tr_plugin, &tr_fields, snap);
+            } else {
+                page.label(rinner, py + 84.0, inner_half, 18.0, "无需 API Key", 12.0, TextTone::Gray2, false);
+            }
         }
         SettingsPage::Shortcuts => {
-            for (label, key, name) in [
-                ("截图识别热键", "screenshot", "screenshot"),
-                ("复制文本热键", "copy", "copy"),
-                ("翻译热键", "translate", "translate"),
+            let h = 252.0;
+            let mut py = settings_card_start(&mut page, x0, y, card_w, h, "全局快捷键");
+            page.label(inner_x, py, inner_w, 18.0, "快捷键在应用后台也能生效。点击输入框修改后按回车保存。", 12.0, TextTone::Muted, false);
+            py += 22.0;
+            page.panel(inner_x, py, inner_w, 44.0, rgba(0xFF950014), 8.0, None);
+            page.label(inner_x + 8.0, py + 6.0, inner_w - 16.0, 34.0, "这些是系统级快捷键：注册之后，其他软件里同一个组合会被本应用接管。留空表示禁用。", 11.5, TextTone::Orange, false);
+            py += 54.0;
+            for (label, key, value) in [
+                ("截图识别", "screenshot", settings.shortcuts.screenshot.clone()),
+                ("复制文本", "copy", settings.shortcuts.copy.clone()),
+                ("翻译", "translate", settings.shortcuts.translate.clone()),
             ] {
-                let current = match name {
-                    "screenshot" => settings.shortcuts.screenshot.clone(),
-                    "copy" => settings.shortcuts.copy.clone(),
-                    _ => settings.shortcuts.translate.clone(),
-                };
-                b.label(28.0, y, 260.0, 22.0, label, TextTone::Normal);
-                b.field(
-                    360.0,
-                    y - 2.0,
-                    420.0,
-                    32.0,
-                    Field::Shortcut(key),
-                    "",
-                    current,
-                    "留空表示禁用",
-                );
-                y += 42.0;
+                page.label(inner_x, py + 6.0, 70.0, 20.0, label, 13.0, TextTone::Normal, false);
+                page.field(inner_x + 78.0, py, 230.0, 32.0, Field::Shortcut(key), value, "留空表示禁用");
+                py += 40.0;
             }
-            b.label(
-                28.0,
-                y + 6.0,
-                760.0,
-                40.0,
-                "组合串格式：修饰键在前、主键在后，如 CmdOrCtrl+Shift+S。回车保存并立即重新注册。",
-                TextTone::Muted,
-            );
+        }
+        SettingsPage::Update => {
+            let h = 176.0;
+            let mut py = settings_card_start(&mut page, x0, y, card_w, h, "版本更新");
+            page.label(inner_x, py, inner_w, 20.0, "当前版本: 0.4.1", 13.0, TextTone::Normal, false);
+            py += 28.0;
+            let busy = matches!(snap.update_phase.as_str(), "checking" | "downloading" | "installing");
+            page.button(inner_x, py, 96.0, 36.0, if snap.update_phase == "checking" { "检查中..." } else { "检查更新" }, Act::CheckUpdate,
+                if busy { BtnStyle::Secondary } else { BtnStyle::Primary });
+            if snap.update_phase == "available" {
+                page.button(inner_x + 108.0, py, 104.0, 36.0, "下载并安装", Act::InstallUpdate, BtnStyle::Success);
+            }
+            py += 46.0;
+            let text = match snap.update_phase.as_str() {
+                "checking" => "正在检查更新…".to_string(),
+                "available" => format!("发现新版本 v{}", snap.update_version.clone().unwrap_or_default()),
+                "downloading" => format!("正在下载 v{}…{}", snap.update_version.clone().unwrap_or_default(),
+                    if snap.update_percent >= 0 { format!(" {}%", snap.update_percent) } else { String::new() }),
+                "installing" => snap.update_message.clone().unwrap_or_else(|| "正在安装，应用即将重启…".to_string()),
+                "done" => snap.update_message.clone().unwrap_or_else(|| "已是最新版本".to_string()),
+                "error" => snap.update_message.clone().unwrap_or_else(|| "检查更新失败".to_string()),
+                _ => String::new(),
+            };
+            if !text.is_empty() {
+                page.label(inner_x, py, inner_w, 30.0, &text, 12.0, if snap.update_phase == "error" { TextTone::BannerRed } else { TextTone::Muted }, false);
+            }
+        }
+        SettingsPage::About => {
+            let cx = content_x + content_w / 2.0;
+            page.push(cx - 40.0, cy + 44.0, 80.0, 80.0, WKind::Logo { size: 80.0 });
+            page.label_c(cx - 100.0, cy + 136.0, 200.0, 28.0, "须臾OCR", 20.0, TextTone::Normal, true);
+            page.label_c(cx - 100.0, cy + 170.0, 200.0, 18.0, "版本 0.4.1", 13.0, TextTone::Muted, false);
+            page.label_c(x0, cy + 198.0, card_w, 48.0, "智能OCR桌面软件\n支持 PaddleOCR / RapidOCR / OpenAI / 通义千问 / 智谱 / 豆包 / Gemini / MiMo / DeepSeek / Claude / 本地LLM", 12.0, TextTone::Gray2, false);
+        }
+    }
+    let _ = y;
+    let scroll = ui.settings_scroll;
+    for mut w in page.widgets {
+        w.y -= scroll;
+        if w.y + w.h > cy + 1.0 && w.y < win_h {
+            b.widgets.push(w);
         }
     }
 }
@@ -973,10 +984,21 @@ fn dispatch(shared: &Rc<RefCell<UiState>>, act: Act, window: &mut Window, cx: &m
         let mut local_only = false;
         match act {
             Act::SetTab(tab) => {
+                if tab == Tab::Settings && ui.tab != Tab::Settings {
+                    ui.prev_tab = ui.tab;
+                }
                 ui.tab = tab;
                 ui.menu_open = false;
+                ui.settings_scroll = 0.0;
             }
-            Act::SettingsPage(page) => ui.settings_page = page,
+            Act::SettingsBack => {
+                ui.tab = if ui.prev_tab == Tab::Settings { Tab::Screenshot } else { ui.prev_tab };
+                ui.menu_open = false;
+            }
+            Act::SettingsPage(page) => {
+                ui.settings_page = page;
+                ui.settings_scroll = 0.0;
+            }
             Act::ToggleMenu => ui.menu_open = !ui.menu_open,
             Act::ToggleHistory => {
                 ui.history_open = !ui.history_open;
@@ -990,6 +1012,8 @@ fn dispatch(shared: &Rc<RefCell<UiState>>, act: Act, window: &mut Window, cx: &m
                 ui.history_page = next as usize;
             }
             Act::ClearHistory => send_msg = Some(AppToMain::ClearHistory),
+            Act::ClearFiles => send_msg = Some(AppToMain::ClearFiles),
+            Act::ClearCache => send_msg = Some(AppToMain::ClearCache),
             Act::RestoreHistory(id) => {
                 ui.history_open = false;
                 send_msg = Some(AppToMain::RestoreHistory { id });
@@ -1102,7 +1126,7 @@ fn dispatch(shared: &Rc<RefCell<UiState>>, act: Act, window: &mut Window, cx: &m
             Act::ToggleCloseToTray => {
                 settings.quick_action.close_action =
                     if settings.quick_action.close_action == "最小化到托盘" {
-                        "退出应用".to_string()
+                        "直接退出".to_string()
                     } else {
                         "最小化到托盘".to_string()
                     };
@@ -1127,7 +1151,7 @@ fn dispatch(shared: &Rc<RefCell<UiState>>, act: Act, window: &mut Window, cx: &m
                 save = true;
             }
             Act::CycleFontSize => {
-                const SIZES: [&str; 4] = ["小四", "四号", "五号", "13px"];
+                const SIZES: [&str; 4] = ["小四", "小三", "四号", "五号"];
                 let cur = SIZES
                     .iter()
                     .position(|s| *s == settings.style.font_size)
@@ -1136,12 +1160,12 @@ fn dispatch(shared: &Rc<RefCell<UiState>>, act: Act, window: &mut Window, cx: &m
                 save = true;
             }
             Act::CycleFontStyle => {
-                const STYLES: [&str; 3] = ["新罗马", "黑体", "等宽"];
+                const STYLES: [&str; 4] = ["新罗马", "宋体", "微软雅黑", "黑体"];
                 let cur = STYLES
                     .iter()
                     .position(|s| *s == settings.style.font_style)
                     .unwrap_or(0);
-                settings.style.font_style = STYLES[cycle_index(3, cur, 1)].to_string();
+                settings.style.font_style = STYLES[cycle_index(4, cur, 1)].to_string();
                 save = true;
             }
             Act::CycleAlign => {
@@ -1151,11 +1175,6 @@ fn dispatch(shared: &Rc<RefCell<UiState>>, act: Act, window: &mut Window, cx: &m
                     .position(|s| *s == settings.style.paragraph_align)
                     .unwrap_or(0);
                 settings.style.paragraph_align = ALIGNS[cycle_index(4, cur, 1)].to_string();
-                save = true;
-            }
-            Act::SplitDelta(delta) => {
-                settings.translate_split =
-                    (settings.translate_split + delta as f64).clamp(15.0, 80.0);
                 save = true;
             }
         }
@@ -1241,7 +1260,7 @@ fn commit_edit(shared: &Rc<RefCell<UiState>>) {
 
 fn hit_test(widgets: &[Widget], pos: (f32, f32)) -> Option<usize> {
     for (i, w) in widgets.iter().enumerate().rev() {
-        if matches!(w.kind, WKind::Label(_)) {
+        if matches!(w.kind, WKind::Label) {
             continue;
         }
         if pos.0 >= w.x && pos.1 >= w.y && pos.0 <= w.x + w.w && pos.1 <= w.y + w.h {
@@ -1271,8 +1290,7 @@ impl MainView {
         let editing_same = {
             let ui = self.shared.borrow();
             match (&hit, &ui.edit) {
-                (Some(w), Some(e)) => matches!(&w.kind, WKind::TextField(f) if *f == e.field)
-                    || matches!(&w.kind, WKind::EditorArea if e.field == Field::Editor),
+                (Some(w), Some(e)) => matches!(&w.kind, WKind::TextField(f) if *f == e.field),
                 _ => false,
             }
         };
@@ -1281,15 +1299,18 @@ impl MainView {
         }
         // 分割条拖动优先
         if let Some(w) = &hit {
-            if matches!(w.kind, WKind::Splitter) && event.button == MouseButton::Left {
+            if matches!(w.kind, WKind::Splitter { .. }) && event.button == MouseButton::Left {
                 self.shared.borrow_mut().dragging_split = true;
                 return;
             }
         }
         if let Some(w) = hit {
             match w.kind {
-                WKind::Button(act, _) => {
-                    // 按钮可能需要点击后的最新文本
+                WKind::Button { act, .. }
+                | WKind::IconButton { act, .. }
+                | WKind::Checkbox { act, .. }
+                | WKind::Select { act }
+                | WKind::Dropzone { act } => {
                     dispatch(&self.shared, act, window, cx);
                 }
                 WKind::TextField(field) => {
@@ -1320,15 +1341,6 @@ impl MainView {
                     });
                     window.focus(&self.focus, cx);
                 }
-                WKind::EditorArea => {
-                    let initial = self.shared.borrow().editor_text.clone();
-                    self.shared.borrow_mut().edit = Some(EditState {
-                        field: Field::Editor,
-                        text: initial,
-                        marked: None,
-                    });
-                    window.focus(&self.focus, cx);
-                }
                 WKind::Scrim(act) => dispatch(&self.shared, act, window, cx),
                 _ => {}
             }
@@ -1336,7 +1348,7 @@ impl MainView {
             return;
         }
         // 标题栏空白拖动 / 点空白关闭菜单
-        if pos.1 < 44.0 {
+        if pos.1 < 40.0 {
             window.start_window_move();
         } else {
             self.shared.borrow_mut().menu_open = false;
@@ -1345,34 +1357,28 @@ impl MainView {
     }
 
     fn handle_move(&mut self, event: &MouseMoveEvent, cx: &mut App) {
-        let (dragging, tab) = {
+        let (dragging, area) = {
             let ui = self.shared.borrow();
-            (ui.dragging_split, ui.tab)
+            (ui.dragging_split, ui.split_area)
         };
         if !dragging {
             return;
         }
+        let Some((ax, ay, aw, ah, vertical)) = area else {
+            return;
+        };
         let pos = (event.position.x.as_f32(), event.position.y.as_f32());
         {
             let mut ui = self.shared.borrow_mut();
             let Some(snap) = ui.snapshot.as_mut() else {
                 return;
             };
-            let is_right = snap.settings.language.translate_layout == "右侧";
-            let footer_y: f32 = 666.0;
-            let top_extra: f32 = match tab {
-                Tab::Screenshot => 48.0 + 42.0,
-                Tab::File => 48.0 + 40.0 + if snap.files.is_empty() { 28.0 } else { 36.0 },
-                Tab::Snipaste => 48.0 + 42.0 + 112.0,
-                Tab::Settings => 48.0 + 44.0,
-            };
-            let area_h = (footer_y - top_extra - 8.0).max(140.0);
-            let split = if is_right {
-                ((pos.0 - 16.0) / (888.0 - 12.0) * 100.0).clamp(15.0, 80.0)
+            let pct = if vertical {
+                ((ax + aw - pos.0) / aw.max(1.0) * 100.0).clamp(15.0, 80.0)
             } else {
-                ((pos.1 - top_extra) / (area_h - 12.0) * 100.0).clamp(15.0, 80.0)
+                ((ay + ah - pos.1) / ah.max(1.0) * 100.0).clamp(15.0, 80.0)
             };
-            snap.settings.translate_split = (((split as f64) * 10.0).round() / 10.0).clamp(15.0, 80.0);
+            snap.settings.translate_split = ((pct as f64) * 10.0).round() / 10.0;
         }
         notify(&self.shared, cx);
     }
@@ -1494,29 +1500,366 @@ fn register_listeners(window: &mut Window, shared: &Rc<RefCell<UiState>>, focus:
             view.update(cx, |view, cx| view.handle_key(event, cx));
         }
     });
+    let shared_scroll = shared.clone();
+    window.on_mouse_event(move |event: &ScrollEvent, phase, _window, cx| {
+        if phase != DispatchPhase::Capture {
+            return;
+        }
+        let dy = match event.delta {
+            ScrollDelta::Pixels(p) => p.y.as_f32(),
+            ScrollDelta::Lines(p) => p.y * 20.0,
+        };
+        let view = { shared_scroll.borrow().view.clone() };
+        if let Some(view) = view {
+            view.update(cx, |_, cx| {
+                let mut ui = shared_scroll.borrow_mut();
+                if ui.tab == Tab::Settings {
+                    ui.settings_scroll =
+                        (ui.settings_scroll - dy).clamp(0.0, ui.settings_max_scroll);
+                    drop(ui);
+                    cx.notify();
+                }
+            });
+        }
+    });
 }
 
 fn tone_color(tone: TextTone) -> gpui::Rgba {
     match tone {
         TextTone::Normal => rgb(0x1C1C1E),
-        TextTone::Muted => rgb(0x6E6E73),
-        TextTone::Error => rgb(0xB3261E),
-        TextTone::Ok => rgb(0x1B7F3B),
-        TextTone::Title => rgb(0x1C1C1E),
+        TextTone::Muted => rgb(0x8E8E93),
+        TextTone::Gray2 => rgb(0xAEAEB2),
+        TextTone::Error => rgb(0xFF3B30),
+        TextTone::Ok => rgb(0x34C759),
+        TextTone::Blue => rgb(0x007AFF),
+        TextTone::Orange => rgb(0xC77700),
+        TextTone::BannerBlue => rgb(0x0B57D0),
+        TextTone::BannerRed => rgb(0xB3261E),
+        TextTone::White => rgb(0xFFFFFF),
     }
 }
 
 fn editor_font_size(settings: &MainSettings) -> f32 {
     match settings.style.font_size.as_str() {
-        "四号" => 16.0,
-        "五号" => 12.0,
-        "13px" => 13.0,
-        _ => 14.0,
+        "小三" => 19.0,
+        "四号" => 18.0,
+        "五号" => 14.0,
+        _ => 16.0,
+    }
+}
+
+fn button_colors(style: BtnStyle) -> (Option<Rgba>, Rgba, f32, bool, bool, Option<(Rgba, f32)>) {
+    // (bg, fg, radius, bold, centered, border)
+    match style {
+        BtnStyle::Primary => (Some(rgb(0x007AFF)), rgb(0xFFFFFF), 12.0, true, true, None),
+        BtnStyle::Success => (Some(rgb(0x34C759)), rgb(0xFFFFFF), 12.0, true, true, None),
+        BtnStyle::Danger => (Some(rgb(0xFF3B30)), rgb(0xFFFFFF), 12.0, false, true, None),
+        BtnStyle::Secondary => (Some(rgb(0xE5E5EA)), rgb(0x1C1C1E), 8.0, false, true, None),
+        BtnStyle::Accent => (Some(rgba(0x007AFF1F)), rgb(0x007AFF), 8.0, true, true, None),
+        BtnStyle::Action => (Some(rgb(0xFFFFFF)), rgb(0x007AFF), 6.0, false, true, Some((rgb(0xD1D1D6), 1.0))),
+        BtnStyle::Link => (None, rgb(0x007AFF), 6.0, false, true, None),
+        BtnStyle::LinkDanger => (None, rgb(0xFF3B30), 6.0, false, true, None),
+        BtnStyle::Ghost => (None, rgb(0x007AFF), 6.0, false, true, None),
+        BtnStyle::MenuGlyph => (None, rgb(0x8E8E93), 6.0, false, true, None),
+        BtnStyle::MenuItem => (None, rgb(0x1C1C1E), 8.0, false, false, None),
+        BtnStyle::MenuDanger => (None, rgb(0xFF3B30), 8.0, false, false, None),
+        BtnStyle::SidebarActive => (Some(rgba(0x007AFF1F)), rgb(0x007AFF), 8.0, true, false, None),
+        BtnStyle::SidebarIdle => (None, rgb(0x1C1C1E), 8.0, false, false, None),
+        BtnStyle::BannerAction => (Some(rgb(0x0B57D0)), rgb(0xFFFFFF), 8.0, true, true, None),
+        BtnStyle::BannerDanger => (Some(rgb(0xB3261E)), rgb(0xFFFFFF), 8.0, false, true, None),
+        BtnStyle::BannerGhost => (None, rgb(0x8E8E93), 8.0, false, true, None),
+        BtnStyle::HistoryItem => (None, rgb(0x000000), 0.0, false, true, None),
+        BtnStyle::BackLink => (None, rgb(0x007AFF), 6.0, false, false, None),
+        BtnStyle::ListItem => (None, rgb(0x1C1C1E), 6.0, false, false, None),
+        BtnStyle::Badge => (Some(rgb(0xE8F0FE)), rgb(0x007AFF), 6.0, false, true, None),
+    }
+}
+
+fn render_widget(w: &Widget, logo: Option<std::sync::Arc<RenderImage>>, editor_font: f32) -> gpui::AnyElement {
+    match &w.kind {
+        WKind::Panel { bg, border, radius } => {
+            let mut el = div()
+                .absolute()
+                .left(px(w.x))
+                .top(px(w.y))
+                .w(px(w.w))
+                .h(px(w.h))
+                .bg(*bg);
+            if *radius > 0.0 {
+                el = el.rounded(px(*radius));
+            }
+            if let Some((c, _)) = border {
+                el = el.border_1().border_color(*c);
+            }
+            el.into_any_element()
+        }
+        WKind::Label => {
+            let mut el = div()
+                .absolute()
+                .left(px(w.x))
+                .top(px(w.y))
+                .w(px(w.w))
+                .h(px(w.h))
+                .text_size(px(w.font_size))
+                .text_color(tone_color(w.tone))
+                .whitespace_normal()
+                .child(w.label.clone());
+            if w.bold {
+                el = el.font_weight(gpui::FontWeight::SEMIBOLD);
+            }
+            if w.center {
+                el = el.text_align(gpui::TextAlign::Center);
+            }
+            el.into_any_element()
+        }
+        WKind::IconButton { icon, size, active, .. } => {
+            let color = if *active { rgb(0x007AFF) } else { rgb(0x8E8E93) };
+            let mut el = div()
+                .absolute()
+                .left(px(w.x))
+                .top(px(w.y))
+                .w(px(w.w))
+                .h(px(w.h))
+                .rounded(px(6.0))
+                .flex()
+                .items_center()
+                .justify_center();
+            if *active {
+                el = el.bg(rgba(0x007AFF1F));
+            }
+            el.child(icons::icon(icon, *size, color)).into_any_element()
+        }
+        WKind::Button { style, icon, .. } => {
+            let (bg, fg, radius, bold, centered, border) = button_colors(*style);
+            if matches!(style, BtnStyle::HistoryItem) {
+                return div()
+                    .absolute()
+                    .left(px(w.x))
+                    .top(px(w.y))
+                    .w(px(w.w))
+                    .h(px(w.h))
+                    .into_any_element();
+            }
+            let mut el = div()
+                .absolute()
+                .left(px(w.x))
+                .top(px(w.y))
+                .w(px(w.w))
+                .h(px(w.h))
+                .rounded(px(radius))
+                .flex()
+                .items_center()
+                .text_color(fg);
+            if let Some(bg) = bg {
+                el = el.bg(bg);
+            }
+            if let Some((bc, _)) = border {
+                el = el.border_1().border_color(bc);
+            }
+            if centered {
+                el = el.justify_center();
+            } else {
+                el = el.px(px(if matches!(style, BtnStyle::ListItem) { 8.0 } else { 12.0 }));
+            }
+            if bold {
+                el = el.font_weight(gpui::FontWeight::SEMIBOLD);
+            }
+            let fs = match style {
+                BtnStyle::Primary => 15.0,
+                BtnStyle::SidebarActive | BtnStyle::SidebarIdle | BtnStyle::BackLink | BtnStyle::MenuItem | BtnStyle::MenuDanger => 13.0,
+                BtnStyle::Badge => 10.0,
+                _ => 12.0,
+            };
+            el = el.text_size(px(fs));
+            if let Some(icon) = icon {
+                el = el.gap_1().child(icons::icon(icon, 14.0, fg));
+            }
+            if !w.label.is_empty() {
+                el = el.child(w.label.clone());
+            }
+            el.into_any_element()
+        }
+        WKind::Checkbox { checked, .. } => {
+            let mut bx = div()
+                .w(px(18.0))
+                .h(px(18.0))
+                .rounded(px(4.0))
+                .flex()
+                .items_center()
+                .justify_center();
+            if *checked {
+                bx = bx.bg(rgb(0x007AFF)).child(icons::icon("check", 12.0, rgb(0xFFFFFF)));
+            } else {
+                bx = bx.bg(rgb(0xFFFFFF)).border_1().border_color(rgb(0xD1D1D6));
+            }
+            div()
+                .absolute()
+                .left(px(w.x))
+                .top(px(w.y))
+                .w(px(w.w))
+                .h(px(w.h))
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(bx)
+                .child(
+                    div()
+                        .text_size(px(13.0))
+                        .text_color(rgb(0x1C1C1E))
+                        .child(w.label.clone()),
+                )
+                .into_any_element()
+        }
+        WKind::Select { .. } => div()
+            .absolute()
+            .left(px(w.x))
+            .top(px(w.y))
+            .w(px(w.w))
+            .h(px(w.h))
+            .bg(rgb(0xFFFFFF))
+            .rounded(px(12.0))
+            .border_1()
+            .border_color(rgb(0xD1D1D6))
+            .px(px(10.0))
+            .flex()
+            .items_center()
+            .justify_between()
+            .child(
+                div()
+                    .text_size(px(13.0))
+                    .text_color(rgb(0x1C1C1E))
+                    .child(w.value.clone()),
+            )
+            .child(div().text_size(px(11.0)).text_color(rgb(0x8E8E93)).child("▾"))
+            .into_any_element(),
+        WKind::Dropzone { .. } => div()
+            .absolute()
+            .left(px(w.x))
+            .top(px(w.y))
+            .w(px(w.w))
+            .h(px(w.h))
+            .bg(rgb(0xF2F2F7))
+            .rounded(px(12.0))
+            .border_1()
+            .border_color(rgb(0xD1D1D6))
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap_1()
+            .child(icons::icon("upload", 24.0, rgb(0xAEAEB2)))
+            .child(div().text_size(px(12.0)).text_color(rgb(0x636366)).child("点击选择图片文件"))
+            .child(div().text_size(px(10.0)).text_color(rgb(0xAEAEB2)).child("支持拖拽或点击选择"))
+            .into_any_element(),
+        WKind::Scrim(_) => div()
+            .absolute()
+            .left(px(w.x))
+            .top(px(w.y))
+            .w(px(w.w))
+            .h(px(w.h))
+            .bg(rgba(0x00000080))
+            .into_any_element(),
+        WKind::Splitter { vertical, dragging, .. } => {
+            let bg = if *dragging { rgb(0x007AFF) } else { rgb(0xE5E5EA) };
+            let pill = if *dragging { rgb(0xFFFFFF) } else { rgb(0xC7C7CC) };
+            let (pw, ph) = if *vertical { (2.0, 20.0) } else { (20.0, 2.0) };
+            div()
+                .absolute()
+                .left(px(w.x))
+                .top(px(w.y))
+                .w(px(w.w))
+                .h(px(w.h))
+                .bg(bg)
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(div().w(px(pw)).h(px(ph)).rounded(px(2.0)).bg(pill))
+                .into_any_element()
+        }
+        WKind::TextField(field) => {
+            if *field == Field::Editor {
+                let color = if w.active && !w.editing { rgb(0xAEAEB2) } else { rgb(0x1C1C1E) };
+                return div()
+                    .absolute()
+                    .left(px(w.x))
+                    .top(px(w.y))
+                    .w(px(w.w))
+                    .h(px(w.h))
+                    .text_size(px(editor_font))
+                    .text_color(color)
+                    .line_height(px(editor_font * 1.8))
+                    .whitespace_normal()
+                    .child(w.value.clone())
+                    .into_any_element();
+            }
+            let border = if w.editing { rgb(0x007AFF) } else { rgb(0xD1D1D6) };
+            let color = if w.active && !w.editing { rgb(0xAEAEB2) } else { rgb(0x1C1C1E) };
+            div()
+                .absolute()
+                .left(px(w.x))
+                .top(px(w.y))
+                .w(px(w.w))
+                .h(px(w.h))
+                .bg(rgb(0xFFFFFF))
+                .rounded(px(8.0))
+                .border_1()
+                .border_color(border)
+                .px(px(10.0))
+                .py(px(6.0))
+                .text_size(px(12.0))
+                .text_color(color)
+                .child(w.value.clone())
+                .into_any_element()
+        }
+        WKind::ReadonlyText => div()
+            .absolute()
+            .left(px(w.x))
+            .top(px(w.y))
+            .w(px(w.w))
+            .h(px(w.h))
+            .text_size(px(13.0))
+            .text_color(if w.active { rgb(0xAEAEB2) } else { rgb(0x1C1C1E) })
+            .line_height(px(13.0 * 1.8))
+            .whitespace_normal()
+            .child(w.value.clone())
+            .into_any_element(),
+        WKind::Logo { .. } => {
+            let image = logo;
+            div()
+                .absolute()
+                .left(px(w.x))
+                .top(px(w.y))
+                .w(px(w.w))
+                .h(px(w.h))
+                .child(
+                    canvas(
+                        move |bounds, _window, _cx| bounds,
+                        move |bounds, _prepaint, window, _cx| {
+                            if let Some(img) = image.clone() {
+                                let _ = window.paint_image(bounds, bounds, Corners::default(), img, 0, false);
+                            }
+                        },
+                    )
+                    .size_full(),
+                )
+                .into_any_element()
+        }
+        WKind::Spinner => div()
+            .absolute()
+            .left(px(w.x))
+            .top(px(w.y))
+            .w(px(w.w))
+            .h(px(w.h))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(div().text_size(px(13.0)).text_color(rgb(0x8E8E93)).child("◌ 识别中..."))
+            .into_any_element(),
     }
 }
 
 impl Render for MainView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let shared = self.shared.clone();
         let shared_input = shared.clone();
         let this = cx.entity();
@@ -1535,145 +1878,49 @@ impl Render for MainView {
         )
         .size_full();
 
-        let ui = shared.borrow();
-        let widgets = build_widgets(&ui);
-        let font_size = ui
-            .snapshot
-            .as_ref()
-            .map(|s| editor_font_size(&s.settings))
-            .unwrap_or(14.0);
+        let vp = window.viewport_size();
+        let vp_w = vp.width.as_f32().max(320.0);
+        let vp_h = vp.height.as_f32().max(260.0);
+        {
+            let mut ui = shared.borrow_mut();
+            if (ui.win_w - vp_w).abs() > 0.5 || (ui.win_h - vp_h).abs() > 0.5 {
+                ui.win_w = vp_w;
+                ui.win_h = vp_h;
+            }
+        }
+        let (widgets, logo, editor_font, tab, scroll) = {
+            let ui = shared.borrow();
+            let font = ui.snapshot.as_ref().map(|s| editor_font_size(&s.settings)).unwrap_or(16.0);
+            (build_widgets(&ui), ui.logo.clone(), font, ui.tab, ui.settings_scroll)
+        };
+        let mut split_info = None;
+        let mut max_bottom = 0.0f32;
+        for w in &widgets {
+            if let WKind::Splitter { vertical, area, .. } = &w.kind {
+                split_info = Some((area.0, area.1, area.2, area.3, *vertical));
+            }
+            if tab == Tab::Settings && w.y > 90.0 && w.x > 215.0 {
+                max_bottom = max_bottom.max(w.y + w.h);
+            }
+        }
+        {
+            let mut ui = shared.borrow_mut();
+            ui.split_area = split_info;
+            if tab == Tab::Settings {
+                let total = max_bottom + scroll;
+                ui.settings_max_scroll = (total - ui.win_h + 10.0).max(0.0);
+                ui.settings_scroll = ui.settings_scroll.clamp(0.0, ui.settings_max_scroll);
+            }
+        }
         let mut root = div()
             .size_full()
             .relative()
-            .bg(rgb(0xF2F2F7))
+            .bg(rgb(0xFFFFFF))
             .text_color(rgb(0x1C1C1E))
             .child(canvas_el);
         for w in &widgets {
-            match &w.kind {
-                WKind::Label(tone) => {
-                    root = root.child(
-                        div()
-                            .absolute()
-                            .left(px(w.x))
-                            .top(px(w.y))
-                            .w(px(w.w))
-                            .h(px(w.h))
-                            .text_color(tone_color(*tone))
-                            .text_size(px(if *tone == TextTone::Title { 14.0 } else { 12.0 }))
-                            .child(w.label.clone()),
-                    );
-                }
-                WKind::Button(_, style) => {
-                    let (bg, fg) = match style {
-                        BtnStyle::Primary => (rgb(0x0A84FF), rgb(0xFFFFFF)),
-                        BtnStyle::Accent => (rgb(0xDCEEFF), rgb(0x007AFF)),
-                        BtnStyle::Danger => (rgb(0xFF3B30), rgb(0xFFFFFF)),
-                        BtnStyle::Ghost => (rgba(0x00000000), rgb(0x007AFF)),
-                        BtnStyle::Chip => (rgb(0xE5E5EA), rgb(0x1C1C1E)),
-                        BtnStyle::Secondary => (rgb(0xE5E5EA), rgb(0x1C1C1E)),
-                    };
-                    root = root.child(
-                        div()
-                            .absolute()
-                            .left(px(w.x))
-                            .top(px(w.y))
-                            .w(px(w.w))
-                            .h(px(w.h))
-                            .bg(bg)
-                            .rounded_sm()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_color(fg)
-                            .text_size(px(12.0))
-                            .child(w.label.clone()),
-                    );
-                }
-                WKind::Panel => {
-                    root = root.child(
-                        div()
-                            .absolute()
-                            .left(px(w.x))
-                            .top(px(w.y))
-                            .w(px(w.w))
-                            .h(px(w.h))
-                            .bg(rgb(0xFFFFFF))
-                            .rounded(px(8.0)),
-                    );
-                }
-                WKind::TextField(_) => {
-                    let border = if w.editing { rgb(0x0A84FF) } else { rgb(0xD1D1D6) };
-                    let is_placeholder = w.value.starts_with("已配置")
-                        || w.value.starts_with("未配置")
-                        || w.value.starts_with("默认")
-                        || w.value.starts_with("1024")
-                        || w.value.starts_with("http")
-                        || w.value == "留空表示禁用"
-                        || w.value.starts_with("识别结果将显示");
-                    root = root.child(
-                        div()
-                            .absolute()
-                            .left(px(w.x))
-                            .top(px(w.y))
-                            .w(px(w.w))
-                            .h(px(w.h))
-                            .bg(rgb(0xFFFFFF))
-                            .rounded(px(6.0))
-                            .p(px(6.0))
-                            .text_color(if is_placeholder && !w.editing {
-                                rgb(0xAEAEB2)
-                            } else {
-                                rgb(0x1C1C1E)
-                            })
-                            .text_size(px(12.0))
-                            .child(w.value.clone()),
-                    );
-                    let _ = border;
-                }
-                WKind::EditorArea | WKind::TranslationArea => {
-                    let is_editor = matches!(w.kind, WKind::EditorArea);
-                    let placeholder = !is_editor && w.value.starts_with("点击顶部");
-                    root = root.child(
-                        div()
-                            .absolute()
-                            .left(px(w.x))
-                            .top(px(w.y))
-                            .w(px(w.w))
-                            .h(px(w.h))
-                            .text_color(if placeholder {
-                                rgb(0xAEAEB2)
-                            } else {
-                                rgb(0x1C1C1E)
-                            })
-                            .text_size(px(if is_editor { font_size } else { 13.0 }))
-                            .child(w.value.clone()),
-                    );
-                }
-                WKind::Splitter => {
-                    root = root.child(
-                        div()
-                            .absolute()
-                            .left(px(w.x))
-                            .top(px(w.y))
-                            .w(px(w.w.max(6.0)))
-                            .h(px(w.h.max(6.0)))
-                            .bg(rgba(0x00000000)),
-                    );
-                }
-                WKind::Scrim(_) => {
-                    root = root.child(
-                        div()
-                            .absolute()
-                            .left(px(w.x))
-                            .top(px(w.y))
-                            .w(px(w.w))
-                            .h(px(w.h))
-                            .bg(rgba(0x00000066)),
-                    );
-                }
-            }
+            root = root.child(render_widget(w, logo.clone(), editor_font));
         }
-        drop(ui);
         let _ = &mut **cx;
         root
     }
@@ -1864,9 +2111,26 @@ enum Incoming {
 }
 
 pub fn run() {
+    let logo = {
+        let bytes = include_bytes!("../../icons/128x128.png");
+        image::load_from_memory(bytes).ok().and_then(|img| {
+            let rgba = img.to_rgba8();
+            let (w, h) = rgba.dimensions();
+            let mut raw = rgba.into_raw();
+            for px in raw.chunks_exact_mut(4) {
+                px.swap(0, 2);
+            }
+            image::RgbaImage::from_raw(w, h, raw).map(|buf| {
+                std::sync::Arc::new(RenderImage::new(smallvec::SmallVec::from_vec(vec![
+                    image::Frame::new(buf),
+                ])))
+            })
+        })
+    };
     let state = Rc::new(RefCell::new(UiState {
         snapshot: None,
         tab: Tab::Screenshot,
+        prev_tab: Tab::Screenshot,
         settings_page: SettingsPage::General,
         history_open: false,
         history_page: 0,
@@ -1879,6 +2143,12 @@ pub fn run() {
         banner_dismissed: false,
         writer: Mutex::new(BufWriter::new(std::io::stdout())),
         view: None,
+        win_w: WIN_W,
+        win_h: WIN_H,
+        settings_scroll: 0.0,
+        settings_max_scroll: 0.0,
+        split_area: None,
+        logo,
         #[cfg(target_os = "macos")]
         ns_window: None,
     }));
@@ -1914,8 +2184,9 @@ pub fn run() {
                 kind: WindowKind::Normal,
                 is_movable: true,
                 app_owns_titlebar_drag: true,
-                is_resizable: false,
+                is_resizable: true,
                 is_minimizable: false,
+                window_min_size: Some(size(px(500.0), px(400.0))),
                 ..Default::default()
             };
             let state_window = state.clone();
@@ -2037,6 +2308,7 @@ mod tests {
         UiState {
             snapshot: Some(snap),
             tab: Tab::Screenshot,
+            prev_tab: Tab::Screenshot,
             settings_page: SettingsPage::General,
             history_open: false,
             history_page: 0,
@@ -2049,9 +2321,35 @@ mod tests {
             banner_dismissed: false,
             writer: Mutex::new(BufWriter::new(std::io::stdout())),
             view: None,
+            win_w: WIN_W,
+            win_h: WIN_H,
+            settings_scroll: 0.0,
+            settings_max_scroll: 0.0,
+            split_area: None,
+            logo: None,
             #[cfg(target_os = "macos")]
             ns_window: None,
         }
+    }
+
+    #[test]
+    fn old_layout_header_has_icon_tabs_and_menu() {
+        let ui = ui_with(snap_with_history(0));
+        let widgets = build_widgets(&ui);
+        let icons: Vec<_> = widgets
+            .iter()
+            .filter_map(|w| match &w.kind {
+                WKind::IconButton { icon, .. } => Some(*icon),
+                _ => None,
+            })
+            .collect();
+        assert!(icons.contains(&"camera"));
+        assert!(icons.contains(&"folder"));
+        assert!(icons.contains(&"image"));
+        assert!(icons.contains(&"translate"));
+        assert!(widgets
+            .iter()
+            .any(|w| w.label == "☰" && matches!(w.kind, WKind::Button { .. })));
     }
 
     #[test]
@@ -2061,40 +2359,47 @@ mod tests {
         let mut ui = ui_with(snap);
         ui.history_open = true;
         let widgets = build_widgets(&ui);
-        let restore = widgets
+        let restore_idx = widgets
             .iter()
-            .find(|w| matches!(&w.kind, WKind::Button(Act::RestoreHistory(id), _) if id == "0"))
+            .position(|w| matches!(&w.kind, WKind::Button { act: Act::RestoreHistory(id), .. } if id == "0"))
             .expect("restore button for first entry");
+        let restore = &widgets[restore_idx];
         let hit = hit_test(&widgets, (restore.x + 4.0, restore.y + 4.0)).unwrap();
         assert!(matches!(
             widgets[hit].kind,
-            WKind::Button(Act::RestoreHistory(_), _)
+            WKind::Button { act: Act::RestoreHistory(_), .. }
         ));
     }
 
     #[test]
-    fn settings_toggle_widgets_exist_per_page() {
+    fn settings_pages_render_old_sidebar_and_cards() {
         for page in [
             SettingsPage::General,
-            SettingsPage::Ocr,
-            SettingsPage::Translate,
+            SettingsPage::Config,
+            SettingsPage::Screenshot,
+            SettingsPage::Api,
             SettingsPage::Shortcuts,
+            SettingsPage::Update,
+            SettingsPage::About,
         ] {
             let mut ui = ui_with(snap_with_history(0));
             ui.tab = Tab::Settings;
             ui.settings_page = page;
             let widgets = build_widgets(&ui);
             assert!(widgets.len() > 6);
-            assert!(widgets.iter().any(|w| matches!(w.kind, WKind::Button(_, _))));
+            assert!(widgets.iter().any(|w| w.label == "← 返回"));
+            assert!(widgets.iter().any(|w| w.label == "常规"));
         }
     }
 
     #[test]
-    fn splitter_drag_maps_pointer_to_percentage() {
-        // 右侧布局：x 从 16 到 892，pointer 18 -> ~15%，pointer 400 -> 45% 左右
-        let raw: f64 = (400.0 - 16.0) / (888.0 - 12.0) * 100.0;
-        let pct_right = raw.clamp(15.0, 80.0);
-        assert!((pct_right - 43.8).abs() < 1.0);
+    fn screenshot_tab_has_primary_button_and_empty_logo_state() {
+        let ui = ui_with(snap_with_history(0));
+        let widgets = build_widgets(&ui);
+        assert!(widgets
+            .iter()
+            .any(|w| w.label == "截图" && matches!(w.kind, WKind::Button { style: BtnStyle::Primary, .. })));
+        assert!(widgets.iter().any(|w| matches!(w.kind, WKind::Logo { .. })));
     }
 
     #[test]

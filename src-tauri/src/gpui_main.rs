@@ -164,16 +164,30 @@ fn handle_msg(app: &AppHandle, generation: u64, msg: AppToMain) {
                     files.push(s);
                 }
                 if !files.is_empty() {
+                    let first = files[0].clone();
                     main_state::set_files(&app, files);
+                    ocr_path(&app, first);
                 }
             });
         }
+        AppToMain::ClearFiles => main_state::set_files(app, Vec::new()),
         AppToMain::RemoveFile { index } => {
             let mut files = main_state::build_snapshot().files;
             if index < files.len() {
                 files.remove(index);
                 main_state::set_files(app, files);
             }
+        }
+        AppToMain::ClearCache => {
+            let app = app.clone();
+            tauri::async_runtime::spawn(async move {
+                if let Ok(Ok(msg)) =
+                    tauri::async_runtime::spawn_blocking(crate::clear_temp_cache).await
+                {
+                    main_state::set_banner(Some(Feedback { ok: true, message: msg }));
+                }
+                main_state::clear_history(&app);
+            });
         }
         AppToMain::RecognizeFile { index } => {
             let files = main_state::build_snapshot().files;

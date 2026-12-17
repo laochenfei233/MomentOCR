@@ -1,4 +1,5 @@
 mod annotate;
+mod icons;
 mod main_window;
 mod pin;
 mod scroll;
@@ -575,6 +576,23 @@ fn execute_btn(shared: &Rc<Shared>, btn: Btn) {
                 t.active_tool = if t.active_tool == Some(tool) { None } else { Some(tool) };
                 t.picking = false;
                 t.selected = None;
+                t.show_color_picker = false;
+                t.show_style_panel = false;
+            }
+            Btn::Swatch => {
+                t.show_color_picker = !t.show_color_picker;
+                t.show_style_panel = false;
+            }
+            Btn::StyleBtn => {
+                t.show_style_panel = !t.show_style_panel;
+                t.show_color_picker = false;
+            }
+            Btn::Family(i) => {
+                t.style.font_family = match i {
+                    0 => annotate::FontFamily::Sans,
+                    1 => annotate::FontFamily::Serif,
+                    _ => annotate::FontFamily::Mono,
+                };
             }
             Btn::Undo => {
                 t.finish_text_edit(&tiles);
@@ -587,6 +605,8 @@ fn execute_btn(shared: &Rc<Shared>, btn: Btn) {
                 }
             }
             Btn::Cancel => {
+                t.show_color_picker = false;
+                t.show_style_panel = false;
                 if !t.action_pending {
                     t.action_pending = true;
                     outbound = Some(RendererToMain::Action {
@@ -595,9 +615,11 @@ fn execute_btn(shared: &Rc<Shared>, btn: Btn) {
                     });
                 }
             }
-            Btn::Color(i) => t.style.color = annotate::PALETTE[i],
+            Btn::Color(i) => {
+                t.style.color = annotate::PALETTE[i];
+                t.show_color_picker = false;
+            }
             Btn::Width(i) => t.style.stroke_width = annotate::STROKE_WIDTHS[i],
-            Btn::Opacity(i) => t.style.opacity = annotate::OPACITIES[i],
             Btn::FontSize(i) => t.style.font_size = annotate::FONT_SIZES[i],
             Btn::Bold => t.style.bold = !t.style.bold,
             Btn::Italic => t.style.italic = !t.style.italic,
@@ -613,6 +635,8 @@ fn execute_btn(shared: &Rc<Shared>, btn: Btn) {
                 }
             }
             Btn::Copy | Btn::Save | Btn::Pin | Btn::Ocr | Btn::LongScreenshot => {
+                t.show_color_picker = false;
+                t.show_style_panel = false;
                 if t.action_pending {
                     t.set_toast("正在处理中…", now_ms());
                 } else {
@@ -993,6 +1017,9 @@ fn handle_mouse_down(shared: &Rc<Shared>, idx: usize, pos: gpui::Point<gpui::Pix
                 // 点击工具栏空白处：不穿透到画布
             } else if session.toolbar.confirm_history.is_some() {
                 session.toolbar.confirm_history = None;
+            } else if session.toolbar.show_color_picker || session.toolbar.show_style_panel {
+                session.toolbar.show_color_picker = false;
+                session.toolbar.show_style_panel = false;
             } else if session.toolbar.action_pending {
                 // 动作提交中：等待宿主回复，不接受新操作
             } else if session.toolbar.text_edit.is_some() {
@@ -2214,6 +2241,8 @@ impl Render for MonitorView {
         }
         if let Some(ui) = ui {
             let l = &ui.layout;
+            let glass = rgba(0xFCFCFDDB);
+            let glass_border = rgba(0x00000014);
             root = root.child(
                 div()
                     .absolute()
@@ -2221,40 +2250,138 @@ impl Render for MonitorView {
                     .top(px(l.y))
                     .w(px(l.w))
                     .h(px(l.h))
-                    .bg(rgb(0x1c1c1e))
-                    .rounded(px(10.0))
+                    .bg(glass)
+                    .rounded(px(12.0))
                     .border_1()
-                    .border_color(rgba(0xffffff1f)),
+                    .border_color(glass_border),
             );
-            for b in &l.boxes {
-                let is_swatch = b.swatch.is_some();
-                let bg = if let Some(c) = b.swatch {
-                    rgb(((c[0] as u32) << 16) | ((c[1] as u32) << 8) | c[2] as u32)
-                } else if b.active {
-                    rgb(0x0a84ff)
-                } else {
-                    rgb(0x3a3a3c)
-                };
-                let mut btn = div()
+            for (px0, py0, pw, ph) in &l.popover_rects {
+                root = root.child(
+                    div()
+                        .absolute()
+                        .left(px(*px0))
+                        .top(px(*py0))
+                        .w(px(*pw))
+                        .h(px(*ph))
+                        .bg(glass)
+                        .rounded(px(12.0))
+                        .border_1()
+                        .border_color(glass_border),
+                );
+            }
+            for (lx, ly, text) in &l.decor_labels {
+                root = root.child(
+                    div()
+                        .absolute()
+                        .left(px(*lx))
+                        .top(px(*ly))
+                        .text_size(px(11.5))
+                        .text_color(rgb(0x6E6E73))
+                        .child(text.clone()),
+                );
+            }
+            let render_box = |b: &toolbar::HitBox| -> gpui::AnyElement {
+                if let Some(c) = b.swatch {
+                    let size = if b.circle { 22.0f32.min(b.w) } else { b.w };
+                    let mut inner = div()
+                        .w(px(size))
+                        .h(px(size))
+                        .bg(rgb(((c[0] as u32) << 16) | ((c[1] as u32) << 8) | c[2] as u32))
+                        .rounded(px(999.0));
+                    inner = if b.active {
+                        inner.border_2().border_color(rgb(0x007AFF))
+                    } else {
+                        inner.border_2().border_color(rgb(0xFFFFFF))
+                    };
+                    return div()
+                        .absolute()
+                        .left(px(b.x))
+                        .top(px(b.y))
+                        .w(px(b.w))
+                        .h(px(b.h))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(inner)
+                        .into_any_element();
+                }
+                if let Some(dot) = b.dot {
+                    let inner = div()
+                        .w(px(dot))
+                        .h(px(dot))
+                        .rounded(px(999.0))
+                        .bg(if b.active { rgb(0x007AFF) } else { rgb(0x3A3A3C) });
+                    return div()
+                        .absolute()
+                        .left(px(b.x))
+                        .top(px(b.y))
+                        .w(px(b.w))
+                        .h(px(b.h))
+                        .rounded(px(7.0))
+                        .bg(if b.active { rgba(0x007AFF1F) } else { rgba(0x00000000) })
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(inner)
+                        .into_any_element();
+                }
+                if let Some(name) = b.icon {
+                    let color = if b.primary || b.active {
+                        rgb(0xFFFFFF)
+                    } else if b.disabled {
+                        rgb(0xC7C7CC)
+                    } else {
+                        rgb(0x3A3A3C)
+                    };
+                    let mut el = div()
+                        .absolute()
+                        .left(px(b.x))
+                        .top(px(b.y))
+                        .w(px(b.w))
+                        .h(px(b.h))
+                        .rounded(px(8.0))
+                        .flex()
+                        .items_center()
+                        .justify_center();
+                    if b.primary {
+                        el = el.bg(rgb(0x007AFF)).gap_1();
+                    } else if b.active {
+                        el = el.bg(rgb(0x007AFF));
+                    }
+                    el = el.child(icons::icon(name, if b.primary { 14.0 } else { 16.0 }, color));
+                    if !b.label.is_empty() {
+                        el = el.child(
+                            div()
+                                .text_size(px(12.0))
+                                .text_color(color)
+                                .child(b.label.clone()),
+                        );
+                    }
+                    return el.into_any_element();
+                }
+                let mut el = div()
                     .absolute()
                     .left(px(b.x))
                     .top(px(b.y))
                     .w(px(b.w))
                     .h(px(b.h))
-                    .bg(bg)
-                    .rounded(px(6.0))
+                    .rounded(px(7.0))
                     .flex()
                     .items_center()
                     .justify_center()
-                    .text_color(rgb(0xffffff))
-                    .text_size(px(11.0));
-                if is_swatch && b.active {
-                    btn = btn.border_2().border_color(rgb(0xffffff));
+                    .text_size(px(11.5))
+                    .text_color(if b.active { rgb(0xFFFFFF) } else { rgb(0x3A3A3C) })
+                    .child(b.label.clone());
+                if b.active {
+                    el = el.bg(rgb(0x007AFF));
                 }
-                if !is_swatch && !b.label.is_empty() {
-                    btn = btn.child(b.label.clone());
-                }
-                root = root.child(btn);
+                el.into_any_element()
+            };
+            for b in &l.boxes {
+                root = root.child(render_box(b));
+            }
+            for b in &l.popover_boxes {
+                root = root.child(render_box(b));
             }
             if let Some(delta) = shared
                 .session
@@ -2276,9 +2403,11 @@ impl Render for MonitorView {
                             .top(px(panel.y))
                             .w(px(panel.w))
                             .h(px(panel.h))
-                            .bg(rgb(0x1c1c1e))
-                            .rounded_sm()
-                            .text_color(rgb(0xffffff))
+                            .bg(glass)
+                            .rounded(px(12.0))
+                            .border_1()
+                            .border_color(glass_border)
+                            .text_color(rgb(0x1C1C1E))
                             .text_size(px(12.0))
                             .px_3()
                             .py_2()
@@ -2292,12 +2421,12 @@ impl Render for MonitorView {
                                 .top(px(b.y))
                                 .w(px(b.w))
                                 .h(px(b.h))
-                                .bg(rgb(0x0a84ff))
-                                .rounded_sm()
+                                .bg(if matches!(b.btn, Btn::ConfirmHistory(true)) { rgb(0x007AFF) } else { rgb(0xE5E5EA) })
+                                .rounded(px(8.0))
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .text_color(rgb(0xffffff))
+                                .text_color(if matches!(b.btn, Btn::ConfirmHistory(true)) { rgb(0xFFFFFF) } else { rgb(0x1C1C1E) })
                                 .text_size(px(12.0))
                                 .child(b.label.clone()),
                         );
@@ -2319,12 +2448,12 @@ impl Render for MonitorView {
                 root = root.child(
                     div().absolute().top(px(14.0)).left(px(0.0)).w_full().flex().justify_center().child(
                         div()
-                            .bg(rgb(0x1c1c1e))
-                            .text_color(rgb(0xffffff))
-                            .text_size(px(12.0))
-                            .px_3()
-                            .py_1()
-                            .rounded_sm()
+                            .bg(rgba(0x1C1C1E99))
+                            .text_color(rgb(0xFFFFFF))
+                            .text_size(px(12.5))
+                            .px(px(9.0))
+                            .py(px(4.0))
+                            .rounded(px(999.0))
                             .child(toast),
                     ),
                 );
