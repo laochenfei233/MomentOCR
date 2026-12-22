@@ -67,31 +67,7 @@ pub(crate) fn renderer_binary() -> Result<PathBuf, String> {
             path.display()
         ));
     }
-    let exe = std::env::current_exe().map_err(|e| format!("无法定位主程序路径: {e}"))?;
-    let dir = exe
-        .parent()
-        .ok_or_else(|| "无法定位主程序目录".to_string())?;
-    let ext = if cfg!(windows) { ".exe" } else { "" };
-    // 打包后在包内的 sidecar 名（externalBin），dev 下为 tauri-build 拷贝的产物
-    let sidecar = format!("moment-overlay-renderer{ext}");
-    // 兼容直接 cargo build --workspace 产生的开发态二进制
-    let legacy = format!("moment-renderer{ext}");
-    for name in [sidecar.as_str(), legacy.as_str()] {
-        let candidates = [
-            dir.join(name),
-            dir.join("resources").join(name),
-            dir.join("../Resources").join(name),
-            dir.join("../Resources/bin").join(name),
-        ];
-        for candidate in candidates {
-            if candidate.is_file() {
-                return Ok(candidate);
-            }
-        }
-    }
-    Err(format!(
-        "找不到渲染器可执行文件 {sidecar}，请先执行 npm run prepare:renderer 或 cargo build --workspace"
-    ))
+    std::env::current_exe().map_err(|e| format!("无法定位主程序路径: {e}"))
 }
 
 fn ensure_host(app: &AppHandle) -> Result<(), String> {
@@ -107,6 +83,7 @@ fn ensure_host(app: &AppHandle) -> Result<(), String> {
 
     let binary = renderer_binary()?;
     let mut child = renderer_command(&binary)
+        .arg("overlay")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
