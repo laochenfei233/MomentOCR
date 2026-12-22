@@ -4454,10 +4454,12 @@ dependencies = [
 name = "moment-shell"
 version = "0.4.1"
 dependencies = [
+ "auto-launch",
  "global-hotkey",
  "gpui",
  "gpui_platform",
  "image 0.25.10",
+ "open",
  "smol",
  "tray-icon",
 ]
