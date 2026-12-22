@@ -6,8 +6,8 @@ authors = ["you"]
 edition = "2021"
 
 [workspace]
-members = ["overlay-proto", "renderer"]
-default-members = [".", "renderer"]
+members = ["overlay-proto", "renderer", "shell"]
+default-members = [".", "renderer", "shell"]
 resolver = "2"
 
 [lib]

@@ -1,0 +1,16 @@
+[package]
+name = "moment-shell"
+version = "0.4.1"
+edition = "2021"
+
+[[bin]]
+name = "shell-spike"
+path = "src/main.rs"
+
+[dependencies]
+gpui = "=0.3.0"
+gpui_platform = { version = "=0.3.0", features = ["runtime_shaders", "wayland", "x11", "font-kit"] }
+tray-icon = "0.27"
+global-hotkey = "0.8"
+image = "0.25"
+smol = "2"
