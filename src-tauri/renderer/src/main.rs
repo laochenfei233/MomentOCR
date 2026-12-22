@@ -3163,19 +3163,23 @@ enum Incoming {
     Closed,
 }
 
-fn main() {
-    let args: Vec<String> = std::env::args().collect();
-    if args.get(1).map(|s| s.as_str()) == Some("pin") {
-        pin::run(args);
-        return;
-    }
-    if args.get(1).map(|s| s.as_str()) == Some("scroll") {
-        scroll::run(args);
-        return;
-    }
-    if args.get(1).map(|s| s.as_str()) == Some("main") {
-        main_window::run();
-        return;
+/// 宿主通过同一可执行文件带子命令重启自身来承载 GPUI；返回 false 表示不是渲染器模式。
+pub fn run(args: Vec<String>) -> bool {
+    match args.get(1).map(|s| s.as_str()) {
+        Some("pin") => {
+            pin::run(args);
+            return true;
+        }
+        Some("scroll") => {
+            scroll::run(args);
+            return true;
+        }
+        Some("main") => {
+            main_window::run();
+            return true;
+        }
+        Some("overlay") => {}
+        _ => return false,
     }
     let (tx, rx) = smol::channel::unbounded::<Incoming>();
 
@@ -3246,6 +3250,7 @@ fn main() {
             }
         });
     });
+    true
 }
 
 #[cfg(test)]
