@@ -11,7 +11,7 @@ use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
-use tauri::{AppHandle, Emitter};
+use crate::host::Host;
 
 const READY_TIMEOUT: Duration = Duration::from_millis(1500);
 
@@ -28,7 +28,7 @@ pub(crate) fn renderer_command(binary: &std::path::Path) -> Command {
     cmd
 }
 
-struct Host {
+struct RendererHost {
     generation: u64,
     child: Child,
     stdin: ChildStdin,
@@ -40,7 +40,7 @@ struct Host {
     started_at: Option<Instant>,
 }
 
-static HOST: Lazy<Mutex<Option<Host>>> = Lazy::new(|| Mutex::new(None));
+static HOST: Lazy<Mutex<Option<RendererHost>>> = Lazy::new(|| Mutex::new(None));
 static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
 
 /// instant 与 toolbar 模式默认走 GPUI 覆盖层；设置 MOMENTOCR_OVERLAY=webview 可回退旧实现。
@@ -70,7 +70,7 @@ pub(crate) fn renderer_binary() -> Result<PathBuf, String> {
     std::env::current_exe().map_err(|e| format!("无法定位主程序路径: {e}"))
 }
 
-fn ensure_host(app: &AppHandle) -> Result<(), String> {
+fn ensure_host(app: &Host) -> Result<(), String> {
     let mut guard = HOST.lock().map_err(|_| "渲染器状态锁损坏".to_string())?;
     if let Some(host) = guard.as_mut() {
         match host.child.try_wait() {
@@ -102,7 +102,7 @@ fn ensure_host(app: &AppHandle) -> Result<(), String> {
     let app_reader = app.clone();
     std::thread::spawn(move || reader_loop(app_reader, stdout, generation));
 
-    *guard = Some(Host {
+    *guard = Some(RendererHost {
         generation,
         child,
         stdin,
@@ -116,7 +116,7 @@ fn ensure_host(app: &AppHandle) -> Result<(), String> {
     Ok(())
 }
 
-fn clear_host_session(host: &mut Host) {
+fn clear_host_session(host: &mut RendererHost) {
     host.session_id = None;
     host.ready = false;
     host.frames.clear();
@@ -125,7 +125,7 @@ fn clear_host_session(host: &mut Host) {
     host.started_at = None;
 }
 
-fn reader_loop(app: AppHandle, stdout: std::process::ChildStdout, generation: u64) {
+fn reader_loop(app: Host, stdout: std::process::ChildStdout, generation: u64) {
     let mut reader = BufReader::new(stdout);
     loop {
         match read_msg::<RendererToMain>(&mut reader) {
@@ -142,7 +142,7 @@ fn reader_loop(app: AppHandle, stdout: std::process::ChildStdout, generation: u6
     }
 }
 
-fn handle_renderer_exit(app: &AppHandle, generation: u64, reason: Option<String>) {
+fn handle_renderer_exit(app: &Host, generation: u64, reason: Option<String>) {
     let had_session = {
         let Ok(mut guard) = HOST.lock() else {
             return;
@@ -178,14 +178,14 @@ fn handle_renderer_exit(app: &AppHandle, generation: u64, reason: Option<String>
     }
     if had_session {
         let app = app.clone();
-        tauri::async_runtime::spawn(async move {
+        crate::host::spawn(async move {
             teardown_session(&app);
             crate::emit_snipaste_error(&app, "截图渲染器意外退出，请重试".to_string());
         });
     }
 }
 
-fn handle_renderer_msg(app: &AppHandle, generation: u64, msg: RendererToMain) {
+fn handle_renderer_msg(app: &Host, generation: u64, msg: RendererToMain) {
     match msg {
         RendererToMain::Ready { session_id } => {
             let mut ready_log = None;
@@ -286,7 +286,7 @@ fn handle_renderer_msg(app: &AppHandle, generation: u64, msg: RendererToMain) {
                 timing_log(t0, &action_label(&action));
             }
             let app = app.clone();
-            tauri::async_runtime::spawn(async move {
+            crate::host::spawn(async move {
                 if let Err(message) = handle_action(&app, session_id, action).await {
                     let delivered = {
                         let Ok(mut guard) = HOST.lock() else {
@@ -345,7 +345,7 @@ fn handle_renderer_msg(app: &AppHandle, generation: u64, msg: RendererToMain) {
                 return;
             }
             let app = app.clone();
-            tauri::async_runtime::spawn(async move {
+            crate::host::spawn(async move {
                 teardown_session(&app);
                 crate::emit_snipaste_error(&app, message);
             });
@@ -458,7 +458,7 @@ fn composite_png(rect: &Rect, img: &SharedImage) -> Result<Vec<u8>, String> {
     crate::snipaste::encode_png(&frame).map_err(|e| e.to_string())
 }
 
-async fn handle_action(app: &AppHandle, session_id: SessionId, action: Action) -> Result<(), String> {
+async fn handle_action(app: &Host, session_id: SessionId, action: Action) -> Result<(), String> {
     match action {
         Action::Cancel => {
             crate::cancel_session(app);
@@ -515,7 +515,7 @@ async fn handle_action(app: &AppHandle, session_id: SessionId, action: Action) -
     }
 }
 
-fn finish_live_ocr(app: &AppHandle, rect: Rect) -> Result<(), String> {
+fn finish_live_ocr(app: &Host, rect: Rect) -> Result<(), String> {
     let png = crate::snipaste::crop_session_region((rect.x, rect.y, rect.width, rect.height))
         .map_err(|e: anyhow::Error| e.to_string())?;
     let path = crate::snipaste::SnipasteManager::generate_temp_path("crop");
@@ -527,7 +527,7 @@ fn finish_live_ocr(app: &AppHandle, rect: Rect) -> Result<(), String> {
 }
 
 pub fn start(
-    app: &AppHandle,
+    app: &Host,
     session_id: SessionId,
     mode: SnipasteMode,
     cursor_monitor: usize,

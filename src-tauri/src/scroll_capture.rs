@@ -12,7 +12,7 @@ use serde::Serialize;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
-use tauri::{Emitter, Manager, WebviewUrl, WebviewWindowBuilder};
+use crate::host::Host;
 
 use crate::scroll_stitch::{ScrollStitcher, StitchOutcome};
 use crate::snipaste::{self, Frame, MonitorInfo};
@@ -399,31 +399,6 @@ mod platform {
         }
     }
 
-    /// 让窗口不参与前台激活（用于 scroll-frame，避免显示外框抢走底层滚动窗口焦点）
-    pub fn set_window_no_activate(win: &tauri::WebviewWindow) {
-        let Ok(hwnd) = win.hwnd() else { return };
-        let hwnd = HWND(hwnd.0);
-        // SAFETY: hwnd 来自存活的 Tauri 窗口，仅追加 WS_EX_NOACTIVATE 扩展样式
-        unsafe {
-            let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-            let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex | (WS_EX_NOACTIVATE.0 as isize));
-        }
-    }
-
-    pub fn set_window_cloaked(win: &tauri::WebviewWindow, cloaked: bool) {
-        let Ok(hwnd) = win.hwnd() else { return };
-        let val = BOOL::from(cloaked);
-        // SAFETY: hwnd 来自存活的 Tauri 窗口，val 大小与 DWMWA_CLOAK 要求一致
-        unsafe {
-            let _ = DwmSetWindowAttribute(
-                HWND(hwnd.0),
-                DWMWA_CLOAK,
-                &val as *const BOOL as *const std::ffi::c_void,
-                std::mem::size_of::<BOOL>() as u32,
-            );
-            let _ = DwmFlush();
-        }
-    }
 }
 
 /// 把自动滚动步长按整格 WHEEL_DELTA (120) 减半，最低保持 -120
@@ -432,84 +407,31 @@ fn halve_wheel_step(step: i32) -> i32 {
     -(notches.max(1)) * 120
 }
 
-#[cfg(not(windows))]
-mod platform {
-    pub fn set_window_no_activate(_win: &tauri::WebviewWindow) {}
-}
 
 /// 若 HUD 当前外框（含 4px 阴影边距）与选区相交，则抓帧前临时隐藏并在抓完恢复；
 /// 不相交时零动作、零闪烁。返回值：Some(true) 已隐藏、Some(false) 无需隐藏、None 隐藏未确认（跳过本帧）。
-fn conceal_hud_if_overlapping(
-    app: &tauri::AppHandle,
-    rect: (i32, i32, u32, u32),
-) -> Option<bool> {
+fn conceal_hud_if_overlapping(_app: &Host, rect: (i32, i32, u32, u32)) -> Option<bool> {
     if crate::gpui_scroll::active() {
         return crate::gpui_scroll::hide_hud_for_capture(rect).ok();
     }
-    let Some(win) = app.get_webview_window(SCROLL_HUD_LABEL) else {
-        return Some(false);
-    };
-    let (Ok(pos), Ok(size)) = (win.outer_position(), win.outer_size()) else {
-        return Some(false);
-    };
-    let (rx, ry, rw, rh) = rect;
-    const SHADOW_PAD: i32 = 4;
-    let intersects = (pos.x - SHADOW_PAD) < rx + rw as i32
-        && (pos.x + size.width as i32 + SHADOW_PAD) > rx
-        && (pos.y - SHADOW_PAD) < ry + rh as i32
-        && (pos.y + size.height as i32 + SHADOW_PAD) > ry;
-    if !intersects {
-        return Some(false);
-    }
-    #[cfg(windows)]
-    {
-        platform::set_window_cloaked(&win, true);
-        platform::dwm_flush_twice();
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = win.hide();
-        std::thread::sleep(Duration::from_millis(35));
-    }
-    Some(true)
+    Some(false)
 }
 
-fn reveal_hud(app: &tauri::AppHandle) {
+fn reveal_hud(_app: &Host) {
     if crate::gpui_scroll::active() {
         crate::gpui_scroll::show_hud();
-        return;
     }
-    let Some(win) = app.get_webview_window(SCROLL_HUD_LABEL) else {
-        return;
-    };
-    #[cfg(windows)]
-    platform::set_window_cloaked(&win, false);
-    #[cfg(not(windows))]
-    let _ = win.show();
 }
 
-/// 销毁指定标签的旧窗口并等待其完全移除（防止同 label 重建报 already exists）
-async fn destroy_and_wait(app: &tauri::AppHandle, labels: &[&str]) {
+async fn destroy_and_wait(_app: &Host, _labels: &[&str]) {
     if crate::gpui_scroll::active() {
         crate::gpui_scroll::shutdown();
-        return;
-    }
-    for label in labels {
-        if let Some(w) = app.get_webview_window(label) {
-            let _ = w.destroy();
-        }
-    }
-    for _ in 0..80 {
-        if labels.iter().all(|l| app.get_webview_window(l).is_none()) {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(12)).await;
     }
 }
 
 /// 从截图覆盖层激活长截图会话（async 命令：建窗不阻塞主线程）
 pub async fn start_session(
-    app: &tauri::AppHandle,
+    app: &Host,
     rect: (i32, i32, u32, u32),
 ) -> Result<(), String> {
     if rect.2 < MIN_REGION_PX || rect.3 < MIN_REGION_PX {
@@ -532,7 +454,7 @@ pub async fn start_session(
 }
 
 async fn start_session_inner(
-    app: &tauri::AppHandle,
+    app: &Host,
     rect: (i32, i32, u32, u32),
 ) -> Result<(), String> {
     let monitors = snipaste::enumerate_monitors().map_err(|e| e.to_string())?;
@@ -543,36 +465,14 @@ async fn start_session_inner(
     AUX_WINDOWS_LIVE.store(false, Ordering::SeqCst);
     destroy_and_wait(app, &[SCROLL_FRAME_LABEL, SCROLL_HUD_LABEL]).await;
 
-    // 收起普通截图覆盖层（保留窗口复用），保持主窗口隐藏。
-    // start_session 跑在工作线程，w.hide() 会排队到主线程：若不等隐藏落地就抓首帧，
-    // Frame 0 会拍到暗色覆盖层遮罩，导致后续实时帧永远拼不上。
-    // 因此 Windows 上先同步 cloak 全部覆盖层 → hide → 等 is_visible()==false → 解除 cloak → DwmFlush。
-    let overlays = crate::overlay_windows(app);
-    #[cfg(windows)]
-    for w in &overlays {
-        platform::set_window_cloaked(w, true);
-    }
+    // 收起普通截图覆盖层，保持主窗口隐藏
     crate::teardown_session_hidden(app);
-    for _ in 0..40 {
-        if overlays.iter().all(|w| !w.is_visible().unwrap_or(false)) {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    #[cfg(windows)]
-    {
-        for w in &overlays {
-            platform::set_window_cloaked(w, false);
-        }
-        platform::dwm_flush_twice();
-    }
-    #[cfg(not(windows))]
-    tokio::time::sleep(Duration::from_millis(60)).await;
+    tokio::time::sleep(Duration::from_millis(30)).await;
 
     // 抓取首帧（放到阻塞线程池）
     let mon_first = monitor.clone();
     let first_frame =
-        tauri::async_runtime::spawn_blocking(move || capture_region(&mon_first, rect))
+        crate::host::spawn_blocking(move || capture_region(&mon_first, rect))
             .await
             .map_err(|e| format!("抓屏任务异常：{e}"))?
             .map_err(|e| format!("抓取首帧失败：{e}"))?;
@@ -608,7 +508,7 @@ async fn start_session_inner(
     AUX_WINDOWS_LIVE.store(true, Ordering::SeqCst);
 
     let app_loop = app.clone();
-    tauri::async_runtime::spawn(async move {
+    crate::host::spawn(async move {
         capture_loop(app_loop, gen).await;
     });
 
@@ -617,69 +517,17 @@ async fn start_session_inner(
 }
 
 fn build_scroll_windows(
-    app: &tauri::AppHandle,
+    app: &Host,
     monitor: &MonitorInfo,
     rect: (i32, i32, u32, u32),
     frame_bounds: (i32, i32, u32, u32),
     insets: [u32; 4],
-) -> tauri::Result<()> {
-    if crate::gpui_scroll::enabled() {
-        match crate::gpui_scroll::spawn(app, monitor, rect, frame_bounds, insets) {
-            Ok(()) => return Ok(()),
-            Err(e) => eprintln!("[gpui-scroll] 启动失败，回退 WebView: {e}"),
-        }
-    }
-    let scale = if monitor.scale > 0.0 {
-        monitor.scale
-    } else {
-        1.0
-    };
-
-    // 1) 透明鼠标穿透选区外框 scroll-frame（所有路由走 SPA 根 "/"，由 main.tsx 按 label 分发）
-    let (fx, fy, fw, fh) = frame_bounds;
-    let frame_win = WebviewWindowBuilder::new(app, SCROLL_FRAME_LABEL, WebviewUrl::App("/".into()))
-        .title("长截图选区")
-        .inner_size(fw as f64 / scale, fh as f64 / scale)
-        .visible(false)
-        .decorations(false)
-        .transparent(true)
-        .resizable(false)
-        .maximizable(false)
-        .always_on_top(true)
-        .shadow(false)
-        .skip_taskbar(true)
-        .build()?;
-    crate::place_window(&frame_win, fx, fy, fw, fh)?;
-    frame_win.show()?;
-    let _ = frame_win.set_ignore_cursor_events(true);
-    let _ = frame_win.set_always_on_top(true);
-    // 必须在 set_ignore_cursor_events 之后再加 WS_EX_NOACTIVATE，否则 tao 重写 GWL_EXSTYLE 会冲掉它
-    platform::set_window_no_activate(&frame_win);
-
-    // 2) 玻璃控制条 + 实时缩略预览窗 scroll-hud
-    let hud_w = (HUD_LOGICAL_W * scale).round() as u32;
-    let hud_h = (HUD_LOGICAL_H * scale).round() as u32;
-    let (hx, hy) = compute_hud_position(monitor, rect, hud_w, hud_h);
-    let hud_win = WebviewWindowBuilder::new(app, SCROLL_HUD_LABEL, WebviewUrl::App("/".into()))
-        .title("长截图控制条")
-        .inner_size(HUD_LOGICAL_W, HUD_LOGICAL_H)
-        .visible(false)
-        .decorations(false)
-        .transparent(true)
-        .resizable(false)
-        .maximizable(false)
-        .always_on_top(true)
-        .shadow(true)
-        .skip_taskbar(true)
-        .build()?;
-    crate::place_window(&hud_win, hx, hy, hud_w, hud_h)?;
-    hud_win.show()?;
-    let _ = hud_win.set_always_on_top(true);
-    Ok(())
+) -> Result<(), String> {
+    crate::gpui_scroll::spawn(app, monitor, rect, frame_bounds, insets)
 }
 
 /// 切换自动滚动 / 暂停（async：开启前留 80ms 给按钮松手，避免移鼠误点）
-pub async fn set_auto_scroll(app: &tauri::AppHandle, enabled: bool) -> Result<(), String> {
+pub async fn set_auto_scroll(app: &Host, enabled: bool) -> Result<(), String> {
     if enabled && !auto_supported() {
         return Err("当前平台仅支持手动滚动".to_string());
     }
@@ -758,7 +606,7 @@ fn check_cursor_moved_away() -> bool {
 
 /// 自动滚动分段等待：每 70ms 检查一次会话代次、模式与移鼠，确保取消/暂停/移鼠即时生效
 #[cfg(windows)]
-async fn wait_auto_settle(app: &tauri::AppHandle, gen: u64, slices: usize) -> Option<bool> {
+async fn wait_auto_settle(app: &Host, gen: u64, slices: usize) -> Option<bool> {
     for _ in 0..slices {
         tokio::time::sleep(Duration::from_millis(70)).await;
         if LOOP_GEN.load(Ordering::SeqCst) != gen {
@@ -782,7 +630,7 @@ async fn wait_auto_settle(app: &tauri::AppHandle, gen: u64, slices: usize) -> Op
 }
 
 /// 后台采集主循环：手动模式 120ms 轮询；自动模式先发滚轮、分段等待（70ms 检移鼠）再抓帧拼接
-async fn capture_loop(app: tauri::AppHandle, gen: u64) {
+async fn capture_loop(app: Host, gen: u64) {
     loop {
         if LOOP_GEN.load(Ordering::SeqCst) != gen {
             return;
@@ -848,7 +696,7 @@ async fn capture_loop(app: tauri::AppHandle, gen: u64) {
         };
         let mon_grab = monitor.clone();
         let grabbed =
-            tauri::async_runtime::spawn_blocking(move || capture_region(&mon_grab, rect)).await;
+            crate::host::spawn_blocking(move || capture_region(&mon_grab, rect)).await;
         if concealed {
             reveal_hud(&app);
         }
@@ -937,7 +785,7 @@ async fn capture_loop(app: tauri::AppHandle, gen: u64) {
 
 /// 完成采集：停循环 → 销毁外框与 HUD → 编码无损 PNG → 回主窗口「长截图」页展示结果
 /// 停止采集并落盘拼接结果（销毁外框与 HUD、写 RESULT），供四个完成动作共用
-async fn finalize_capture(app: &tauri::AppHandle) -> Result<(), String> {
+async fn finalize_capture(app: &Host) -> Result<(), String> {
     LOOP_GEN.fetch_add(1, Ordering::SeqCst);
     AUX_WINDOWS_LIVE.store(false, Ordering::SeqCst);
 
@@ -963,7 +811,7 @@ async fn finalize_capture(app: &tauri::AppHandle) -> Result<(), String> {
     let height = frame.height;
 
     let (png_bytes, path_str) =
-        tauri::async_runtime::spawn_blocking(move || -> Result<(Vec<u8>, String)> {
+        crate::host::spawn_blocking(move || -> Result<(Vec<u8>, String)> {
             let png = snipaste::encode_png(&frame)?;
             let path = snipaste::SnipasteManager::generate_temp_path("longshot");
             snipaste::SnipasteManager::save_to_file(&png, &path)?;
@@ -991,50 +839,45 @@ async fn finalize_capture(app: &tauri::AppHandle) -> Result<(), String> {
 }
 
 /// 工具条「保存」：结束拼接并把长图存到桌面
-pub async fn finish_save(app: &tauri::AppHandle) -> Result<String, String> {
+pub async fn finish_save(app: &Host) -> Result<String, String> {
     finalize_capture(app).await?;
     save_result_to_desktop()
 }
 
 /// 工具条「复制」：结束拼接并把长图写入剪贴板
-pub async fn finish_copy(app: &tauri::AppHandle) -> Result<(), String> {
+pub async fn finish_copy(app: &Host) -> Result<(), String> {
     finalize_capture(app).await?;
     copy_result_to_clipboard()
 }
 
 /// 工具条「贴图」：结束拼接并把长图钉在屏幕上（主窗口保持隐藏，应用回托盘）
-pub async fn finish_pin(app: &tauri::AppHandle) -> Result<(), String> {
+pub async fn finish_pin(app: &Host) -> Result<(), String> {
     finalize_capture(app).await?;
     pin_result(app).await
 }
 
 /// 工具条「识别」：结束拼接并把长图送主窗口识别（跳回「截图识别」页展示结果）
-pub async fn finish_ocr(app: &tauri::AppHandle) -> Result<(), String> {
+pub async fn finish_ocr(app: &Host) -> Result<(), String> {
     finalize_capture(app).await?;
     ocr_result(app)
 }
 
-fn cleanup_active_state(app: &tauri::AppHandle) {
+fn cleanup_active_state(app: &Host) {
     crate::gpui_scroll::shutdown();
     LOOP_GEN.fetch_add(1, Ordering::SeqCst);
     AUX_WINDOWS_LIVE.store(false, Ordering::SeqCst);
     SESSION.lock().unwrap_or_else(|e| e.into_inner()).take();
     *PREVIEW_JPEG.lock().unwrap_or_else(|e| e.into_inner()) = None;
     SCROLL_LOCK.store(false, Ordering::SeqCst);
-    for label in [SCROLL_FRAME_LABEL, SCROLL_HUD_LABEL] {
-        if let Some(w) = app.get_webview_window(label) {
-            let _ = w.destroy();
-        }
-    }
 }
 
 /// 取消采集：停循环、销毁外框与 HUD、释放内存（应用保留托盘待命）
-pub fn cancel_session(app: &tauri::AppHandle) {
+pub fn cancel_session(app: &Host) {
     cleanup_active_state(app);
 }
 
 /// 辅助窗被外部方式（如 Alt+F4）销毁时的钩子：仅当该窗属于当前活跃会话时才联动取消
-pub fn on_aux_window_destroyed(app: &tauri::AppHandle) {
+pub fn on_aux_window_destroyed(app: &Host) {
     if AUX_WINDOWS_LIVE.swap(false, Ordering::SeqCst) {
         cleanup_active_state(app);
     }
@@ -1097,7 +940,7 @@ pub fn copy_result_to_clipboard() -> Result<(), String> {
 }
 
 /// 主窗口「长截图」页创建贴图（长图按显示器 82% 等比适配，保留无损原图；贴图即成品，主窗口回托盘）
-pub async fn pin_result(app: &tauri::AppHandle) -> Result<(), String> {
+pub async fn pin_result(app: &Host) -> Result<(), String> {
     let (image_data, px, py, pw, ph) = {
         let guard = RESULT.lock().unwrap_or_else(|e| e.into_inner());
         let Some(r) = guard.as_ref() else {
@@ -1118,15 +961,11 @@ pub async fn pin_result(app: &tauri::AppHandle) -> Result<(), String> {
     };
 
     crate::snipaste_create_pin(app.clone(), image_data, px, py, pw, ph).await?;
-    // 贴图即成品：主窗口回到托盘，桌面只剩那张浮图
-    if let Some(w) = app.get_webview_window("main") {
-        let _ = w.hide();
-    }
     Ok(())
 }
 
 /// 长图送主窗口 OCR 识别（识别完由既有监听跳回「截图识别」页展示结果）
-pub fn ocr_result(app: &tauri::AppHandle) -> Result<(), String> {
+pub fn ocr_result(app: &Host) -> Result<(), String> {
     let path = {
         let guard = RESULT.lock().unwrap_or_else(|e| e.into_inner());
         let Some(r) = guard.as_ref() else {
@@ -1134,8 +973,8 @@ pub fn ocr_result(app: &tauri::AppHandle) -> Result<(), String> {
         };
         r.path.clone()
     };
-    if !crate::gpui_main::active() {
-        crate::restore_main_window(app);
+    if crate::gpui_main::active() {
+        crate::gpui_main::present(app);
     }
     crate::deliver_ocr_request(app, path);
     Ok(())

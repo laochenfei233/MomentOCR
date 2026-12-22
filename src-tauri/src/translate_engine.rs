@@ -21,7 +21,7 @@ use std::sync::Mutex;
 
 use anyhow::{Context, Result};
 use serde::Deserialize;
-use tauri::{AppHandle, Emitter, Manager};
+use crate::host::Host;
 
 /// llama.cpp 版本固定，换版本要连带确认 GGUF 兼容与各平台产物名
 const LLAMA_TAG: &str = "b11932";
@@ -179,12 +179,8 @@ fn bundled_runtime(resource_hint: Option<&Path>) -> Option<PathBuf> {
 }
 
 /// 组件根目录，与 local_engine 的 local-engine/ 平级
-fn resolve_root(app: &AppHandle) -> Result<PathBuf> {
-    Ok(app
-        .path()
-        .app_local_data_dir()
-        .context("无法定位应用数据目录")?
-        .join("local-translate"))
+fn resolve_root(app: &Host) -> Result<PathBuf> {
+    Ok(app.local_data_dir().join("local-translate"))
 }
 
 struct Layout {
@@ -233,7 +229,7 @@ fn find_server(runtime: &Path) -> Option<PathBuf> {
     None
 }
 
-fn emit(app: &AppHandle, stage: &str, percent: u8, detail: &str) {
+fn emit(app: &Host, stage: &str, percent: u8, detail: &str) {
     crate::gpui_main::component_progress(stage, percent, detail);
     let _ = app.emit(
         crate::local_engine::PROGRESS_EVENT,
@@ -246,12 +242,12 @@ fn emit(app: &AppHandle, stage: &str, percent: u8, detail: &str) {
 }
 
 /// 安装包是否内置了推理器（0.4.0 起正式包恒为 true；Status 展示与下载估算用）
-pub fn runtime_bundled(app: &AppHandle) -> bool {
-    bundled_runtime(app.path().resource_dir().ok().as_deref()).is_some()
+pub fn runtime_bundled(app: &Host) -> bool {
+    bundled_runtime(Some(app.resource_dir())).is_some()
 }
 
 /// 设置页展示用的组件状态（与 local_engine::ComponentStatus 同形）
-pub fn status(app: &AppHandle) -> crate::local_engine::ComponentStatus {
+pub fn status(app: &Host) -> crate::local_engine::ComponentStatus {
     let layout = resolve_root(app).map(|root| Layout { root }).ok();
     let bundled = runtime_bundled(app);
     let quant = layout.as_ref().and_then(|l| l.installed_quant());
@@ -272,9 +268,9 @@ pub fn status(app: &AppHandle) -> crate::local_engine::ComponentStatus {
 
 /// 下载并装配。进度走 `local-engine-progress` 事件，与 OCR/截图组件共用一个监听器。
 /// `quant` 是用户在面板上选的档位（未知值回落到缺省轻量档）。
-pub async fn install(app: &AppHandle, quant: Option<&str>) -> Result<String> {
+pub async fn install(app: &Host, quant: Option<&str>) -> Result<String> {
     let root = resolve_root(app)?;
-    let hint = app.path().resource_dir().ok();
+    let hint = Some(app.resource_dir().to_path_buf());
     install_into(
         &root,
         hint.as_deref(),
@@ -468,7 +464,7 @@ fn extract_tar_gz_flat(archive: &Path, dest: &Path) -> Result<()> {
 /// 移除组件。`local-translate/` 目录被本组件独占，整目录删除即可；
 /// 不依赖清单——清单在「装了一半/跨版本共享应用数据」时会缺失或过期，
 /// 按清单删会静默变成 0 字节假移除（真机踩过）。服务在跑先收掉。
-pub fn remove(app: &AppHandle) -> Result<String> {
+pub fn remove(app: &Host) -> Result<String> {
     let root = resolve_root(app)?;
     remove_into(&root)
 }
@@ -689,12 +685,12 @@ async fn do_chat(client: &reqwest::Client, text: &str, target_lang: &str) -> Res
 }
 
 /// 翻译一条文本。服务没起会先拉起来；应用退出时由 `shutdown()` 统一收进程。
-pub async fn translate(app: &AppHandle, text: &str, target_lang: &str) -> Result<String> {
+pub async fn translate(app: &Host, text: &str, target_lang: &str) -> Result<String> {
     let root = resolve_root(app)?;
     let layout = Layout { root };
     // 冷启动要加载近 GB 级模型，进度发到事件里，界面至少能看到「正在启动」
     let report = |stage: &str, percent: u8, detail: &str| emit(app, stage, percent, detail);
-    let bundled = bundled_runtime(app.path().resource_dir().ok().as_deref());
+    let bundled = bundled_runtime(Some(app.resource_dir()));
     let client = ensure_server(&layout, bundled.as_deref(), &report).await?;
     let out = do_chat(&client, text, target_lang).await?;
     if out.trim().is_empty() {

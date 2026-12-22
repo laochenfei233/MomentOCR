@@ -5,7 +5,7 @@ use overlay_proto::{
 };
 use std::path::PathBuf;
 use std::sync::Mutex;
-use tauri::{AppHandle, Manager};
+use crate::host::Host;
 
 struct Runtime {
     processing: bool,
@@ -53,8 +53,8 @@ static SETTINGS: Lazy<Mutex<MainSettings>> = Lazy::new(|| Mutex::new(MainSetting
 static HISTORY: Lazy<Mutex<Vec<HistoryEntry>>> = Lazy::new(|| Mutex::new(Vec::new()));
 static RUNTIME: Lazy<Mutex<Runtime>> = Lazy::new(|| Mutex::new(Runtime::default()));
 
-fn state_dir(app: &AppHandle) -> Option<PathBuf> {
-    app.path().app_data_dir().ok().map(|d| d.join("gpui-main"))
+fn state_dir(app: &Host) -> Option<PathBuf> {
+    Some(app.data_dir().join("gpui-main"))
 }
 
 fn write_private(path: &PathBuf, data: &[u8]) -> Result<(), String> {
@@ -70,7 +70,7 @@ fn write_private(path: &PathBuf, data: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-pub fn init(app: &AppHandle) {
+pub fn init(app: &Host) {
     let Some(dir) = state_dir(app) else {
         return;
     };
@@ -90,14 +90,14 @@ pub fn init(app: &AppHandle) {
     }
 }
 
-pub fn legacy_needed(app: &AppHandle) -> bool {
+pub fn legacy_needed(app: &Host) -> bool {
     let Some(dir) = state_dir(app) else {
         return false;
     };
     !dir.join("migrated.flag").exists() && !dir.join("settings.json").exists()
 }
 
-pub fn import_legacy(app: &AppHandle, payload: &str) -> Result<(), String> {
+pub fn import_legacy(app: &Host, payload: &str) -> Result<(), String> {
     let value: serde_json::Value =
         serde_json::from_str(payload).map_err(|e| format!("迁移数据解析失败: {e}"))?;
     let settings: MainSettings = serde_json::from_value(
@@ -134,7 +134,7 @@ pub fn settings() -> MainSettings {
         .unwrap_or_default()
 }
 
-pub fn save_history(app: &AppHandle, history: &[HistoryEntry]) {
+pub fn save_history(app: &Host, history: &[HistoryEntry]) {
     if let Some(dir) = state_dir(app) {
         if let Ok(text) = serde_json::to_string_pretty(history) {
             let _ = write_private(&dir.join("history.json"), text.as_bytes());
@@ -168,7 +168,7 @@ fn merge_settings(existing: &MainSettings, incoming: &mut MainSettings) {
 }
 
 /// 保存设置：保留已有非空 apiKey（前端快照里密钥被脱敏为空串），并持久化
-pub fn save_settings(app: &AppHandle, mut incoming: MainSettings) -> MainSettings {
+pub fn save_settings(app: &Host, mut incoming: MainSettings) -> MainSettings {
     let existing = settings();
     merge_settings(&existing, &mut incoming);
     if let Ok(mut guard) = SETTINGS.lock() {
@@ -370,7 +370,7 @@ pub fn set_permission_prompt(prompt: Option<String>) {
     }
 }
 
-pub fn set_processing(app: &AppHandle, processing: bool) {
+pub fn set_processing(app: &Host, processing: bool) {
     if let Ok(mut rt) = RUNTIME.lock() {
         rt.processing = processing;
     }
@@ -382,7 +382,7 @@ fn push_history_capped(history: &mut Vec<HistoryEntry>, entry: HistoryEntry) {
     history.truncate(100);
 }
 
-pub fn record_ocr_success(app: &AppHandle, text: String) -> bool {
+pub fn record_ocr_success(app: &Host, text: String) -> bool {
     let success = !text.starts_with("错误") && !text.starts_with("未知");
     let auto_copy;
     {
@@ -418,7 +418,7 @@ pub fn record_ocr_success(app: &AppHandle, text: String) -> bool {
     auto_copy
 }
 
-pub fn record_ocr_error(app: &AppHandle, message: String) {
+pub fn record_ocr_error(app: &Host, message: String) {
     if let Ok(mut rt) = RUNTIME.lock() {
         rt.processing = false;
         rt.result_error = Some(message);
@@ -427,7 +427,7 @@ pub fn record_ocr_error(app: &AppHandle, message: String) {
 }
 
 pub fn record_translation(
-    app: &AppHandle,
+    app: &Host,
     result: Result<String, String>,
     target: &str,
 ) {
@@ -457,14 +457,14 @@ pub fn record_translation(
     crate::gpui_main::broadcast(app);
 }
 
-pub fn set_files(app: &AppHandle, files: Vec<String>) {
+pub fn set_files(app: &Host, files: Vec<String>) {
     if let Ok(mut rt) = RUNTIME.lock() {
         rt.files = files;
     }
     crate::gpui_main::broadcast(app);
 }
 
-pub fn restore_history(app: &AppHandle, id: &str) {
+pub fn restore_history(app: &Host, id: &str) {
     let entry = HISTORY
         .lock()
         .ok()
@@ -481,7 +481,7 @@ pub fn restore_history(app: &AppHandle, id: &str) {
     }
 }
 
-pub fn clear_history(app: &AppHandle) {
+pub fn clear_history(app: &Host) {
     if let Ok(mut h) = HISTORY.lock() {
         h.clear();
     }
@@ -490,7 +490,7 @@ pub fn clear_history(app: &AppHandle) {
 }
 
 pub fn set_update(
-    app: &AppHandle,
+    app: &Host,
     phase: &str,
     version: Option<String>,
     percent: i32,
@@ -553,7 +553,7 @@ fn google_code(target: &str) -> &'static str {
 }
 
 /// 按当前设置分派 OCR 引擎（与前端 plugins/index.ts 行为一致）
-pub async fn run_ocr(app: &AppHandle, engine_id: &str, image_path: &str, settings: &MainSettings) -> String {
+pub async fn run_ocr(app: &Host, engine_id: &str, image_path: &str, settings: &MainSettings) -> String {
     let cfg = plugin_config(settings, engine_id);
     let get = |k: &str| {
         cfg.get(k)
@@ -647,7 +647,7 @@ pub async fn run_ocr(app: &AppHandle, engine_id: &str, image_path: &str, setting
 
 /// 按当前设置分派翻译服务（与 App.tsx handleTranslate 行为一致）
 pub async fn run_translate(
-    app: &AppHandle,
+    app: &Host,
     engine_id: &str,
     text: &str,
     target_name: &str,

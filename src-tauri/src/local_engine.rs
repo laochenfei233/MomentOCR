@@ -35,7 +35,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use serde::Serialize;
-use tauri::{AppHandle, Emitter, Manager};
+use crate::host::Host;
 
 /// embeddable 解释器版本，`._pth` 文件名与 unix 的 site-packages 路径都由它推出
 const PYTHON_VERSION: &str = "3.12.10";
@@ -247,13 +247,9 @@ pub struct Layout {
 }
 
 impl Layout {
-    pub fn resolve(app: &AppHandle) -> Result<Self> {
-        let base = app
-            .path()
-            .app_local_data_dir()
-            .context("无法定位应用数据目录")?;
+    pub fn resolve(app: &Host) -> Result<Self> {
         Ok(Self {
-            root: base.join("local-engine"),
+            root: app.local_data_dir().join("local-engine"),
         })
     }
 
@@ -348,7 +344,7 @@ pub(crate) fn dir_size(dir: &Path) -> u64 {
         .sum()
 }
 
-fn emit(app: &AppHandle, stage: &str, percent: u8, detail: &str) {
+fn emit(app: &Host, stage: &str, percent: u8, detail: &str) {
     crate::gpui_main::component_progress(stage, percent, detail);
     let _ = app.emit(
         PROGRESS_EVENT,
@@ -371,7 +367,7 @@ pub struct PythonEnv {
 /// 该用哪个解释器跑某个组件的脚本。
 ///
 /// `MOMENTOCR_PYTHON` 供开发时直连本机已有的 Python 环境；正式路径是私有运行时。
-pub fn prepare(app: &AppHandle, component: Component) -> Result<PythonEnv> {
+pub fn prepare(app: &Host, component: Component) -> Result<PythonEnv> {
     let scripts_dir = super::overlay::scripts_dir()
         .context("找不到随应用分发的脚本，安装可能不完整")?;
 
@@ -403,7 +399,7 @@ pub fn prepare(app: &AppHandle, component: Component) -> Result<PythonEnv> {
     })
 }
 
-pub fn status(app: &AppHandle) -> Status {
+pub fn status(app: &Host) -> Status {
     let layout = Layout::resolve(app).ok();
     // key 必须与 Component::marker() 一致（ocr_engine_info.py 原样回传包名）
     let packages = COMPONENTS
@@ -434,7 +430,7 @@ pub fn status(app: &AppHandle) -> Status {
 
     Status {
         runtime_installed: layout.as_ref().map(|l| l.installed()).unwrap_or(false),
-        runtime_bundled: bundled_runtime(app.path().resource_dir().ok().as_deref()).is_some(),
+        runtime_bundled: bundled_runtime(Some(app.resource_dir())).is_some(),
         runtime_download_mb: RUNTIME_DOWNLOAD_MB,
         ocr: component_status(Component::Ocr),
         indra: component_status(Component::Indra),
@@ -445,7 +441,7 @@ pub fn status(app: &AppHandle) -> Status {
 }
 
 /// 只移除某个组件：按清单删它装的文件，一个组件都不剩时连运行时一起删。
-pub fn remove_component(app: &AppHandle, component: Component) -> Result<(u64, bool)> {
+pub fn remove_component(app: &Host, component: Component) -> Result<(u64, bool)> {
     let layout = Layout::resolve(app)?;
     remove_component_into(&layout.root, component)
 }
@@ -622,10 +618,10 @@ pub fn bundled_runtime(resource_hint: Option<&Path>) -> Option<PathBuf> {
 }
 
 /// 下载并装配某个组件。进度通过 `local-engine-progress` 事件上报。
-pub async fn install(app: &AppHandle, component: Component, scripts_dir: &Path) -> Result<String> {
+pub async fn install(app: &Host, component: Component, scripts_dir: &Path) -> Result<String> {
     let layout = Layout::resolve(app)?;
     let report = |stage: &str, percent: u8, detail: &str| emit(app, stage, percent, detail);
-    let hint = app.path().resource_dir().ok();
+    let hint = Some(app.resource_dir().to_path_buf());
     let message = install_into(
         &layout.root,
         component,
@@ -1174,7 +1170,7 @@ fn selftest(python: &Path, script: &Path, envs: &[(&str, String)]) -> Result<Str
 }
 
 /// 私有运行时里各包的版本（一次调用问清所有包）
-fn read_versions(app: &AppHandle, packages: &[&str]) -> std::collections::HashMap<String, String> {
+fn read_versions(app: &Host, packages: &[&str]) -> std::collections::HashMap<String, String> {
     let Some(python) = Layout::resolve(app).ok().filter(|l| l.installed()) else {
         return Default::default();
     };

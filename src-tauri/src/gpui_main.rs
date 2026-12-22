@@ -10,20 +10,19 @@ use std::sync::mpsc::{self, Sender};
 use std::sync::Mutex;
 use std::time::Duration;
 use once_cell::sync::Lazy;
-use tauri::{AppHandle, Emitter, Manager};
-use tauri_plugin_updater::{Update, UpdaterExt};
+use crate::host::Host;
 
-struct Host {
+struct RendererHost {
     generation: u64,
     child: Child,
     stdin: ChildStdin,
 }
 
-static HOST: Lazy<Mutex<Option<Host>>> = Lazy::new(|| Mutex::new(None));
+static HOST: Lazy<Mutex<Option<RendererHost>>> = Lazy::new(|| Mutex::new(None));
 static ACKS: Lazy<Mutex<HashMap<u64, Sender<()>>>> = Lazy::new(|| Mutex::new(HashMap::new()));
 static NEXT_HIDE_SEQ: Lazy<std::sync::atomic::AtomicU64> =
     Lazy::new(|| std::sync::atomic::AtomicU64::new(1));
-static PENDING_UPDATE: Lazy<Mutex<Option<Update>>> = Lazy::new(|| Mutex::new(None));
+static PENDING_UPDATE: Lazy<Mutex<Option<crate::updater::UpdateInfo>>> = Lazy::new(|| Mutex::new(None));
 static NEXT_GEN: Lazy<std::sync::atomic::AtomicU64> =
     Lazy::new(|| std::sync::atomic::AtomicU64::new(1));
 
@@ -42,24 +41,19 @@ pub fn active() -> bool {
     HOST.lock().map(|g| g.is_some()).unwrap_or(false)
 }
 
-pub fn legacy_import_needed(app: &AppHandle) -> bool {
+pub fn legacy_import_needed(app: &Host) -> bool {
     enabled() && main_state::legacy_needed(app)
 }
 
-pub fn import_legacy_and_launch(app: &AppHandle, payload: &str) -> Result<(), String> {
+pub fn import_legacy_and_launch(app: &Host, payload: &str) -> Result<(), String> {
     main_state::import_legacy(app, payload)?;
     if !active() {
         start(app)?;
     }
-    // 先确保 GPUI 主窗口进程已拉起，再销毁旧 WebView，避免无窗口触发退出
-    if let Some(win) = app.get_webview_window("main") {
-        let _ = win.hide();
-        let _ = win.destroy();
-    }
     Ok(())
 }
 
-pub fn start(app: &AppHandle) -> Result<(), String> {
+pub fn start(app: &Host) -> Result<(), String> {
     let binary = crate::gpui_overlay::renderer_binary()?;
     let mut child = crate::gpui_overlay::renderer_command(&binary)
         .arg("main")
@@ -77,7 +71,7 @@ pub fn start(app: &AppHandle) -> Result<(), String> {
         .take()
         .ok_or_else(|| "主窗口渲染器 stdout 不可用".to_string())?;
     let generation = NEXT_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    *HOST.lock().map_err(|_| "主窗口进程表锁损坏".to_string())? = Some(Host {
+    *HOST.lock().map_err(|_| "主窗口进程表锁损坏".to_string())? = Some(RendererHost {
         generation,
         child,
         stdin,
@@ -97,7 +91,7 @@ fn send(msg: &MainToApp) -> bool {
     write_msg(&mut host.stdin, msg).is_ok()
 }
 
-pub fn broadcast(app: &AppHandle) {
+pub fn broadcast(app: &Host) {
     let _ = app;
     let snapshot = main_state::build_snapshot();
     let _ = send(&MainToApp::Snapshot { snapshot });
@@ -152,10 +146,10 @@ fn push_components_status(status: Result<crate::local_engine::Status, String>) {
     }
 }
 
-fn refresh_components_status(app: &AppHandle) {
+fn refresh_components_status(app: &Host) {
     let app = app.clone();
-    tauri::async_runtime::spawn(async move {
-        let result = tauri::async_runtime::spawn_blocking(move || {
+    crate::host::spawn(async move {
+        let result = crate::host::spawn_blocking(move || {
             crate::local_engine::status(&app)
         })
         .await
@@ -164,7 +158,7 @@ fn refresh_components_status(app: &AppHandle) {
     });
 }
 
-fn reader_loop(app: AppHandle, generation: u64, stdout: std::process::ChildStdout) {
+fn reader_loop(app: Host, generation: u64, stdout: std::process::ChildStdout) {
     let mut reader = BufReader::new(stdout);
     loop {
         match read_msg::<AppToMain>(&mut reader) {
@@ -215,7 +209,7 @@ fn open_permission_settings(kind: &str) {
     let _ = kind;
 }
 
-fn handle_msg(app: &AppHandle, generation: u64, msg: AppToMain) {
+fn handle_msg(app: &Host, generation: u64, msg: AppToMain) {
     match msg {
         AppToMain::Ready => broadcast(app),
         AppToMain::HiddenAck { seq } => {
@@ -232,8 +226,8 @@ fn handle_msg(app: &AppHandle, generation: u64, msg: AppToMain) {
         }
         AppToMain::PickFiles => {
             let app = app.clone();
-            tauri::async_runtime::spawn(async move {
-                let picked = tauri::async_runtime::spawn_blocking(|| {
+            crate::host::spawn(async move {
+                let picked = crate::host::spawn_blocking(|| {
                     rfd::FileDialog::new()
                         .add_filter("图片文件", &["png", "jpg", "jpeg", "gif", "webp", "bmp"])
                         .set_title("选择图片文件")
@@ -253,8 +247,8 @@ fn handle_msg(app: &AppHandle, generation: u64, msg: AppToMain) {
         }
         AppToMain::AddFiles { paths } => {
             let app = app.clone();
-            tauri::async_runtime::spawn(async move {
-                let valid = tauri::async_runtime::spawn_blocking(move || {
+            crate::host::spawn(async move {
+                let valid = crate::host::spawn_blocking(move || {
                     crate::filter_image_paths(paths)
                 })
                 .await
@@ -281,9 +275,9 @@ fn handle_msg(app: &AppHandle, generation: u64, msg: AppToMain) {
         }
         AppToMain::ClearCache => {
             let app = app.clone();
-            tauri::async_runtime::spawn(async move {
+            crate::host::spawn(async move {
                 if let Ok(Ok(msg)) =
-                    tauri::async_runtime::spawn_blocking(crate::clear_temp_cache).await
+                    crate::host::spawn_blocking(crate::clear_temp_cache).await
                 {
                     main_state::set_banner(Some(Feedback { ok: true, message: msg }));
                 }
@@ -298,7 +292,7 @@ fn handle_msg(app: &AppHandle, generation: u64, msg: AppToMain) {
         }
         AppToMain::Translate { text, target } => {
             let app = app.clone();
-            tauri::async_runtime::spawn(async move {
+            crate::host::spawn(async move {
                 let settings = main_state::settings();
                 let engine = settings.active_translation_plugin.clone();
                 let target_name = if target.trim().is_empty() {
@@ -312,7 +306,7 @@ fn handle_msg(app: &AppHandle, generation: u64, msg: AppToMain) {
             });
         }
         AppToMain::CopyText { text } => {
-            tauri::async_runtime::spawn_blocking(move || {
+            crate::host::spawn_blocking(move || {
                 if let Ok(mut cb) = arboard::Clipboard::new() {
                     let _ = cb.set_text(text);
                 }
@@ -322,38 +316,23 @@ fn handle_msg(app: &AppHandle, generation: u64, msg: AppToMain) {
         AppToMain::ClearHistory => main_state::clear_history(app),
         AppToMain::CheckUpdate => {
             let app = app.clone();
-            tauri::async_runtime::spawn(async move {
+            crate::host::spawn(async move {
                 main_state::set_update(&app, "checking", None, -1, None);
-                match app.updater() {
-                    Ok(updater) => match updater.check().await {
-                        Ok(Some(update)) => {
-                            let version = update.version.clone();
-                            if let Ok(mut pending) = PENDING_UPDATE.lock() {
-                                *pending = Some(update);
-                            }
-                            main_state::set_update(
-                                &app,
-                                "available",
-                                Some(version),
-                                -1,
-                                None,
-                            );
+                match crate::updater::check(env!("CARGO_PKG_VERSION")).await {
+                    Ok(Some(update)) => {
+                        let version = update.version.clone();
+                        if let Ok(mut pending) = PENDING_UPDATE.lock() {
+                            *pending = Some(update);
                         }
-                        Ok(None) => main_state::set_update(
-                            &app,
-                            "done",
-                            None,
-                            -1,
-                            Some("已是最新版本".to_string()),
-                        ),
-                        Err(e) => main_state::set_update(
-                            &app,
-                            "error",
-                            None,
-                            -1,
-                            Some(format!("检查更新失败：{e}")),
-                        ),
-                    },
+                        main_state::set_update(&app, "available", Some(version), -1, None);
+                    }
+                    Ok(None) => main_state::set_update(
+                        &app,
+                        "done",
+                        None,
+                        -1,
+                        Some("已是最新版本".to_string()),
+                    ),
                     Err(e) => main_state::set_update(
                         &app,
                         "error",
@@ -366,7 +345,7 @@ fn handle_msg(app: &AppHandle, generation: u64, msg: AppToMain) {
         }
         AppToMain::InstallUpdate => {
             let app = app.clone();
-            tauri::async_runtime::spawn(async move {
+            crate::host::spawn(async move {
                 let update = PENDING_UPDATE.lock().ok().and_then(|mut p| p.take());
                 let Some(update) = update else {
                     main_state::set_update(&app, "error", None, -1, Some("没有待安装的更新".to_string()));
@@ -376,51 +355,46 @@ fn handle_msg(app: &AppHandle, generation: u64, msg: AppToMain) {
                 main_state::set_update(&app, "downloading", Some(version.clone()), -1, None);
                 let app_progress = app.clone();
                 let version_cb = version.clone();
-                let mut total: u64 = 0;
-                let mut done: u64 = 0;
-                let result = update
-                    .download_and_install(
-                        move |chunk, content_len| {
-                            if let Some(len) = content_len {
-                                if total == 0 {
-                                    total = len;
-                                }
-                            }
-                            done += chunk as u64;
-                            let percent = if total > 0 {
-                                ((done * 100) / total).min(99) as i32
-                            } else {
-                                -1
-                            };
-                            let _ = app_progress.emit("gpui-update-progress", percent);
-                            // 节流不必要的频繁广播：只在整百分比变化时推送
-                            if let Ok(mut rt) = UPDATE_PROGRESS_LOCK.lock() {
-                                if *rt != percent {
-                                    *rt = percent;
-                                    drop(rt);
-                                    main_state::set_update(
-                                        &app_progress,
-                                        "downloading",
-                                        Some(version_cb.clone()),
-                                        percent,
-                                        None,
-                                    );
-                                }
-                            }
-                        },
-                        || {},
-                    )
-                    .await;
+                let result = crate::updater::download_and_verify(&update, move |done, total| {
+                    let percent = match total {
+                        Some(total) if total > 0 => ((done * 100) / total).min(99) as i32,
+                        _ => -1,
+                    };
+                    let _ = app_progress.emit("gpui-update-progress", percent);
+                    if let Ok(mut rt) = UPDATE_PROGRESS_LOCK.lock() {
+                        if *rt != percent {
+                            *rt = percent;
+                            drop(rt);
+                            main_state::set_update(
+                                &app_progress,
+                                "downloading",
+                                Some(version_cb.clone()),
+                                percent,
+                                None,
+                            );
+                        }
+                    }
+                })
+                .await;
                 match result {
-                    Ok(()) => {
+                    Ok(bytes) => {
                         main_state::set_update(
                             &app,
                             "installing",
-                            Some(version),
+                            Some(version.clone()),
                             100,
                             Some("安装完成，正在重启…".to_string()),
                         );
-                        app.restart();
+                        match crate::updater::launch_install(&bytes, &version) {
+                            Ok(()) => std::process::exit(0),
+                            Err(e) => main_state::set_update(
+                                &app,
+                                "error",
+                                None,
+                                -1,
+                                Some(format!("安装更新失败：{e}")),
+                            ),
+                        }
                     }
                     Err(e) => main_state::set_update(
                         &app,
@@ -440,7 +414,7 @@ fn handle_msg(app: &AppHandle, generation: u64, msg: AppToMain) {
         }
         AppToMain::StartScreenshot { mode } => {
             let app = app.clone();
-            tauri::async_runtime::spawn(async move {
+            crate::host::spawn(async move {
                 if let Err(e) = crate::start_snipaste_by_mode(&app, &mode) {
                     crate::emit_snipaste_error(&app, e);
                 }
@@ -456,7 +430,7 @@ fn handle_msg(app: &AppHandle, generation: u64, msg: AppToMain) {
             if !generation_ok {
                 return;
             }
-            tauri::async_runtime::spawn(async move {
+            crate::host::spawn(async move {
                 let result = shot_action(&app, &target, &action).await;
                 match result {
                     Ok(msg) => main_state::set_banner(
@@ -488,7 +462,7 @@ fn handle_msg(app: &AppHandle, generation: u64, msg: AppToMain) {
         AppToMain::InstallComponent { component, quant } => {
             let app = app.clone();
             let component_for_task = component.clone();
-            tauri::async_runtime::spawn(async move {
+            crate::host::spawn(async move {
                 let result =
                     crate::install_local_component_impl(&app, component_for_task, quant).await;
                 let (ok, message) = match result {
@@ -506,9 +480,9 @@ fn handle_msg(app: &AppHandle, generation: u64, msg: AppToMain) {
         AppToMain::RemoveComponent { component } => {
             let app = app.clone();
             let component_for_task = component.clone();
-            tauri::async_runtime::spawn(async move {
+            crate::host::spawn(async move {
                 let app_block = app.clone();
-                let result = tauri::async_runtime::spawn_blocking(move || {
+                let result = crate::host::spawn_blocking(move || {
                     crate::remove_local_component_impl(&app_block, component_for_task)
                 })
                 .await
@@ -532,7 +506,7 @@ fn handle_msg(app: &AppHandle, generation: u64, msg: AppToMain) {
             api_key,
             provider,
         } => {
-            tauri::async_runtime::spawn(async move {
+            crate::host::spawn(async move {
                 let (models, error) =
                     match crate::api::list_models(&base_url, &api_key, &provider).await {
                         Ok(list) => (Some(list), None),
@@ -552,20 +526,20 @@ fn handle_msg(app: &AppHandle, generation: u64, msg: AppToMain) {
 
 static UPDATE_PROGRESS_LOCK: Lazy<Mutex<i32>> = Lazy::new(|| Mutex::new(-2));
 
-fn apply_settings_side_effects(app: &AppHandle, settings: &MainSettings) {
+pub fn apply_settings_side_effects(app: &Host, settings: &MainSettings) {
     let mut banner = None;
-    if let Err(e) = crate::set_autostart(app.clone(), settings.startup.auto_start) {
+    if let Err(e) = crate::set_autostart(app, settings.startup.auto_start) {
         banner = Some(Feedback {
             ok: false,
             message: format!("开机自启同步失败：{e}"),
         });
     }
     crate::set_tray_behavior(
-        app.clone(),
+        app,
         settings.quick_action.close_action == "最小化到托盘",
         settings.quick_action.tray_click == "显示窗口",
     );
-    crate::set_dock_hidden(app.clone(), settings.quick_action.dock_icon == "隐藏");
+    crate::set_dock_hidden(app, settings.quick_action.dock_icon == "隐藏");
     let mut map = HashMap::new();
     for (action, combo) in [
         ("screenshot", settings.shortcuts.screenshot.as_str()),
@@ -576,7 +550,7 @@ fn apply_settings_side_effects(app: &AppHandle, settings: &MainSettings) {
             map.insert(action.to_string(), combo.to_string());
         }
     }
-    let results = crate::register_shortcuts(app.clone(), map);
+    let results = crate::register_shortcuts(app, map);
     let labels: HashMap<&str, &str> = [
         ("screenshot", "截图识别"),
         ("copy", "复制文本"),
@@ -602,7 +576,7 @@ fn apply_settings_side_effects(app: &AppHandle, settings: &MainSettings) {
     main_state::set_banner(banner);
 }
 
-async fn shot_action(app: &AppHandle, target: &str, action: &str) -> Result<String, String> {
+async fn shot_action(app: &Host, target: &str, action: &str) -> Result<String, String> {
     match target {
         "last" => {
             let path = crate::snipaste::SnipasteManager::get_last_screenshot()
@@ -631,13 +605,13 @@ async fn shot_action(app: &AppHandle, target: &str, action: &str) -> Result<Stri
         }
         "long" => match action {
             "save" => {
-                let p = tauri::async_runtime::spawn_blocking(crate::scroll_capture::save_result_to_desktop)
+                let p = crate::host::spawn_blocking(crate::scroll_capture::save_result_to_desktop)
                     .await
                     .map_err(|e| e.to_string())??;
                 Ok(format!("已保存到 {p}"))
             }
             "copy" => {
-                tauri::async_runtime::spawn_blocking(crate::scroll_capture::copy_result_to_clipboard)
+                crate::host::spawn_blocking(crate::scroll_capture::copy_result_to_clipboard)
                     .await
                     .map_err(|e| e.to_string())??;
                 Ok("已复制到剪贴板".to_string())
@@ -660,7 +634,7 @@ async fn shot_action(app: &AppHandle, target: &str, action: &str) -> Result<Stri
     }
 }
 
-fn append_and_recognize(app: &AppHandle, paths: Vec<String>) {
+fn append_and_recognize(app: &Host, paths: Vec<String>) {
     for p in &paths {
         let _ = crate::allow_image_path(app, p);
     }
@@ -676,16 +650,16 @@ fn append_and_recognize(app: &AppHandle, paths: Vec<String>) {
 }
 
 /// 对指定图片跑当前 OCR 引擎并写入结果/历史，随后唤起主窗口
-pub fn ocr_path(app: &AppHandle, path: String) {
+pub fn ocr_path(app: &Host, path: String) {
     let app = app.clone();
-    tauri::async_runtime::spawn(async move {
+    crate::host::spawn(async move {
         let _ = crate::allow_image_path(&app, &path);
         main_state::set_processing(&app, true);
         let settings = main_state::settings();
         let text = main_state::run_ocr(&app, &settings.active_ocr_plugin, &path, &settings).await;
         let auto_copy = main_state::record_ocr_success(&app, text.clone());
         if auto_copy {
-            let _ = tauri::async_runtime::spawn_blocking(move || {
+            let _ = crate::host::spawn_blocking(move || {
                 if let Ok(mut cb) = arboard::Clipboard::new() {
                     let _ = cb.set_text(text);
                 }
@@ -696,26 +670,28 @@ pub fn ocr_path(app: &AppHandle, path: String) {
     });
 }
 
+pub fn shortcut(app: &Host, action: &str) {
+    let _ = app;
+    let _ = send(&MainToApp::Shortcut {
+        action: action.to_string(),
+    });
+}
+
 pub fn set_banner(banner: Feedback) {
     main_state::set_banner(Some(banner));
     // 没有 app handle 时仅更新状态，下一次快照带出
 }
 
-pub fn present(app: &AppHandle) {
+pub fn present(app: &Host) {
     if !send(&MainToApp::RestoreWindow) {
-        // 渲染器异常退出后：尝试重新拉起 GPUI 主窗口；失败再回退 WebView
+        // 渲染器异常退出后：尝试重新拉起 GPUI 主窗口
         if enabled() && start(app).is_ok() {
             return;
-        }
-        if let Some(win) = app.get_webview_window("main") {
-            let _ = win.show();
-            let _ = win.unminimize();
-            let _ = win.set_focus();
         }
     }
 }
 
-pub fn hide_for_capture(app: &AppHandle) -> Result<(), String> {
+pub fn hide_for_capture(app: &Host) -> Result<(), String> {
     let seq = NEXT_HIDE_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     let (tx, rx) = mpsc::channel();
     if let Ok(mut acks) = ACKS.lock() {
@@ -732,7 +708,7 @@ pub fn hide_for_capture(app: &AppHandle) -> Result<(), String> {
     Ok(())
 }
 
-pub fn set_sharing_readonly(app: &AppHandle, readonly: bool) {
+pub fn set_sharing_readonly(app: &Host, readonly: bool) {
     let _ = app;
     let _ = send(&MainToApp::SetSharing { readonly });
 }

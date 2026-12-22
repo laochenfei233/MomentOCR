@@ -10,9 +10,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::Mutex;
 use std::time::Duration;
-use tauri::{AppHandle, Emitter};
+use crate::host::Host;
 
-struct Host {
+struct RendererHost {
     generation: u64,
     child: Child,
     stdin: ChildStdin,
@@ -20,7 +20,7 @@ struct Host {
     last_preview_version: u64,
 }
 
-static HOST: Lazy<Mutex<Option<Host>>> = Lazy::new(|| Mutex::new(None));
+static HOST: Lazy<Mutex<Option<RendererHost>>> = Lazy::new(|| Mutex::new(None));
 static ACKS: Lazy<Mutex<HashMap<u64, Sender<()>>>> = Lazy::new(|| Mutex::new(HashMap::new()));
 static NEXT_GEN: AtomicU64 = AtomicU64::new(1);
 static NEXT_HIDE_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -38,7 +38,7 @@ pub fn active() -> bool {
 }
 
 pub fn spawn(
-    app: &AppHandle,
+    app: &Host,
     monitor: &snipaste::MonitorInfo,
     rect: (i32, i32, u32, u32),
     frame_bounds: (i32, i32, u32, u32),
@@ -79,7 +79,7 @@ pub fn spawn(
         .take()
         .ok_or_else(|| "长截图渲染器 stdout 不可用".to_string())?;
     let generation = NEXT_GEN.fetch_add(1, Ordering::SeqCst);
-    *HOST.lock().map_err(|_| "长截图进程表锁损坏".to_string())? = Some(Host {
+    *HOST.lock().map_err(|_| "长截图进程表锁损坏".to_string())? = Some(RendererHost {
         generation,
         child,
         stdin,
@@ -91,7 +91,7 @@ pub fn spawn(
     Ok(())
 }
 
-fn reader_loop(app: AppHandle, generation: u64, stdout: std::process::ChildStdout) {
+fn reader_loop(app: Host, generation: u64, stdout: std::process::ChildStdout) {
     let mut reader = BufReader::new(stdout);
     loop {
         match read_msg::<ScrollToMain>(&mut reader) {
@@ -120,7 +120,7 @@ fn reader_loop(app: AppHandle, generation: u64, stdout: std::process::ChildStdou
     }
 }
 
-fn handle_msg(app: &AppHandle, generation: u64, msg: ScrollToMain) {
+fn handle_msg(app: &Host, generation: u64, msg: ScrollToMain) {
     match msg {
         ScrollToMain::Ready => {}
         ScrollToMain::HudBounds {
@@ -146,7 +146,7 @@ fn handle_msg(app: &AppHandle, generation: u64, msg: ScrollToMain) {
         }
         ScrollToMain::ToggleAuto { enabled } => {
             let app = app.clone();
-            tauri::async_runtime::spawn(async move {
+            crate::host::spawn(async move {
                 if let Err(e) = scroll_capture::set_auto_scroll(&app, enabled).await {
                     eprintln!("[gpui-scroll] 切换自动滚动失败: {e}");
                 }
@@ -154,7 +154,7 @@ fn handle_msg(app: &AppHandle, generation: u64, msg: ScrollToMain) {
         }
         ScrollToMain::Finish { action } => {
             let app = app.clone();
-            tauri::async_runtime::spawn(async move {
+            crate::host::spawn(async move {
                 let result = match action.as_str() {
                     "save" => scroll_capture::finish_save(&app).await.map(|_| ()),
                     "copy" => scroll_capture::finish_copy(&app).await,
@@ -174,7 +174,7 @@ fn handle_msg(app: &AppHandle, generation: u64, msg: ScrollToMain) {
 }
 
 /// 广播状态：照旧发 Tauri 事件，同时推送给 GPUI 辅助窗；预览版本变化时落一个缩略图文件供渲染器读取
-pub fn progress(app: &AppHandle, snap: &ScrollStateSnapshot) {
+pub fn progress(app: &Host, snap: &ScrollStateSnapshot) {
     let _ = app.emit("scroll-capture-progress", snap);
     let state = ScrollState {
         active: snap.active,

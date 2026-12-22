@@ -7,7 +7,7 @@ use std::io::{BufRead, BufReader, Read};
 use std::process::{Command, Stdio};
 
 use anyhow::Result;
-use tauri::AppHandle;
+use crate::host::Host;
 
 /// 只保留文本尾部。子进程的报错动辄整屏堆栈，全量回传前端反而是噪音。
 fn tail(text: &str, limit: usize) -> String {
@@ -25,7 +25,7 @@ fn tail(text: &str, limit: usize) -> String {
 /// 也不会被当成识别结果。stderr 用独立线程读干净——管道写满会把子进程卡死，
 /// 出错时这段内容还是唯一的线索。
 pub fn run_script(
-    app: &AppHandle,
+    app: &Host,
     component: super::local_engine::Component,
     script_name: &str,
     image_path: &str,

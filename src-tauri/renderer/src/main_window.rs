@@ -4009,6 +4009,28 @@ pub fn run() {
                             }
                             let _ = readonly;
                         }
+                        MainToApp::Shortcut { action } => {
+                            let (text, target) = {
+                                let s = st.borrow();
+                                (
+                                    s.editor_text.clone(),
+                                    s.snapshot
+                                        .as_ref()
+                                        .map(|x| x.settings.language.translate_target.clone())
+                                        .unwrap_or_default(),
+                                )
+                            };
+                            let s = st.borrow();
+                            match action.as_str() {
+                                "copy" => {
+                                    s.send(&AppToMain::CopyText { text });
+                                }
+                                "translate" => {
+                                    s.send(&AppToMain::Translate { text, target });
+                                }
+                                _ => {}
+                            }
+                        }
                         MainToApp::RestoreWindow => {
                             let s = st.borrow();
                             if let Some(ptr) = s.native_window {

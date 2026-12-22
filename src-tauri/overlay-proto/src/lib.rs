@@ -466,6 +466,9 @@ pub enum MainToApp {
         models: Option<Vec<String>>,
         error: Option<String>,
     },
+    Shortcut {
+        action: String,
+    },
 }
 
 #[derive(Serialize, Deserialize, Debug, PartialEq)]
