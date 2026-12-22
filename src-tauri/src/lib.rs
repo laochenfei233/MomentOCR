@@ -937,6 +937,16 @@ pub fn run() {
                 eprintln!("[gpui-main] 启动失败: {e}");
             }
 
+            crate::host::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                let _ = crate::host::spawn_blocking(|| {
+                    if let Err(e) = snipaste::prepare_capture_backend() {
+                        eprintln!("[capture] DXGI 预热失败，将回退 GDI: {e}");
+                    }
+                })
+                .await;
+            });
+
             if let Ok(smoke) = std::env::var("MOMENTOCR_SMOKE_INSTANT") {
                 let handle = host_for_loop.clone();
                 crate::host::spawn(async move {

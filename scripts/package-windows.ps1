@@ -54,7 +54,7 @@ $outFwd = $OutFile -replace '\\', '/'
 
 Push-Location $appDir
 try {
-  & $makensis "/DVERSION=$Version" "/DOUTFILE=$outFwd" "/DROOT=$rootFwd" "/DEXEDIR=$exeFwd" "windows\moment-ocr.nsi"
+  & $makensis "/INPUTCHARSET" "UTF8" "/DVERSION=$Version" "/DOUTFILE=$outFwd" "/DROOT=$rootFwd" "/DEXEDIR=$exeFwd" "windows\moment-ocr.nsi"
   if ($LASTEXITCODE -ne 0) { throw "makensis failed" }
 } finally {
   Pop-Location

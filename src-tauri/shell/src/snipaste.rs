@@ -251,22 +251,13 @@ pub fn enumerate_monitors() -> Result<Vec<MonitorInfo>> {
     {
         let outputs = crate::dxgi_capture::enumerate_outputs();
         if !outputs.is_empty() {
-            let scales: Vec<(i32, i32, f32)> = Screen::all()
-                .map(|screens| {
-                    screens
-                        .iter()
-                        .map(|s| (s.display_info.x, s.display_info.y, s.display_info.scale_factor))
-                        .collect()
-                })
-                .unwrap_or_default();
             return Ok(outputs
                 .into_iter()
                 .map(|o| {
-                    let scale = scales
-                        .iter()
-                        .find(|(x, y, _)| *x == o.x && *y == o.y)
-                        .map(|(_, _, s)| *s as f64)
-                        .unwrap_or(1.0);
+                    let scale = monitor_scale_at(
+                        o.x + o.width as i32 / 2,
+                        o.y + o.height as i32 / 2,
+                    );
                     MonitorInfo {
                         x: o.x,
                         y: o.y,
@@ -299,6 +290,22 @@ pub fn enumerate_monitors() -> Result<Vec<MonitorInfo>> {
             MonitorInfo { x, y, width, height, scale }
         })
         .collect())
+}
+
+#[cfg(windows)]
+fn monitor_scale_at(x: i32, y: i32) -> f64 {
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::Graphics::Gdi::{MonitorFromPoint, MONITOR_DEFAULTTONEAREST};
+    use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+    let hmon = unsafe { MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST) };
+    let mut dx = 96u32;
+    let mut dy = 96u32;
+    let ok = unsafe { GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy) }.is_ok();
+    if ok && dx > 0 {
+        dx as f64 / 96.0
+    } else {
+        1.0
+    }
 }
 
 /// 把 screenshots 的 Screen 与物理几何对应起来。
@@ -358,6 +365,14 @@ pub fn capture_all_monitors() -> Result<Vec<Frame>> {
 #[cfg(windows)]
 fn capture_via_dxgi() -> Option<Vec<Frame>> {
     let geometry = enumerate_monitors().ok()?;
+    let need_prepare = DUPLICATORS
+        .lock()
+        .ok()
+        .map(|g| g.len() != geometry.len())
+        .unwrap_or(true);
+    if need_prepare {
+        let _ = prepare_capture_backend();
+    }
     let mut guards = DUPLICATORS.lock().ok()?;
     if guards.len() != geometry.len() {
         return None;
@@ -393,8 +408,18 @@ fn capture_via_dxgi() -> Option<Vec<Frame>> {
 /// Windows 优先复用已预热的 DXGI 复制器（~15ms），失效或未匹配时回退 GDI。
 pub fn capture_monitor(info: &MonitorInfo) -> Result<Frame> {
     #[cfg(windows)]
-    if let Some(frame) = capture_single_via_dxgi(info) {
-        return Ok(frame);
+    {
+        let need_prepare = DUPLICATORS
+            .lock()
+            .ok()
+            .map(|g| g.is_empty())
+            .unwrap_or(true);
+        if need_prepare {
+            let _ = prepare_capture_backend();
+        }
+        if let Some(frame) = capture_single_via_dxgi(info) {
+            return Ok(frame);
+        }
     }
     let screens = Screen::all()?;
     let screen = find_screen(&screens, info)
