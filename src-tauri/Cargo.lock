@@ -4443,6 +4443,7 @@ dependencies = [
  "dirs 5.0.1",
  "flate2",
  "jpeg-encoder",
+ "moment-renderer",
  "objc2 0.6.5",
  "once_cell",
  "overlay-proto",

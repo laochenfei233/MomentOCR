@@ -48,6 +48,7 @@ rand = "0.8"
 # 下载件 sha256 完整性校验
 sha2 = "0.10"
 overlay-proto = { path = "overlay-proto" }
+moment-renderer = { path = "renderer" }
 
 # 依赖不产出调试符号：显著缩小构建体积、加快链接；代价是无法单步进入依赖代码
 [profile.dev.package."*"]
