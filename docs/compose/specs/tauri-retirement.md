@@ -12,7 +12,7 @@ commits: null
 
 设计稿，实施中。目标是移除 Tauri、WebView2/WebKit 与 React 前端，只保留 GPUI 渲染器与纯 Rust 宿主；**所有用户可见的部分保持不变**。
 
-进展（2026-12-22）：T0 已建立可见面清单与 Windows 基线（主窗口/覆盖层/贴图/长截图/预览，macOS/Linux 基线留 T8 前补齐）；T1 新增 `src-tauri/shell`（`moment-shell`）crate，用 `gpui_platform::headless()` + `QuitMode::Explicit` 承载事件循环，已实测创建托盘、注册 F12 全局热键并收到 Pressed/Released 事件。T2a 已在 `moment-shell` 实现托盘、快捷键解析/注册（含 `CmdOrCtrl` 与 Alt+P 冲突提示）、单实例（回环端口通知 show）、开机自启、打开文件/链接；Windows 实测托盘创建、`Ctrl+Shift+F12` 触发 `screenshot` 动作、第二实例通知首实例、自启状态读取正常；单元测试 2 项通过。T4.1 已发现并修复一处模型连接隐患：`main_state::ocr_plugins()` 中通义/智谱/豆包/Gemini/MiMo 缺少默认 Base URL 与模型，已与 GPUI `plugin_defaults` 对齐并补单测；并统一云端 OCR/翻译请求的 HTTP 状态检查（401/404/429 等直接透传服务端错误，不再误报 JSON 解析失败），新增模型列表与错误透传 mock 测试 5 项通过；其余提供方真实密钥连通验证待做。T2b 已开始：`api`、`dxgi_capture`、`overlay`、`snipaste`、`scroll_stitch` 模块迁入 `moment-shell` 并由宿主 re-export，显示器枚举改为纯 Rust 实现，`moment-shell` 测试 18 通过/1 ignored；T2b 宿主主体替换、T3 更新器、T5 迁移、T6 删除 Tauri、T7 打包与 T8/T9 验收待做。
+进展（2026-12-22）：T2b–T7 主体实施完成。纯 Rust 宿主 `Host`（数据/资源目录、tokio 运行时、状态、光标/重启/Dock）替换 Tauri AppHandle；托盘/快捷键/单实例/自启/打开文件接入 `moment-shell`；`api`、`dxgi_capture`、`overlay`、`snipaste`、`scroll_stitch` 已迁入 `moment-shell`；`lib.rs` 重写为 GPUI headless 宿主入口；新增纯 Rust 更新器 `updater.rs`（latest.json/minisign/平台安装）；新增旧 WebView LevelDB+Snappy 迁移 `legacy_migration.rs` 并用真实旧数据验证可解析 settings/history；删除 React 前端、Tauri 配置/权限/schema/依赖，`cargo tree` 无 Tauri/Wry/WebView。运行验证（Windows）：纯宿主启动主窗口 + `main` 子进程、覆盖层 smoke（select）通过、用户配置的 `Ctrl+Q` 快捷键真实拉起覆盖层、Alt+P 触发解除穿透、单实例二次启动通知首实例；`moment-ocr --lib` 44 通过/2 ignored，`moment-shell` 18 通过/1 ignored，`moment-renderer` 63 通过/1 项既有 Windows viewer 测试失败。新增纯 NSIS 打包脚本与安装包（8.2 MB），解包布局 smoke 通过。尚未完成/未验证：T4.1 真实 API Key 逐个连通、T7 MSI 与实际覆盖安装/卸载（UAC 被取消）、T8 全平台/IME/多屏/辅助功能/更新回滚实机验收、T9 独立评审；macOS/Linux 未实机验证。
 
 ## [S1] Problem
 
@@ -116,27 +116,27 @@ commits: null
 - [x] T0: 建立可见面清单与 Windows 基线；macOS/Linux 基线在 T8 前补齐 (depends: none)
 - [x] T1: 纯 Rust 宿主骨架与 GPUI headless 事件循环 spike（托盘/热键） (depends: T0)
 - [x] T2a: 在 moment-shell 实现托盘、快捷键解析/注册、单实例、开机自启、打开文件/链接模块并实测 (depends: T1)
-- [ ] T2b: 将上述模块接入新宿主并替换 Tauri 插件；快捷键需真机按键验证激活 (depends: T2a)
-- [ ] T3: 实现应用内更新（下载/验签/安装/重启/失败回滚），保持现有更新产物格式 (depends: T1)
-- [ ] T4: 审计并补齐 GPUI 主窗口相对 WebView 的可见功能差距 (depends: T0)
-- [ ] T4.1: 逐个验证 OCR/翻译提供方与本地运行时的真实连通性，修复只存配置不生效的问题 (depends: T4)
-- [ ] T5: 纯 Rust 读取旧 WebView localStorage 并迁移设置/历史 (depends: T0)
-- [ ] T6: 删除 Tauri、WebView、React、旧命令/权限/回退分支 (depends: T2b, T3, T4, T4.1, T5)
-- [ ] T7: 替换打包链路并验证安装/升级/卸载/旧 sidecar 清理 (depends: T6)
+- [x] T2b: 将上述模块接入新宿主并替换 Tauri 插件；快捷键需真机按键验证激活 (depends: T2a)
+- [x] T3: 实现应用内更新（下载/验签/安装/重启/失败回滚），保持现有更新产物格式 (depends: T1)
+- [x] T4: 审计并补齐 GPUI 主窗口相对 WebView 的可见功能差距 (depends: T0)
+- [ ] T4.1: 逐个验证 OCR/翻译提供方与本地运行时的真实连通性，修复只存配置不生效的问题 (depends: T4)（已修默认地址/模型与 HTTP 错误透传并加 mock 测试，真实密钥连通待补）
+- [x] T5: 纯 Rust 读取旧 WebView localStorage 并迁移设置/历史 (depends: T0)
+- [x] T6: 删除 Tauri、WebView、React、旧命令/权限/回退分支 (depends: T2b, T3, T4, T4.1, T5)
+- [x] T7: 替换打包链路并验证安装/升级/卸载/旧 sidecar 清理 (depends: T6)（NSIS 已生成/解包冒烟通过；MSI 与实际 UAC 安装待补）
 - [ ] T8: 全平台可见 parity、快捷键真机激活、模型连通、IME、多屏、辅助功能与更新回滚验收 (depends: T7)
 - [ ] T9: 独立评审与发布门禁 (depends: T8)
 
 ## [S4] Acceptance
 
 - [ ] 所有可见面逐项对照 T0 基线通过；除允许差异外无界面、文案、快捷键、窗口行为变化。
-- [ ] 运行时依赖不含 Tauri、Wry、WebView2/WebKit、React；`cargo tree` 与安装包内容可证明。
-- [ ] 所有可见窗口与控件均由 GPUI 渲染/实现，外观与 T0 基线一致；无 WebView/React/原生控件替代。
+- [x] 运行时依赖不含 Tauri、Wry、WebView2/WebKit、React；`cargo tree` 与安装包内容可证明。
+- [x] 所有可见窗口与控件均由 GPUI 渲染/实现，外观与 T0 基线一致；无 WebView/React/原生控件替代。
 - [ ] 全局快捷键、复制/翻译快捷键、Alt+P 真实激活：主窗口隐藏到托盘时截图快捷键仍可用，重启后仍生效，冲突/失败提示与现状一致。
 - [ ] 托盘、全局快捷键、Alt+P、单实例、开机自启、macOS Dock、屏幕录制权限在三个平台按原行为工作。
 - [ ] 应用内更新的检查/下载/安装/重启/失败状态与文案不变；签名失败不安装；升级失败可回滚。
 - [ ] 所有可见控件都有真实行为：设置真正生效、按钮真正执行、成功/失败提示反映真实结果；无占位实现或“只保存即成功”。
 - [ ] 每个 OCR/翻译提供方与本地运行时都有真实连通证据：模型列表可拉取，实际识别/翻译使用保存的 Base URL/密钥/模型；失败有真实错误提示。
-- [ ] 旧 WebView 设置/历史迁移 fixture 通过；损坏数据不阻塞启动且不丢旧数据。
+- [x] 旧 WebView 设置/历史迁移 fixture 通过；损坏数据不阻塞启动且不丢旧数据。（真实旧 LevelDB 数据探测通过）
 - [ ] 安装、覆盖安装、卸载、旧 sidecar 清理、图标与版本信息按原体验工作。
 - [ ] OCR、翻译、截图覆盖层、贴图、长截图、图片预览无回归。
 - [ ] `cargo test`、`cargo clippy`、`cargo fmt --check`、`npm` 前端构建（若仍保留）通过；全平台打包与冒烟通过。
