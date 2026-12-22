@@ -2,10 +2,16 @@
 name = "moment-renderer"
 version = "0.4.1"
 edition = "2021"
+autobins = false
 
 [lib]
 name = "moment_renderer"
 path = "src/main.rs"
+
+# 仅供开发/集成测试与 MOMENTOCR_RENDERER 回退使用，不再作为打包 sidecar
+[[bin]]
+name = "moment-renderer"
+path = "src/bin.rs"
 
 [dependencies]
 gpui = "=0.3.0"
