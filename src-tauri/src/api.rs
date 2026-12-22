@@ -2,6 +2,16 @@ use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use std::fs;
 
+async fn read_success_body(response: reqwest::Response, label: &str) -> Result<String, anyhow::Error> {
+    let status = response.status();
+    let text = response.text().await?;
+    if !status.is_success() {
+        let snippet: String = text.trim().chars().take(500).collect();
+        return Err(anyhow::anyhow!("{label}失败 ({status}): {snippet}"));
+    }
+    Ok(text)
+}
+
 // OpenAI Vision API：它就是 OpenAI 的兼容接口，和 call_custom_vision 只差固定的 base_url
 pub async fn call_openai_vision(
     api_key: &str,
@@ -44,7 +54,7 @@ pub async fn call_ollama(
         .send()
         .await?;
 
-    let response_text = response.text().await?;
+    let response_text = read_success_body(response, "Ollama 请求").await?;
 
     #[derive(Deserialize)]
     struct OllamaResponse {
@@ -109,7 +119,7 @@ pub async fn call_custom_translate(
         .send()
         .await?;
 
-    let response_text = response.text().await?;
+    let response_text = read_success_body(response, "翻译请求").await?;
 
     #[derive(Deserialize)]
     struct Choice {
@@ -204,7 +214,7 @@ pub async fn call_custom_vision(
         .send()
         .await?;
 
-    let response_text = response.text().await?;
+    let response_text = read_success_body(response, "OCR 请求").await?;
 
     #[derive(Deserialize)]
     struct Choice {
@@ -247,7 +257,7 @@ pub async fn call_google_translate(
         .send()
         .await?;
 
-    let response_text = response.text().await?;
+    let response_text = read_success_body(response, "Google 翻译请求").await?;
 
     // Parse the nested array response
     let parsed: serde_json::Value = serde_json::from_str(&response_text)
@@ -314,7 +324,7 @@ pub async fn call_claude_translate(
         .send()
         .await?;
 
-    let response_text = response.text().await?;
+    let response_text = read_success_body(response, "Claude 请求").await?;
 
     #[derive(Deserialize)]
     struct ContentBlock {
@@ -388,7 +398,7 @@ pub async fn call_claude_vision(
         .send()
         .await?;
 
-    let response_text = response.text().await?;
+    let response_text = read_success_body(response, "Claude 请求").await?;
 
     #[derive(Deserialize)]
     struct ContentBlock {
@@ -479,4 +489,94 @@ pub fn image_to_base64(path: &str) -> Result<String, anyhow::Error> {
     use base64::Engine;
     Ok(base64::engine::general_purpose::STANDARD.encode(&data))
 }
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
 
+    fn spawn_mock(status: &str, body: &'static str) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let status = status.to_string();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf);
+            let resp = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        });
+        format!("http://{addr}/v1")
+    }
+
+    #[tokio::test]
+    async fn custom_vision_surfaces_http_error() {
+        let base = spawn_mock("401 Unauthorized", r#"{"error":{"message":"invalid api key"}}"#);
+        let err = call_custom_vision(&base, "bad", "m", "", 16)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("401"), "{err}");
+        assert!(err.contains("invalid api key"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn custom_vision_parses_success() {
+        let base = spawn_mock("200 OK", r#"{"choices":[{"message":{"content":"hello"}}]}"#);
+        let out = call_custom_vision(&base, "k", "m", "", 16).await.unwrap();
+        assert_eq!(out, "hello");
+    }
+
+    fn spawn_mock_capture(status: &str, body: &'static str) -> (String, std::sync::mpsc::Receiver<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let status = status.to_string();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 8192];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let _ = tx.send(String::from_utf8_lossy(&buf[..n]).to_string());
+            let resp = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        });
+        (format!("http://{addr}"), rx)
+    }
+
+    #[tokio::test]
+    async fn list_models_openai_compatible_sends_auth_and_parses() {
+        let (base, rx) = spawn_mock_capture("200 OK", r#"{"data":[{"id":"gpt-4o"},{"id":"gpt-4o-mini"}]}"#);
+        let models = list_models(&format!("{base}/v1"), "sk-test", "openai").await.unwrap();
+        assert_eq!(models, vec!["gpt-4o", "gpt-4o-mini"]);
+        let req = rx.recv().unwrap();
+        assert!(req.starts_with("GET /v1/models "), "{req}");
+        assert!(req.to_ascii_lowercase().contains("authorization: bearer sk-test"), "{req}");
+    }
+
+    #[tokio::test]
+    async fn list_models_anthropic_uses_api_key_header() {
+        let (base, rx) = spawn_mock_capture("200 OK", r#"{"data":[{"id":"claude-sonnet-4-5"}]}"#);
+        let models = list_models(&format!("{base}/v1"), "ak-test", "anthropic").await.unwrap();
+        assert_eq!(models, vec!["claude-sonnet-4-5"]);
+        let req = rx.recv().unwrap();
+        assert!(req.to_ascii_lowercase().contains("x-api-key: ak-test"), "{req}");
+        assert!(req.to_ascii_lowercase().contains("anthropic-version: 2023-06-01"), "{req}");
+    }
+
+    #[tokio::test]
+    async fn list_models_ollama_uses_tags_endpoint() {
+        let (base, rx) = spawn_mock_capture("200 OK", r#"{"models":[{"name":"llava"},{"name":"qwen2.5vl"}]}"#);
+        let models = list_models(&base, "", "ollama").await.unwrap();
+        assert_eq!(models, vec!["llava", "qwen2.5vl"]);
+        let req = rx.recv().unwrap();
+        assert!(req.starts_with("GET /api/tags "), "{req}");
+    }
+}
