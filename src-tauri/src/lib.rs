@@ -1,5 +1,6 @@
 pub use moment_shell::api;
 mod host;
+mod legacy_migration;
 mod updater;
 #[cfg(windows)]
 pub use moment_shell::dxgi_capture;
@@ -879,6 +880,11 @@ pub fn run() {
     };
     overlay::set_resource_dir(host.resource_dir().to_path_buf());
     main_state::init(&host);
+    match legacy_migration::try_migrate(&host) {
+        Ok(true) => eprintln!("[host] 已从旧 WebView 数据迁移设置与历史"),
+        Ok(false) => {}
+        Err(e) => eprintln!("[host] 旧数据迁移失败: {e}"),
+    }
 
     let Some(single) = SingleInstance::acquire("com.momentocr.app").unwrap_or_else(|e| {
         eprintln!("[host] 单实例初始化失败: {e}");
