@@ -10,9 +10,8 @@ mod local_engine;
 pub use moment_shell::overlay;
 mod recognizer;
 mod scroll_capture;
-mod scroll_stitch;
 mod translate_engine;
-mod snipaste;
+pub use moment_shell::{scroll_stitch, snipaste};
 
 use tauri::{
     menu::{Menu, MenuItem, PredefinedMenuItem},
@@ -716,7 +715,7 @@ fn prepare_overlay_windows(app: &tauri::AppHandle) -> Result<(), String> {
         return Ok(());
     }
     let monitors =
-        snipaste::enumerate_monitors(app).map_err(|e: anyhow::Error| e.to_string())?;
+        snipaste::enumerate_monitors().map_err(|e: anyhow::Error| e.to_string())?;
     for (i, m) in monitors.iter().enumerate() {
         if let Err(e) = build_overlay_window(app, i, m) {
             close_stale_overlays(app);
@@ -1209,7 +1208,7 @@ fn capture_session_frames(
     app: &tauri::AppHandle,
     t0: std::time::Instant,
 ) -> Option<Vec<snipaste::Frame>> {
-    let frames = match snipaste::capture_all_monitors(app) {
+    let frames = match snipaste::capture_all_monitors() {
         Ok(frames) => frames,
         Err(_) => return None,
     };
@@ -1257,7 +1256,7 @@ fn start_overlay_session_inner(app: &tauri::AppHandle, mode: SnipasteMode) -> Re
     // 1) 先只枚举显示器几何（几毫秒）：建窗与抓屏因此可以并行，
     //    窗口不必等抓屏/编码，抓屏也不必等建窗。
     let infos: Vec<snipaste::MonitorInfo> = {
-        snipaste::enumerate_monitors(app).map_err(|e: anyhow::Error| e.to_string())?
+        snipaste::enumerate_monitors().map_err(|e: anyhow::Error| e.to_string())?
     };
 
     geom_log(&format!(
@@ -1836,7 +1835,7 @@ async fn snipaste_pin_last_screenshot(app: tauri::AppHandle) -> Result<(), Strin
                 .cursor_position()
                 .map_err(|e: tauri::Error| e.to_string())?;
             let monitors =
-                snipaste::enumerate_monitors(&app_geom).map_err(|e: anyhow::Error| e.to_string())?;
+                snipaste::enumerate_monitors().map_err(|e: anyhow::Error| e.to_string())?;
             let mon = monitors
                 .iter()
                 .find(|m| {
@@ -1905,7 +1904,7 @@ async fn snipaste_create_pin(
         },
     );
     if gpui_pin::enabled() {
-        let scale = snipaste::enumerate_monitors(&app)
+        let scale = snipaste::enumerate_monitors()
             .ok()
             .and_then(|ms| {
                 ms.into_iter()
@@ -2270,7 +2269,7 @@ pub fn run() {
                 // 抓屏后端预热（D3D11 设备创建 200–500ms，放后台线程别卡 UI）
                 let cap_handle = handle.clone();
                 let _ = tauri::async_runtime::spawn_blocking(move || {
-                    if let Err(e) = snipaste::prepare_capture_backend(&cap_handle) {
+                    if let Err(e) = snipaste::prepare_capture_backend() {
                         eprintln!("[capture] DXGI 预热失败，将回退 GDI: {e}");
                     }
                 })

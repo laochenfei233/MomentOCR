@@ -535,7 +535,7 @@ async fn start_session_inner(
     app: &tauri::AppHandle,
     rect: (i32, i32, u32, u32),
 ) -> Result<(), String> {
-    let monitors = snipaste::enumerate_monitors(app).map_err(|e| e.to_string())?;
+    let monitors = snipaste::enumerate_monitors().map_err(|e| e.to_string())?;
     let (monitor, rect) = rect_within_single_monitor(&monitors, rect)
         .ok_or_else(|| "长截图仅支持单显示器内的选区，请重新框选".to_string())?;
 

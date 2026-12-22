@@ -244,22 +244,59 @@ pub fn screen_infos() -> Vec<(i32, i32, u32, u32, f32)> {
         .unwrap_or_default()
 }
 
-/// 枚举全部显示器的物理几何（不抓屏）
-pub fn enumerate_monitors(app: &tauri::AppHandle) -> Result<Vec<MonitorInfo>> {
-    let monitors = app
-        .available_monitors()
-        .map_err(|e| anyhow::anyhow!("枚举显示器失败: {e}"))?;
-    if monitors.is_empty() {
+/// 枚举全部显示器的物理几何（不抓屏）。Windows 以 DXGI 输出几何为准，
+/// 其他平台用 screenshots/display-info；macOS 的 display_info 是逻辑点，乘 scale 转物理像素。
+pub fn enumerate_monitors() -> Result<Vec<MonitorInfo>> {
+    #[cfg(windows)]
+    {
+        let outputs = crate::dxgi_capture::enumerate_outputs();
+        if !outputs.is_empty() {
+            let scales: Vec<(i32, i32, f32)> = Screen::all()
+                .map(|screens| {
+                    screens
+                        .iter()
+                        .map(|s| (s.display_info.x, s.display_info.y, s.display_info.scale_factor))
+                        .collect()
+                })
+                .unwrap_or_default();
+            return Ok(outputs
+                .into_iter()
+                .map(|o| {
+                    let scale = scales
+                        .iter()
+                        .find(|(x, y, _)| *x == o.x && *y == o.y)
+                        .map(|(_, _, s)| *s as f64)
+                        .unwrap_or(1.0);
+                    MonitorInfo {
+                        x: o.x,
+                        y: o.y,
+                        width: o.width,
+                        height: o.height,
+                        scale,
+                    }
+                })
+                .collect());
+        }
+    }
+    let screens = Screen::all().map_err(|e| anyhow::anyhow!("枚举显示器失败: {e}"))?;
+    if screens.is_empty() {
         return Err(anyhow::anyhow!("找不到可用屏幕"));
     }
-    Ok(monitors
+    Ok(screens
         .iter()
-        .map(|m| MonitorInfo {
-            x: m.position().x,
-            y: m.position().y,
-            width: m.size().width,
-            height: m.size().height,
-            scale: m.scale_factor(),
+        .map(|s| {
+            let d = &s.display_info;
+            let scale = d.scale_factor as f64;
+            #[cfg(target_os = "macos")]
+            let (x, y, width, height) = (
+                (d.x as f64 * scale).round() as i32,
+                (d.y as f64 * scale).round() as i32,
+                (d.width as f64 * scale).round() as u32,
+                (d.height as f64 * scale).round() as u32,
+            );
+            #[cfg(not(target_os = "macos"))]
+            let (x, y, width, height) = (d.x, d.y, d.width, d.height);
+            MonitorInfo { x, y, width, height, scale }
         })
         .collect())
 }
@@ -300,13 +337,13 @@ fn fit_frame(frame: Frame, info: &MonitorInfo) -> Frame {
 /// 抓全部显示器。
 /// 串行而非并行：GDI 抓屏要从显存读回，两个线程同时 BitBlt 会互相抢显存带宽，
 /// 实测并行反而比串行慢（315ms vs ~200ms），所以这里老老实实一块一块来。
-pub fn capture_all_monitors(app: &tauri::AppHandle) -> Result<Vec<Frame>> {
+pub fn capture_all_monitors() -> Result<Vec<Frame>> {
     #[cfg(windows)]
-    if let Some(frames) = capture_via_dxgi(app) {
+    if let Some(frames) = capture_via_dxgi() {
         return Ok(frames);
     }
     // 回退：GDI 逐屏抓（4K 一帧约 200ms，只在 DXGI 不可用时走到）
-    let infos = enumerate_monitors(app)?;
+    let infos = enumerate_monitors()?;
     let screens = Screen::all()?;
     let mut frames = Vec::with_capacity(infos.len());
     for info in &infos {
@@ -319,8 +356,8 @@ pub fn capture_all_monitors(app: &tauri::AppHandle) -> Result<Vec<Frame>> {
 
 /// 用 DXGI Desktop Duplication 抓全部屏；任何一块屏不匹配/失败都整体回退到 GDI。
 #[cfg(windows)]
-fn capture_via_dxgi(app: &tauri::AppHandle) -> Option<Vec<Frame>> {
-    let geometry = enumerate_monitors(app).ok()?;
+fn capture_via_dxgi() -> Option<Vec<Frame>> {
+    let geometry = enumerate_monitors().ok()?;
     let mut guards = DUPLICATORS.lock().ok()?;
     if guards.len() != geometry.len() {
         return None;
@@ -382,8 +419,8 @@ fn capture_single_via_dxgi(info: &MonitorInfo) -> Option<Frame> {
 /// 预热抓屏后端：为每块屏建立 DXGI 复制器（初始化 ~30–250ms/屏）。
 /// 放在启动后的预热任务里做，避免把初始化成本算到按键路径上。
 #[cfg(windows)]
-pub fn prepare_capture_backend(app: &tauri::AppHandle) -> Result<()> {
-    let geometry = enumerate_monitors(app)?;
+pub fn prepare_capture_backend() -> Result<()> {
+    let geometry = enumerate_monitors()?;
     let outputs = crate::dxgi_capture::enumerate_outputs();
     let mut duplicators = Vec::with_capacity(geometry.len());
     for geo in &geometry {
@@ -402,7 +439,7 @@ pub fn prepare_capture_backend(app: &tauri::AppHandle) -> Result<()> {
 }
 
 #[cfg(not(windows))]
-pub fn prepare_capture_backend(_app: &tauri::AppHandle) -> Result<()> {
+pub fn prepare_capture_backend() -> Result<()> {
     Ok(())
 }
 

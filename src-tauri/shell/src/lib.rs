@@ -1,3 +1,5 @@
+pub mod scroll_stitch;
+pub mod snipaste;
 pub mod overlay;
 pub mod api;
 #[cfg(windows)]
