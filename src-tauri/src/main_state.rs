@@ -217,12 +217,42 @@ pub fn ocr_plugins() -> Vec<PluginMeta> {
         mk("paddle-ocr", "PaddleOCR", None, None),
         mk("rapid-ocr", "RapidOCR", None, None),
         mk("indra-ocr", "Indra OCR", None, None),
-        mk("openai-vision", "OpenAI GPT", None, Some("gpt-4o")),
-        mk("qwen-vision", "通义千问VL", None, None),
-        mk("zhipu-vision", "智谱GLM", None, None),
-        mk("doubao-vision", "豆包视觉", None, None),
-        mk("gemini-vision", "Gemini", None, None),
-        mk("mimo-vision", "MiMo 视觉", None, None),
+        mk(
+            "openai-vision",
+            "OpenAI GPT",
+            Some("https://api.openai.com/v1"),
+            Some("gpt-4o"),
+        ),
+        mk(
+            "qwen-vision",
+            "通义千问VL",
+            Some("https://trial.cn-beijing.maas.aliyuncs.com/compatible-mode/v1"),
+            Some("qwen-vl-max"),
+        ),
+        mk(
+            "zhipu-vision",
+            "智谱GLM",
+            Some("https://open.bigmodel.cn/api/paas/v4"),
+            Some("glm-4v"),
+        ),
+        mk(
+            "doubao-vision",
+            "豆包视觉",
+            Some("https://ark.cn-beijing.volces.com/api/v3"),
+            Some("doubao-vision-pro-32k"),
+        ),
+        mk(
+            "gemini-vision",
+            "Gemini",
+            Some("https://generativelanguage.googleapis.com/v1beta/openai"),
+            Some("gemini-1.5-flash"),
+        ),
+        mk(
+            "mimo-vision",
+            "MiMo 视觉",
+            Some("https://api.xiaomimimo.com/v1"),
+            None,
+        ),
         mk(
             "claude-vision",
             "Claude 视觉",
@@ -721,6 +751,24 @@ mod tests {
         assert_eq!(s.language.translate_layout, "下方");
         assert_eq!(s.shortcuts.screenshot, "CmdOrCtrl+Shift+S");
         assert_eq!(s.translate_split, 42.0);
+    }
+
+    #[test]
+    fn ocr_plugins_carry_default_base_url_and_model() {
+        let plugins = ocr_plugins();
+        let get = |id: &str| plugins.iter().find(|p| p.id == id).unwrap();
+        for (id, base, model) in [
+            ("openai-vision", "https://api.openai.com/v1", "gpt-4o"),
+            ("qwen-vision", "https://trial.cn-beijing.maas.aliyuncs.com/compatible-mode/v1", "qwen-vl-max"),
+            ("zhipu-vision", "https://open.bigmodel.cn/api/paas/v4", "glm-4v"),
+            ("doubao-vision", "https://ark.cn-beijing.volces.com/api/v3", "doubao-vision-pro-32k"),
+            ("gemini-vision", "https://generativelanguage.googleapis.com/v1beta/openai", "gemini-1.5-flash"),
+            ("mimo-vision", "https://api.xiaomimimo.com/v1", ""),
+        ] {
+            let p = get(id);
+            assert_eq!(p.default_base_url.as_deref(), Some(base), "{id} base");
+            assert_eq!(p.default_model.as_deref().unwrap_or(""), model, "{id} model");
+        }
     }
 
     #[test]
