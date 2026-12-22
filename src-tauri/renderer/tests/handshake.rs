@@ -8,6 +8,7 @@ use std::time::Duration;
 /// 运行：cargo test -p moment-renderer --test handshake -- --ignored --nocapture
 #[test]
 #[ignore = "需要桌面图形会话；用 --ignored 手动运行"]
+#[cfg(target_os = "macos")] // 仅 macOS 保温复用窗口；其他平台 Dismiss 后销毁窗口并退出
 fn prepare_ready_reuse_and_shutdown() {
     let w = 160u32;
     let h = 120u32;
@@ -16,6 +17,7 @@ fn prepare_ready_reuse_and_shutdown() {
 
     let bin = env!("CARGO_BIN_EXE_moment-renderer");
     let mut child = Command::new(bin)
+        .arg("overlay")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
