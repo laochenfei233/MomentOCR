@@ -19,3 +19,9 @@
   nsExec::Exec 'powershell -NoProfile -Command "Stop-Process -Force -ErrorAction SilentlyContinue -Id (Get-Process llama-server -ErrorAction SilentlyContinue | Where-Object Path -eq \"$INSTDIR\resources\llama-runtime\llama-server.exe\").Id"'
   Pop $0
 !macroend
+
+; 旧版本把 GPUI 渲染器作为 sidecar 安装在根目录；合并为单文件后不再打包，
+; 覆盖安装不会自动删除旧文件，这里显式清理。
+!macro NSIS_HOOK_POSTINSTALL
+  Delete "$INSTDIR\moment-overlay-renderer.exe"
+!macroend
