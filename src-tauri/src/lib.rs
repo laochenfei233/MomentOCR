@@ -1,13 +1,13 @@
-mod api;
+pub use moment_shell::api;
 #[cfg(windows)]
-mod dxgi_capture;
+pub use moment_shell::dxgi_capture;
 mod gpui_overlay;
 mod gpui_pin;
 mod gpui_scroll;
 mod gpui_main;
 mod main_state;
 mod local_engine;
-mod overlay;
+pub use moment_shell::overlay;
 mod recognizer;
 mod scroll_capture;
 mod scroll_stitch;

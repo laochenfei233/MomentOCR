@@ -4403,6 +4403,7 @@ dependencies = [
  "flate2",
  "jpeg-encoder",
  "moment-renderer",
+ "moment-shell",
  "objc2 0.6.5",
  "once_cell",
  "overlay-proto",
@@ -4454,14 +4455,22 @@ dependencies = [
 name = "moment-shell"
 version = "0.4.1"
 dependencies = [
+ "anyhow",
  "auto-launch",
+ "base64 0.22.1",
  "global-hotkey",
  "gpui",
  "gpui_platform",
  "image 0.25.10",
  "open",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
  "smol",
+ "tokio",
  "tray-icon",
+ "urlencoding",
+ "windows 0.58.0",
 ]
 
 [[package]]

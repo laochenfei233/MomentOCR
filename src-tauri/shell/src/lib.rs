@@ -1,3 +1,7 @@
+pub mod overlay;
+pub mod api;
+#[cfg(windows)]
+pub mod dxgi_capture;
 pub mod autostart;
 pub mod hotkeys;
 pub mod single_instance;
