@@ -10,7 +10,9 @@ commits: null
 
 ## Report
 
-设计稿，未实施。目标是移除 Tauri、WebView2/WebKit 与 React 前端，只保留 GPUI 渲染器与纯 Rust 宿主；**所有用户可见的部分保持不变**。本稿先定义“可见不变”的边界、替代架构、迁移与验收门槛，待确认后再进入实现。
+设计稿，实施中。目标是移除 Tauri、WebView2/WebKit 与 React 前端，只保留 GPUI 渲染器与纯 Rust 宿主；**所有用户可见的部分保持不变**。
+
+进展（2026-12-22）：T0 已建立可见面清单与 Windows 基线（主窗口/覆盖层/贴图/长截图/预览，macOS/Linux 基线留 T8 前补齐）；T1 新增 `src-tauri/shell`（`moment-shell`）crate，用 `gpui_platform::headless()` + `QuitMode::Explicit` 承载事件循环，已实测创建托盘、注册 F12 全局热键并收到 Pressed/Released 事件。单实例与开机自启模块并入 T2 实现。
 
 ## [S1] Problem
 
@@ -111,8 +113,8 @@ commits: null
 
 ## Tasks
 
-- [ ] T0: 建立所有可见面的截图/录屏基线与逐项对照表 (depends: none)
-- [ ] T1: 纯 Rust 宿主骨架与 GPUI headless 事件循环 spike（托盘/热键/单实例/自启） (depends: T0)
+- [x] T0: 建立可见面清单与 Windows 基线；macOS/Linux 基线在 T8 前补齐 (depends: none)
+- [x] T1: 纯 Rust 宿主骨架与 GPUI headless 事件循环 spike（托盘/热键） (depends: T0)
 - [ ] T2: 替换托盘、全局快捷键、单实例、开机自启、打开文件/链接、重启、Dock 与权限；快捷键需真机按键验证激活 (depends: T1)
 - [ ] T3: 实现应用内更新（下载/验签/安装/重启/失败回滚），保持现有更新产物格式 (depends: T1)
 - [ ] T4: 审计并补齐 GPUI 主窗口相对 WebView 的可见功能差距 (depends: T0)
