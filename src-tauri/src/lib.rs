@@ -2275,11 +2275,13 @@ pub fn run() {
                     }
                 })
                 .await;
-                // 覆盖层窗口预创建（必须主线程）
-                let inner = handle.clone();
-                let _ = handle.run_on_main_thread(move || {
-                    let _ = prepare_overlay_windows(&inner);
-                });
+                // 覆盖层窗口预创建（必须主线程）；GPUI 覆盖层不创建 WebView 窗口，跳过
+                if !gpui_overlay::enabled_for(SnipasteMode::Instant) {
+                    let inner = handle.clone();
+                    let _ = handle.run_on_main_thread(move || {
+                        let _ = prepare_overlay_windows(&inner);
+                    });
+                }
             });
 
             // smoke: 自动化冒烟入口，仅在环境变量设置时触发，正常使用不生效

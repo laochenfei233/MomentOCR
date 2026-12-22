@@ -15,6 +15,19 @@ use tauri::{AppHandle, Emitter};
 
 const READY_TIMEOUT: Duration = Duration::from_millis(1500);
 
+/// 宿主是 Windows GUI 子系统进程，直接拉起控制台子系统的 renderer 会弹出黑框窗口；
+/// 统一用 CREATE_NO_WINDOW 启动渲染器（stdin/stdout 管道仍可用）。
+pub(crate) fn renderer_command(binary: &std::path::Path) -> Command {
+    let mut cmd = Command::new(binary);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
+
 struct Host {
     generation: u64,
     child: Child,
@@ -93,7 +106,7 @@ fn ensure_host(app: &AppHandle) -> Result<(), String> {
     }
 
     let binary = renderer_binary()?;
-    let mut child = Command::new(&binary)
+    let mut child = renderer_command(&binary)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())

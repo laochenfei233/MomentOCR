@@ -202,6 +202,9 @@ struct UiState {
     seen_result_rev: u64,
     edit: Option<EditState>,
     dragging_split: bool,
+    // Windows 下手动拖动窗口：(按下时光标屏坐标 x/y, 窗口原点 x/y)
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    window_drag: Option<(i32, i32, i32, i32)>,
     banner_seen: Option<String>,
     banner_dismissed: bool,
     components: Option<ComponentsStatus>,
@@ -2771,6 +2774,22 @@ fn handle_down(
     }
     if pos.1 < 40.0 && !shared.borrow().menu_open {
         // 顶栏空白拖动（原生标题栏已存在，这里主要服务于内容区顶栏拖动）
+        #[cfg(target_os = "windows")]
+        {
+            // GPUI 0.3.0 的 Windows 后端没有实现 start_window_move，这里手动跟踪拖动
+            let drag = {
+                let ui = shared.borrow();
+                ui.native_window.and_then(|ptr| {
+                    crate::native_window::cursor_pos().and_then(|(cx, cy)| {
+                        crate::native_window::window_origin(ptr).map(|(wx, wy)| (cx, cy, wx, wy))
+                    })
+                })
+            };
+            if let Some(d) = drag {
+                shared.borrow_mut().window_drag = Some(d);
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
         window.start_window_move();
     } else {
         shared.borrow_mut().menu_open = false;
@@ -2779,6 +2798,21 @@ fn handle_down(
 }
 
 fn handle_move(shared: &Rc<RefCell<UiState>>, event: &MouseMoveEvent, cx: &mut App) {
+    #[cfg(target_os = "windows")]
+    {
+        let mut ui = shared.borrow_mut();
+        if let Some((cx0, cy0, wx0, wy0)) = ui.window_drag {
+            if let (Some((cur_x, cur_y)), Some(ptr)) =
+                (crate::native_window::cursor_pos(), ui.native_window)
+            {
+                let nx = wx0 + (cur_x - cx0);
+                let ny = wy0 + (cur_y - cy0);
+                drop(ui);
+                crate::native_window::move_window_to(ptr, nx, ny);
+            }
+            return;
+        }
+    }
     let (dragging, area) = {
         let ui = shared.borrow();
         (ui.dragging_split, ui.split_area)
@@ -2808,6 +2842,7 @@ fn handle_move(shared: &Rc<RefCell<UiState>>, event: &MouseMoveEvent, cx: &mut A
 fn handle_up(shared: &Rc<RefCell<UiState>>, cx: &mut App) {
     let was = {
         let mut ui = shared.borrow_mut();
+        ui.window_drag = None;
         let was = ui.dragging_split;
         ui.dragging_split = false;
         if was {
@@ -3835,6 +3870,7 @@ pub fn run() {
         seen_result_rev: 0,
         edit: None,
         dragging_split: false,
+        window_drag: None,
         banner_seen: None,
         banner_dismissed: false,
         components: None,
@@ -4121,6 +4157,7 @@ mod tests {
             seen_result_rev: 0,
             edit: None,
             dragging_split: false,
+            window_drag: None,
             banner_seen: None,
             banner_dismissed: false,
             components: None,

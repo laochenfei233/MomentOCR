@@ -809,7 +809,7 @@ async fn capture_loop(app: tauri::AppHandle, gen: u64) {
             #[cfg(windows)]
             {
                 if check_cursor_moved_away() {
-                    crate::gpui_scroll::progress(app, &state_snapshot());
+                    crate::gpui_scroll::progress(&app, &state_snapshot());
                     continue;
                 }
                 // 上一步跨度过大无重叠：先向上回滚到原位，等画面落稳再以减半步长重试向下滚动

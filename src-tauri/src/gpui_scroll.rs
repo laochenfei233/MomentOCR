@@ -5,7 +5,7 @@ use once_cell::sync::Lazy;
 use overlay_proto::{read_msg, write_msg, MainToScroll, ScrollState, ScrollToMain};
 use std::collections::HashMap;
 use std::io::{BufReader, Write};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, ChildStdin, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::Mutex;
@@ -50,7 +50,7 @@ pub fn spawn(
     let hud_h = (340.0 * scale).round().max(40.0) as u32;
     let (hx, hy) = scroll_capture::compute_hud_position(monitor, rect, hud_w, hud_h);
     let (fx, fy, fw, fh) = frame_bounds;
-    let mut child = Command::new(&binary)
+    let mut child = crate::gpui_overlay::renderer_command(&binary)
         .arg("scroll")
         .arg(fx.to_string())
         .arg(fy.to_string())

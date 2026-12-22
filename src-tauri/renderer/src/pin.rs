@@ -121,6 +121,9 @@ struct PinState {
     toast: Option<(String, u64)>,
     hidden: bool,
     resizing: Option<(f32, f32)>,
+    // Windows 下手动拖动：(按下时光标屏坐标 x/y, 窗口原点 x/y)
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    moving: Option<(i32, i32, i32, i32)>,
     engine: TextEngine,
     last_click_ms: u64,
     writer: Mutex<BufWriter<std::io::Stdout>>,
@@ -1760,6 +1763,19 @@ fn handle_pin_mouse_down(
         execute_pin_btn(shared, btn, window, cx);
     }
     if start_move && !began_resize {
+        #[cfg(target_os = "windows")]
+        {
+            // GPUI 0.3.0 的 Windows 后端没有实现 start_window_move，这里手动跟踪拖动
+            let ptr = shared.borrow().native_window;
+            if let Some(ptr) = ptr {
+                if let (Some((cur_x, cur_y)), Some((wx, wy))) =
+                    (native_window::cursor_pos(), native_window::window_origin(ptr))
+                {
+                    shared.borrow_mut().moving = Some((cur_x, cur_y, wx, wy));
+                }
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
         window.start_window_move();
     }
     notify_pin(shared, cx);
@@ -1776,6 +1792,26 @@ fn handle_pin_mouse_move(
 ) {
     let pos = (event.position.x.as_f32(), event.position.y.as_f32());
     let (win_w, win_h) = win_size(window);
+    #[cfg(target_os = "windows")]
+    {
+        let mut st = shared.borrow_mut();
+        if let Some((cx0, cy0, wx0, wy0)) = st.moving {
+            if let (Some((cur_x, cur_y)), Some(ptr)) =
+                (native_window::cursor_pos(), st.native_window)
+            {
+                let nx = wx0 + (cur_x - cx0);
+                let ny = wy0 + (cur_y - cy0);
+                if nx != st.x || ny != st.y {
+                    st.x = nx;
+                    st.y = ny;
+                    drop(st);
+                    native_window::move_window_to(ptr, nx, ny);
+                    notify_pin(shared, cx);
+                }
+            }
+            return;
+        }
+    }
     let new_size = {
         let mut st = shared.borrow_mut();
         let c = st.content_pixel(pos, (win_w, win_h));
@@ -1872,6 +1908,17 @@ fn handle_pin_mouse_up(
     let mut outbound = None;
     {
         let mut st = shared.borrow_mut();
+        #[cfg(target_os = "windows")]
+        let skip_bounds_sync = if let Some((_, _, wx0, wy0)) = st.moving.take() {
+            if st.x != wx0 || st.y != wy0 {
+                outbound = Some(PinToMain::Position { x: st.x, y: st.y });
+            }
+            true
+        } else {
+            false
+        };
+        #[cfg(not(target_os = "windows"))]
+        let skip_bounds_sync = false;
         if st.resizing.take().is_some() {}
         if let Some(drag) = st.text_rotate_drag.take() {
             if !drag.moved {
@@ -1931,13 +1978,15 @@ fn handle_pin_mouse_up(
                 st.add_annotation(draft);
             }
         }
-        let bounds = window.bounds();
-        let x = (bounds.origin.x.as_f32() * st.scale).round() as i32;
-        let y = (bounds.origin.y.as_f32() * st.scale).round() as i32;
-        if x != st.x || y != st.y {
-            st.x = x;
-            st.y = y;
-            outbound = Some(PinToMain::Position { x, y });
+        if !skip_bounds_sync {
+            let bounds = window.bounds();
+            let x = (bounds.origin.x.as_f32() * st.scale).round() as i32;
+            let y = (bounds.origin.y.as_f32() * st.scale).round() as i32;
+            if x != st.x || y != st.y {
+                st.x = x;
+                st.y = y;
+                outbound = Some(PinToMain::Position { x, y });
+            }
         }
     }
     if let Some(msg) = outbound {
@@ -2295,6 +2344,7 @@ pub fn run(args: Vec<String>) {
         toast: None,
         hidden: false,
         resizing: None,
+        moving: None,
         engine: TextEngine::new(),
         last_click_ms: 0,
         writer: Mutex::new(BufWriter::new(std::io::stdout())),
@@ -2462,6 +2512,7 @@ mod tests {
             toast: None,
             hidden: false,
             resizing: None,
+            moving: None,
             engine: TextEngine::new(),
             last_click_ms: 0,
             writer: Mutex::new(BufWriter::new(std::io::stdout())),

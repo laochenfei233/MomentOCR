@@ -2,7 +2,7 @@ use crate::snipaste;
 use overlay_proto::{read_msg, write_msg, MainToPin, PinToMain};
 use std::collections::HashMap;
 use std::io::BufReader;
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, ChildStdin, Stdio};
 use std::sync::Mutex;
 use std::time::Duration;
 use once_cell::sync::Lazy;
@@ -34,7 +34,7 @@ pub fn spawn(
     let binary = crate::gpui_overlay::renderer_binary()?;
     let temp_dir = snipaste::managed_temp_dir();
     let _ = std::fs::create_dir_all(&temp_dir);
-    let mut child = Command::new(&binary)
+    let mut child = crate::gpui_overlay::renderer_command(&binary)
         .arg("pin")
         .arg(label)
         .arg(image_path)

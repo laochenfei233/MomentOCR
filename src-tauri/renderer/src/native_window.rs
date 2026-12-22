@@ -61,6 +61,21 @@ mod win {
         fn GetWindowLongPtrW(hwnd: *mut c_void, index: i32) -> isize;
         fn SetWindowLongPtrW(hwnd: *mut c_void, index: i32, val: isize) -> isize;
         fn SetLayeredWindowAttributes(hwnd: *mut c_void, key: u32, alpha: u8, flags: u32) -> i32;
+        fn GetCursorPos(point: *mut Point) -> i32;
+        fn GetWindowRect(hwnd: *mut c_void, rect: *mut Rect) -> i32;
+    }
+
+    #[repr(C)]
+    struct Point {
+        x: i32,
+        y: i32,
+    }
+    #[repr(C)]
+    struct Rect {
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
     }
     #[link(name = "dwmapi")]
     extern "system" {
@@ -84,6 +99,7 @@ mod win {
     const WS_EX_NOACTIVATE: isize = 0x0800_0000;
     const SWP_NOSIZE: u32 = 0x0001;
     const SWP_NOMOVE: u32 = 0x0002;
+    const SWP_NOZORDER: u32 = 0x0004;
     const SWP_NOACTIVATE: u32 = 0x0010;
     const SWP_FRAMECHANGED: u32 = 0x0020;
     const LWA_ALPHA: u32 = 0x0002;
@@ -217,6 +233,43 @@ mod win {
                 width as i32,
                 height as i32,
                 SWP_NOACTIVATE,
+            );
+        }
+    }
+    pub fn cursor_pos() -> Option<(i32, i32)> {
+        let mut p = Point { x: 0, y: 0 };
+        // SAFETY: p 是有效的可写指针
+        if unsafe { GetCursorPos(&mut p) } != 0 {
+            Some((p.x, p.y))
+        } else {
+            None
+        }
+    }
+    pub fn window_origin(ptr: usize) -> Option<(i32, i32)> {
+        let mut r = Rect {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        // SAFETY: ptr 来自当前进程存活窗口，r 是有效的可写指针
+        if unsafe { GetWindowRect(hwnd(ptr), &mut r) } != 0 {
+            Some((r.left, r.top))
+        } else {
+            None
+        }
+    }
+    pub fn move_to(ptr: usize, x: i32, y: i32) {
+        // SAFETY: ptr 来自当前进程存活窗口
+        unsafe {
+            SetWindowPos(
+                hwnd(ptr),
+                std::ptr::null_mut(),
+                x,
+                y,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
             );
         }
     }
@@ -600,6 +653,21 @@ pub fn set_frame(ptr: NativeWindow, x: i32, y: i32, width: u32, height: u32) {
     x11::set_frame(ptr, x, y, width, height);
     #[cfg(target_os = "macos")]
     let _ = (ptr, x, y, width, height);
+}
+
+#[cfg(target_os = "windows")]
+pub fn cursor_pos() -> Option<(i32, i32)> {
+    win::cursor_pos()
+}
+
+#[cfg(target_os = "windows")]
+pub fn window_origin(ptr: NativeWindow) -> Option<(i32, i32)> {
+    win::window_origin(ptr)
+}
+
+#[cfg(target_os = "windows")]
+pub fn move_window_to(ptr: NativeWindow, x: i32, y: i32) {
+    win::move_to(ptr, x, y);
 }
 
 pub fn configure_overlay_frame(ptr: NativeWindow) {

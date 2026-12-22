@@ -1,7 +1,8 @@
 use gpui::{
     canvas, div, point, prelude::*, px, rgb, rgba, size, App, Bounds, Context, Corners,
-    DispatchPhase, Entity, FocusHandle, KeyDownEvent, MouseButton, MouseDownEvent, Render,
-    RenderImage, Window, WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions,
+    DispatchPhase, Entity, FocusHandle, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, Render, RenderImage, Window, WindowBackgroundAppearance, WindowBounds, WindowKind,
+    WindowOptions,
 };
 use gpui_platform::application;
 use crate::native_window;
@@ -42,6 +43,9 @@ struct ScrollUi {
     frame_view: Option<Entity<FrameView>>,
     frame_ptr: Option<native_window::NativeWindow>,
     hud_ptr: Option<native_window::NativeWindow>,
+    // Windows 下手动拖动 HUD：(按下时光标屏坐标 x/y, 窗口原点 x/y)
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    hud_drag: Option<(i32, i32, i32, i32)>,
     last_bounds: Option<(i32, i32, u32, u32)>,
     scale: f32,
 }
@@ -199,6 +203,23 @@ impl HudView {
             }
             let _ = cx;
         } else {
+            #[cfg(target_os = "windows")]
+            {
+                // GPUI 0.3.0 的 Windows 后端没有实现 start_window_move，这里手动跟踪拖动
+                let _ = &window;
+                let drag = {
+                    let st = shared.borrow();
+                    st.hud_ptr.and_then(|ptr| {
+                        native_window::cursor_pos().and_then(|(cx, cy)| {
+                            native_window::window_origin(ptr).map(|(wx, wy)| (cx, cy, wx, wy))
+                        })
+                    })
+                };
+                if let Some(d) = drag {
+                    shared.borrow_mut().hud_drag = Some(d);
+                }
+            }
+            #[cfg(not(target_os = "windows"))]
             window.start_window_move();
         }
     }
@@ -383,6 +404,40 @@ fn register_hud_listeners(window: &mut Window, shared: &Rc<RefCell<ScrollUi>>, f
         window.focus(&focus_down, cx);
         HudView::handle_down(&shared_down, event, window, cx);
     });
+    let shared_move = shared.clone();
+    window.on_mouse_event(move |_event: &MouseMoveEvent, phase, _window, _cx| {
+        if phase != DispatchPhase::Capture {
+            return;
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let mut st = shared_move.borrow_mut();
+            if let Some((cx0, cy0, wx0, wy0)) = st.hud_drag {
+                if let (Some((cur_x, cur_y)), Some(ptr)) =
+                    (native_window::cursor_pos(), st.hud_ptr)
+                {
+                    let nx = wx0 + (cur_x - cx0);
+                    let ny = wy0 + (cur_y - cy0);
+                    drop(st);
+                    native_window::move_window_to(ptr, nx, ny);
+                }
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        let _ = shared_move;
+    });
+    let shared_up = shared.clone();
+    window.on_mouse_event(move |event: &MouseUpEvent, phase, _window, _cx| {
+        if phase != DispatchPhase::Capture || event.button != MouseButton::Left {
+            return;
+        }
+        #[cfg(target_os = "windows")]
+        {
+            shared_up.borrow_mut().hud_drag = None;
+        }
+        #[cfg(not(target_os = "windows"))]
+        let _ = shared_up;
+    });
     let shared_key = shared.clone();
     window.on_key_event(move |event: &KeyDownEvent, phase, _window, cx| {
         if phase == DispatchPhase::Bubble {
@@ -471,6 +526,7 @@ pub fn run(args: Vec<String>) {
         frame_view: None,
         frame_ptr: None,
         hud_ptr: None,
+        hud_drag: None,
         last_bounds: None,
         scale,
     }));

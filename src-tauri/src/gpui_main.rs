@@ -5,7 +5,7 @@ use overlay_proto::{
 };
 use std::collections::HashMap;
 use std::io::{BufReader, Write};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, ChildStdin, Stdio};
 use std::sync::mpsc::{self, Sender};
 use std::sync::Mutex;
 use std::time::Duration;
@@ -61,7 +61,7 @@ pub fn import_legacy_and_launch(app: &AppHandle, payload: &str) -> Result<(), St
 
 pub fn start(app: &AppHandle) -> Result<(), String> {
     let binary = crate::gpui_overlay::renderer_binary()?;
-    let mut child = Command::new(&binary)
+    let mut child = crate::gpui_overlay::renderer_command(&binary)
         .arg("main")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
