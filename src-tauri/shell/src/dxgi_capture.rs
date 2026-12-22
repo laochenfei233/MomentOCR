@@ -138,26 +138,43 @@ impl Duplicator {
     ///
     /// 桌面静止时 AcquireNextFrame 会超时；此时若之前抓过帧，staging texture 里
     /// 仍是上一帧内容，可直接返回（内容与「当前桌面」一致，因为期间没有变化）。
-    /// 从未抓到过帧则返回 Err，调用方应回退到 GDI。
+    /// 其他错误（ACCESS_LOST 等）不能复用缓存，必须报错让调用方回退 GDI/重建复制器，
+    /// 否则复制器失效后会永远返回旧帧。
     pub fn capture_bgra(&mut self) -> Result<Vec<u8>> {
         unsafe {
             let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
             let mut resource: Option<IDXGIResource> = None;
-            let acquired = self
+            match self
                 .duplication
-                .AcquireNextFrame(30, &mut info, &mut resource);
-            let fresh = acquired.is_ok() && resource.is_some();
-
-            // 桌面无变化且抓过帧：staging 里就是当前内容，直接复用
-            if !fresh && self.has_frame {
-                return self.read_staging();
+                .AcquireNextFrame(30, &mut info, &mut resource)
+            {
+                Ok(()) => {}
+                Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => {
+                    // 桌面无变化且抓过帧：staging 里就是当前内容，直接复用
+                    if self.has_frame {
+                        return self.read_staging();
+                    }
+                    return Err(anyhow!("抓屏超时（桌面无变化）"));
+                }
+                Err(e) => {
+                    self.has_frame = false;
+                    return Err(anyhow!("DXGI 抓屏失败: {e}"));
+                }
             }
-            let resource = resource.ok_or_else(|| anyhow!("抓屏超时（桌面无变化）"))?;
-            let texture: ID3D11Texture2D = resource.cast()?;
-            self.context.CopyResource(&self.staging, &texture);
+
+            let copied = (|| -> Result<()> {
+                let resource = resource.ok_or_else(|| anyhow!("DXGI 未返回桌面纹理"))?;
+                let texture: ID3D11Texture2D = resource.cast()?;
+                self.context.CopyResource(&self.staging, &texture);
+                Ok(())
+            })();
+            // 无论复制是否成功都必须释放帧，否则后续 AcquireNextFrame 会一直失败
             let _ = self.duplication.ReleaseFrame();
+            copied?;
+
+            let data = self.read_staging()?;
             self.has_frame = true;
-            self.read_staging()
+            Ok(data)
         }
     }
 

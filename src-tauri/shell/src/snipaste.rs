@@ -364,12 +364,25 @@ fn capture_via_dxgi() -> Option<Vec<Frame>> {
     }
     let mut frames = Vec::with_capacity(geometry.len());
     for (i, geo) in geometry.iter().enumerate() {
-        let dup = guards.get_mut(i)?.as_mut()?;
+        let Some(slot) = guards.get_mut(i) else {
+            return None;
+        };
+        let Some(dup) = slot.as_mut() else {
+            return None;
+        };
         // 显示器位置/尺寸变了（热插拔、改分辨率）→ 复制器过期，整体回退
         if dup.origin != (geo.x, geo.y) || dup.size() != (geo.width, geo.height) {
+            *slot = None;
             return None;
         }
-        let data = dup.capture_bgra().ok()?;
+        let data = match dup.capture_bgra() {
+            Ok(data) => data,
+            Err(_) => {
+                // 复制器可能因 UAC/锁屏/切分辨率失效，清空槽位回退 GDI
+                *slot = None;
+                return None;
+            }
+        };
         let (w, h) = dup.size();
         frames.push(Frame::from_bgra(w, h, data)?);
     }
