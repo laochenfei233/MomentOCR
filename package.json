@@ -6,10 +6,7 @@
     "dev": "vite",
     "build": "tsc && vite build",
     "preview": "vite preview",
-    "tauri": "tauri",
-    "prepare:renderer": "node scripts/prepare-renderer.mjs --release",
-    "build:tauri": "npm run prepare:renderer && npm run build",
-    "dev:tauri": "node scripts/prepare-renderer.mjs && npm run dev"
+    "tauri": "tauri"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.12.4",
