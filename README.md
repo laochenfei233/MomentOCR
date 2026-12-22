@@ -57,31 +57,24 @@
 
 ### 前置依赖
 
-- [Node.js](https://nodejs.org/) 18+
-- [Rust](https://www.rust-lang.org/tools/install)（Tauri 编译需要）
-- [Tauri 环境要求](https://v2.tauri.app/start/prerequisites/)
+- [Rust](https://www.rust-lang.org/tools/install) 1.100.1（`rust-toolchain.toml` 已固定）
+- Windows 打包需要 NSIS（`makensis`）
 
 ### 开发模式
 
 ```bash
-# 克隆仓库
-git clone https://github.com/your-username/MomentOCR.git
-cd MomentOCR
-
-# 安装依赖
-npm install
-
-# 启动开发模式
-npm run tauri dev
+cargo run --release --manifest-path src-tauri/Cargo.toml -p moment-ocr
 ```
 
 ### 构建发布
 
 ```bash
-npm run tauri build
+cargo build --release --manifest-path src-tauri/Cargo.toml -p moment-ocr
+# Windows 安装包
+powershell -ExecutionPolicy Bypass -File scripts/package-windows.ps1
 ```
 
-构建产物位于 `src-tauri/target/release/bundle/`。
+二进制位于 `src-tauri/target/release/moment-ocr.exe`，安装包输出到 `dist-installers/`。
 
 ## 配置说明
 
@@ -101,8 +94,8 @@ npm run tauri build
 
 | 层级 | 技术 |
 | --- | --- |
-| 框架 | [Tauri 2.0](https://tauri.app/) |
-| 前端 | React 18 + TypeScript + Vite |
+| 框架 | GPUI + Rust |
+| 渲染 | GPUI 原生窗口（独立渲染进程） |
 | 样式 | TailwindCSS 4 |
 | 状态管理 | Zustand |
 | 后端 | Rust（reqwest、tokio、screenshots） |

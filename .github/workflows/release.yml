@@ -1,9 +1,7 @@
 name: Release
 
 on:
-  # 手动触发（Actions 页面点 Run workflow）
   workflow_dispatch:
-  # 推送 v* 标签时自动触发，例如 v0.2.0
   push:
     tags:
       - 'v*'
@@ -16,14 +14,12 @@ jobs:
     name: ${{ matrix.label }}
     runs-on: ${{ matrix.platform }}
     env:
-      # Windows runner 的 Python 默认用旧代码页，打印非 ASCII 会 UnicodeEncodeError，这里统一成 UTF-8
       PYTHONUTF8: '1'
       PYTHONIOENCODING: utf-8
     strategy:
       fail-fast: false
       matrix:
         include:
-          # 单一安装包：llama.cpp 与 Python 运行时都打进安装包
           - platform: windows-latest
             target: x86_64-pc-windows-msvc
             label: windows-x64
@@ -40,14 +36,10 @@ jobs:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      # 单一安装包：下载 llama.cpp 官方预编译 CPU 包与 Python 运行时归档，
-      # 都按固定 sha256 校验后放进资源目录，再生成只追加 resources 的 override。
-      # runner 直连 GitHub / python.org 不限速，构建路径对四个平台一致。
       - name: Prepare bundled runtimes
         shell: bash
         run: |
           set -euo pipefail
-          # macOS 默认没有 GNU coreutils 的 sha256sum，退回系统自带的 shasum
           verify_sha256() {
             if command -v sha256sum >/dev/null 2>&1; then
               echo "$1  $2" | sha256sum -c -
@@ -65,22 +57,15 @@ jobs:
           mkdir -p src-tauri/resources/llama-runtime
           curl -fL --retry 3 -o llama-runtime-archive \
             "https://github.com/ggml-org/llama.cpp/releases/download/b11932/$ASSET"
-          # 下载即校验：摘要不符 fail-closed，绝不把被替换的二进制打进安装包
-          # （摘要与 src-tauri/src/translate_engine.rs 的 llama_asset_sha256 一致）
           verify_sha256 "$EXPECTED_SHA256" llama-runtime-archive
           case "$ASSET" in
-            # runner 的 bash tar 是 GNU tar，读不了 zip；zip 一律走 python zipfile
             *.zip)   python -c "import zipfile; zipfile.ZipFile('llama-runtime-archive').extractall('src-tauri/resources/llama-runtime')" ;;
             *.tar.gz) tar -xzf llama-runtime-archive -C src-tauri/resources/llama-runtime ;;
           esac
           rm llama-runtime-archive
           test -n "$(find src-tauri/resources/llama-runtime -name 'llama-server*')" \
             || { echo "::error title=llama.cpp extract::没解出 llama-server"; exit 1; }
-          du -sh src-tauri/resources/llama-runtime
 
-          # Python 运行时：预置归档，本地识别组件首次安装只解压、不再下载。
-          # 名字固定为 python-runtime.zip / .tar.gz，Rust 侧按这个名字探测。
-          # sha256 与 src-tauri/src/local_engine.rs 的 EMBED_SHA256 / STANDALONE_SHA256 一致。
           mkdir -p src-tauri/resources/python-runtime
           case "${{ matrix.target }}" in
             x86_64-pc-windows-msvc)
@@ -107,48 +92,17 @@ jobs:
           esac
           curl -fL --retry 3 -o "src-tauri/resources/python-runtime/$PY_OUT" "$PY_URL"
           verify_sha256 "$PY_SHA256" "src-tauri/resources/python-runtime/$PY_OUT"
-          ls -lh src-tauri/resources/python-runtime
-
-          # 单安装包：只追加两个 resources，不动 productName / 应用名 / 安装目录
-          node -e '
-            const fs = require("fs");
-            const conf = JSON.parse(fs.readFileSync("src-tauri/tauri.conf.json", "utf8"));
-            conf.bundle.resources.push("resources/llama-runtime/", "resources/python-runtime/");
-            fs.writeFileSync("src-tauri/tauri.bundled.conf.json", JSON.stringify(conf, null, 2));
-          '
 
       - name: Install Linux dependencies
         if: matrix.platform == 'ubuntu-22.04'
         run: |
           sudo apt-get update
-          # Tauri/AppImage 构建所需的系统库（PyQt 覆盖层的 Qt xcb 依赖已随 helper 退役）
           sudo apt-get install -y \
-            libwebkit2gtk-4.1-dev \
-            libappindicator3-dev \
-            librsvg2-dev \
-            patchelf \
-            libgtk-3-dev \
-            libdbus-1-dev \
-            libxcb1-dev \
-            libxcb-randr0-dev \
-            libxcb-shm0-dev \
-            libxcb-xfixes0-dev \
-            libwayland-dev \
-            libxkbcommon-dev \
-            libxkbcommon-x11-dev \
-            libxdo-dev \
-            libx11-dev \
-            libssl-dev \
-            rpm
+            libgtk-3-dev libappindicator3-dev libayatana-appindicator3-dev \
+            libx11-dev libxcb1-dev libxcb-randr0-dev libxcb-shm0-dev libxcb-xfixes0-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
+            libdbus-1-dev libssl-dev libxdo-dev pkg-config
 
-      - name: Setup Node
-        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
-        with:
-          node-version: 20
-          cache: npm
-
-      # GPUI 0.3.0 需要 Rust 1.100 的标准库 API；screenshots 0.8.10 的
-      # never-type fallback 问题已在 src-tauri/vendor/screenshots 打补丁
       - name: Setup Rust
         run: |
           rustup toolchain install 1.100.1 --profile minimal --target ${{ matrix.target }}
@@ -160,90 +114,61 @@ jobs:
           workspaces: src-tauri -> target
           key: ${{ matrix.label }}
 
-      # arm64 runner 上出 Intel 包：让工具链按 x86_64 跑（Rust target 已固定）
       - name: Install Rosetta (Intel mac target)
         if: matrix.target == 'x86_64-apple-darwin'
         run: sudo softwareupdate --install-rosetta --agree-to-license || true
 
-      - name: Install frontend dependencies
-        run: npm ci
+      - name: Build pure Rust host
+        run: cargo build --release --manifest-path src-tauri/Cargo.toml -p moment-ocr --target ${{ matrix.target }}
 
-      - name: Build and publish
-        uses: tauri-apps/tauri-action@84b9d35b5fc46c1e45415bdb6144030364f7ebc5 # v0
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          # runner 上可能没有 libfuse2，让 linuxdeploy 自解压运行而不是挂载
-          APPIMAGE_EXTRACT_AND_RUN: 1
-          # 应用内更新：给安装包生成 .sig（私钥在仓库 secrets 里）
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-        with:
-          # 只有推 tag 才生成（草稿）release；手动触发仅构建并上传运行页产物，
-          # 避免测试运行反复产生草稿，装包直接从 Actions 运行页下载即可。
-          # 不上传 release：4 个 job 并行各自 gh release create 会建出多个同名草稿
-          # （v0.3.3 实测建了 6 个），统一由下面的 publish job 汇总上传
-          tagName: ''
-          releaseName: 须臾OCR v__VERSION__
-          releaseBody: |
-            ## 须臾OCR v__VERSION__
+      - name: Package Windows installer
+        if: matrix.platform == 'windows-latest'
+        shell: pwsh
+        run: |
+          $version = if ($env:GITHUB_REF_NAME -match '^v') { $env:GITHUB_REF_NAME.Substring(1) } else { '0.4.1' }
+          ./scripts/package-windows.ps1 -Version $version -TargetDir "src-tauri/target/${{ matrix.target }}"
 
-            下载对应平台的安装包（已内置 llama.cpp 与 Python 运行时）：
-
-            | 平台 | 文件 |
-            | --- | --- |
-            | Windows | `MomentOCR_*_x64-setup.exe`（NSIS，默认安装到 Program Files）/ `MomentOCR_*_x64_zh-CN.msi` |
-            | macOS | `.dmg`（Apple Silicon 与 Intel 各一个） |
-            | Linux | `.AppImage` / `.deb` / `.rpm` |
-
-            > macOS 安装包未做代码签名，首次打开需在「系统设置 → 隐私与安全性」中点击「仍要打开」。
-          releaseDraft: true
-          prerelease: false
-          # 单一安装包：用生成的 override 追加 llama-runtime / python-runtime 资源
-          args: --target ${{ matrix.target }} --verbose --config src-tauri/tauri.bundled.conf.json
-
-      # 把安装包汇总到运行页摘要并作为运行产物上传：不用再翻 Releases 里的草稿
-      - name: Collect installers
+      - name: Package Unix archive
+        if: matrix.platform != 'windows-latest'
         shell: bash
         run: |
           set -euo pipefail
-          BUNDLE="src-tauri/target/${{ matrix.target }}/release/bundle"
-          rm -rf dist-installers && mkdir -p dist-installers
-          if [ -d "$BUNDLE" ]; then
-            find "$BUNDLE" -maxdepth 2 -type f \
-              \( -name '*.exe' -o -name '*.msi' -o -name '*.dmg' \
-                 -o -name '*.AppImage' -o -name '*.deb' -o -name '*.rpm' \
-                 -o -name '*.sig' -o -name '*.app.tar.gz' -o -name '*.app.tar.gz.sig' \) \
-              -exec cp {} dist-installers/ \;
-          fi
-          # 两个 macOS 目标都产出同名 MomentOCR.app.tar.gz：按 Rust target 重命名，
-          # 否则 merge-multiple 时互相覆盖，latest.json 也无法区分架构
           VERSION="${GITHUB_REF_NAME#v}"
-          for suffix in app.tar.gz app.tar.gz.sig; do
-            f="dist-installers/MomentOCR.${suffix}"
-            if [ -f "$f" ]; then
-              mv "$f" "dist-installers/MomentOCR-${VERSION}-${{ matrix.target }}.${suffix}"
-            fi
-          done
-          count=$(find dist-installers -type f | wc -l)
-          echo "收集到 $count 个安装包"
-          ls -lh dist-installers
-          {
-            echo "### ${{ matrix.label }}"
-            echo ""
-            if [ "$count" -eq 0 ]; then
-              echo "没有找到安装包，检查 bundle 输出目录。"
-            else
-              echo "| 文件 | 体积 |"
-              echo "| --- | --- |"
-              for f in dist-installers/*; do
-                [ -e "$f" ] || continue
-                printf '| `%s` | %s |\n' "$(basename "$f")" "$(du -h "$f" | cut -f1)"
-              done
-            fi
-            echo ""
-          } >> "$GITHUB_STEP_SUMMARY"
+          [ -n "$VERSION" ] || VERSION="0.4.1"
+          mkdir -p dist-installers
+          rm -rf staging
+          if [ "$RUNNER_OS" = "macOS" ]; then
+            APP="staging/MomentOCR.app"
+            mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+            cp "src-tauri/target/${{ matrix.target }}/release/moment-ocr" "$APP/Contents/MacOS/MomentOCR"
+            cp src-tauri/icons/icon.icns "$APP/Contents/Resources/icon.icns"
+            cp -r src-tauri/scripts "$APP/Contents/Resources/scripts"
+            if [ -d src-tauri/resources ]; then cp -r src-tauri/resources "$APP/Contents/Resources/resources"; fi
+            cat > "$APP/Contents/Info.plist" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0"><dict>
+            <key>CFBundleName</key><string>须臾OCR</string>
+            <key>CFBundleDisplayName</key><string>须臾OCR</string>
+            <key>CFBundleIdentifier</key><string>com.momentocr.app</string>
+            <key>CFBundleExecutable</key><string>MomentOCR</string>
+            <key>CFBundleIconFile</key><string>icon.icns</string>
+            <key>CFBundleShortVersionString</key><string>${VERSION}</string>
+            <key>CFBundleVersion</key><string>${VERSION}</string>
+            <key>NSHighResolutionCapable</key><true/>
+            <key>LSMinimumSystemVersion</key><string>10.15</string>
+          </dict></plist>
+          EOF
+            tar -czf "dist-installers/MomentOCR-${VERSION}-${{ matrix.target }}.app.tar.gz" -C staging MomentOCR.app
+          else
+            mkdir -p staging/MomentOCR
+            cp "src-tauri/target/${{ matrix.target }}/release/moment-ocr" staging/MomentOCR/
+            cp -r src-tauri/scripts staging/MomentOCR/scripts
+            if [ -d src-tauri/resources ]; then cp -r src-tauri/resources staging/MomentOCR/resources; fi
+            tar -czf "dist-installers/MomentOCR-${VERSION}-${{ matrix.target }}.tar.gz" -C staging MomentOCR
+          fi
 
-      - name: Upload installers as run artifacts
+      - name: Upload artifacts
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: MomentOCR-${{ matrix.label }}
@@ -251,17 +176,12 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-  # 收敛点：所有平台的安装包由这一个 job 汇总上传，避免并行 job 各自创建同名草稿。
-  # 只在推 tag 时运行；任一平台构建失败则不发版（needs 默认全成功）。
   publish:
     name: publish draft release
     needs: build
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-22.04
     steps:
-      - name: Checkout
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-
       - name: Download all installers
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
@@ -277,8 +197,6 @@ jobs:
           TAG="$GITHUB_REF_NAME"
           VERSION="${TAG#v}"
           ls -la dist-installers
-          # GitHub 允许同 tag 存在多个 draft release，`gh release create` 在已有草稿时
-          # 也不会失败——直接 create 会建出重复草稿（v0.3.3 实测过）。先查再建。
           EXISTING=$(gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=100" \
             --jq "map(select(.tag_name==\"${TAG}\"))|length" 2>/dev/null || echo 0)
           if [ "${EXISTING:-0}" = "0" ]; then
@@ -287,60 +205,3 @@ jobs:
             echo "release for ${TAG} already exists, reusing"
           fi
           gh release upload "$TAG" dist-installers/* --clobber
-
-      - name: Generate latest.json for in-app updates
-        shell: bash
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          set -euo pipefail
-          TAG="$GITHUB_REF_NAME"
-          VERSION="${TAG#v}"
-          BASE="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}"
-          sig() { cat "dist-installers/$1.sig" | tr -d '\n'; }
-          cat > latest.json <<EOF
-          {
-            "version": "${VERSION}",
-            "notes": "见发布说明：${BASE}",
-            "pub_date": "$(date -u +%Y-%m-%dT%H:%M:%SZ)",
-            "platforms": {
-              "windows-x86_64": {
-                "signature": "$(sig "MomentOCR_${VERSION}_x64-setup.exe")",
-                "url": "${BASE}/MomentOCR_${VERSION}_x64-setup.exe"
-              },
-              "darwin-x86_64": {
-                "signature": "$(sig "MomentOCR-${VERSION}-x86_64-apple-darwin.app.tar.gz")",
-                "url": "${BASE}/MomentOCR-${VERSION}-x86_64-apple-darwin.app.tar.gz"
-              },
-              "darwin-aarch64": {
-                "signature": "$(sig "MomentOCR-${VERSION}-aarch64-apple-darwin.app.tar.gz")",
-                "url": "${BASE}/MomentOCR-${VERSION}-aarch64-apple-darwin.app.tar.gz"
-              },
-              "linux-x86_64": {
-                "signature": "$(sig "MomentOCR_${VERSION}_amd64.AppImage")",
-                "url": "${BASE}/MomentOCR_${VERSION}_amd64.AppImage"
-              }
-            }
-          }
-          EOF
-          python3 -c "import json; json.load(open('latest.json'))"
-          gh release upload "$TAG" latest.json --clobber
-          echo "latest.json uploaded"
-
-      - name: Rewrite release notes from changelog
-        shell: bash
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          set -euo pipefail
-          VERSION="${GITHUB_REF_NAME#v}"
-          {
-            python3 .changelog/changelogger.py notes "$VERSION"
-            cat .github/release-notes-footer.md
-          } > release-body.md
-          IS_DRAFT=$(gh release view "v$VERSION" --json isDraft --jq .isDraft)
-          if [ "$IS_DRAFT" = "true" ]; then
-            gh release edit "v$VERSION" --draft --notes-file release-body.md
-          else
-            gh release edit "v$VERSION" --notes-file release-body.md
-          fi

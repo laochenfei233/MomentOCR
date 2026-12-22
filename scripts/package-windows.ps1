@@ -1,12 +1,19 @@
 param(
   [string]$Version = "0.4.1",
-  [string]$OutFile = ""
+  [string]$OutFile = "",
+  [string]$TargetDir = ""
 )
 
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
 $appDir = Join-Path $root "src-tauri"
-$targetDir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $appDir "target" }
+if ($TargetDir) {
+  $targetDir = $TargetDir
+} elseif ($env:CARGO_TARGET_DIR) {
+  $targetDir = $env:CARGO_TARGET_DIR
+} else {
+  $targetDir = Join-Path $appDir "target"
+}
 $targetExe = Join-Path $targetDir "release\moment-ocr.exe"
 
 if (-not (Test-Path $targetExe)) {

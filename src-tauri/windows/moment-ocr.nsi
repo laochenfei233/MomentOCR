@@ -46,6 +46,7 @@ Section "须臾OCR"
   Pop $0
 
   Delete "$INSTDIR\moment-overlay-renderer.exe"
+  Delete "$INSTDIR\moment_ocr_lib.dll"
 
   SetOutPath "$INSTDIR"
   File "${EXEDIR}\moment-ocr.exe"
@@ -89,6 +90,7 @@ Section "Uninstall"
   RMDir /r "$INSTDIR\resources"
   Delete "$INSTDIR\moment-ocr.exe"
   Delete "$INSTDIR\moment-overlay-renderer.exe"
+  Delete "$INSTDIR\moment_ocr_lib.dll"
   Delete "$INSTDIR\uninstall.exe"
   RMDir "$INSTDIR"
 

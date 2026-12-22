@@ -78,10 +78,19 @@ pub struct Host {
 impl Host {
     pub fn new() -> Result<Self, String> {
         let exe = std::env::current_exe().map_err(|e| format!("无法定位主程序路径: {e}"))?;
-        let resource_dir = exe
+        let mut resource_dir = exe
             .parent()
             .map(Path::to_path_buf)
             .ok_or_else(|| "无法定位主程序目录".to_string())?;
+        #[cfg(target_os = "macos")]
+        if exe.parent().and_then(|p| p.file_name()).map(|n| n == "MacOS").unwrap_or(false) {
+            if let Some(contents) = exe.parent().and_then(|p| p.parent()) {
+                let res = contents.join("Resources");
+                if res.is_dir() {
+                    resource_dir = res;
+                }
+            }
+        }
         let data_dir = dirs::data_dir()
             .ok_or_else(|| "无法定位应用数据目录".to_string())?
             .join("com.momentocr.app");
