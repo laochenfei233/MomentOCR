@@ -12,7 +12,7 @@ commits: null
 
 设计稿，实施中。目标是移除 Tauri、WebView2/WebKit 与 React 前端，只保留 GPUI 渲染器与纯 Rust 宿主；**所有用户可见的部分保持不变**。
 
-进展（2026-12-22）：T0 已建立可见面清单与 Windows 基线（主窗口/覆盖层/贴图/长截图/预览，macOS/Linux 基线留 T8 前补齐）；T1 新增 `src-tauri/shell`（`moment-shell`）crate，用 `gpui_platform::headless()` + `QuitMode::Explicit` 承载事件循环，已实测创建托盘、注册 F12 全局热键并收到 Pressed/Released 事件。T2a 已在 `moment-shell` 实现托盘、快捷键解析/注册（含 `CmdOrCtrl` 与 Alt+P 冲突提示）、单实例（回环端口通知 show）、开机自启、打开文件/链接；Windows 实测托盘创建、`Ctrl+Shift+F12` 触发 `screenshot` 动作、第二实例通知首实例、自启状态读取正常；单元测试 2 项通过。T4.1 已发现并修复一处模型连接隐患：`main_state::ocr_plugins()` 中通义/智谱/豆包/Gemini/MiMo 缺少默认 Base URL 与模型，已与 GPUI `plugin_defaults` 对齐并补单测；并统一云端 OCR/翻译请求的 HTTP 状态检查（401/404/429 等直接透传服务端错误，不再误报 JSON 解析失败），新增模型列表与错误透传 mock 测试 5 项通过；其余提供方真实密钥连通验证待做。T2b 宿主集成、T3 更新器、T5 迁移、T6 删除 Tauri、T7 打包与 T8/T9 验收待做。
+进展（2026-12-22）：T0 已建立可见面清单与 Windows 基线（主窗口/覆盖层/贴图/长截图/预览，macOS/Linux 基线留 T8 前补齐）；T1 新增 `src-tauri/shell`（`moment-shell`）crate，用 `gpui_platform::headless()` + `QuitMode::Explicit` 承载事件循环，已实测创建托盘、注册 F12 全局热键并收到 Pressed/Released 事件。T2a 已在 `moment-shell` 实现托盘、快捷键解析/注册（含 `CmdOrCtrl` 与 Alt+P 冲突提示）、单实例（回环端口通知 show）、开机自启、打开文件/链接；Windows 实测托盘创建、`Ctrl+Shift+F12` 触发 `screenshot` 动作、第二实例通知首实例、自启状态读取正常；单元测试 2 项通过。T4.1 已发现并修复一处模型连接隐患：`main_state::ocr_plugins()` 中通义/智谱/豆包/Gemini/MiMo 缺少默认 Base URL 与模型，已与 GPUI `plugin_defaults` 对齐并补单测；并统一云端 OCR/翻译请求的 HTTP 状态检查（401/404/429 等直接透传服务端错误，不再误报 JSON 解析失败），新增模型列表与错误透传 mock 测试 5 项通过；其余提供方真实密钥连通验证待做。T2b 已开始：`api`、`dxgi_capture`、`overlay` 三个纯逻辑模块迁入 `moment-shell` 并由宿主 re-export，`moment-shell` 测试 7 通过/1 ignored；T2b 宿主主体替换、T3 更新器、T5 迁移、T6 删除 Tauri、T7 打包与 T8/T9 验收待做。
 
 ## [S1] Problem
 
