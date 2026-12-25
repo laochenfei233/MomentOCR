@@ -465,17 +465,30 @@ async fn start_session_inner(
     AUX_WINDOWS_LIVE.store(false, Ordering::SeqCst);
     destroy_and_wait(app, &[SCROLL_FRAME_LABEL, SCROLL_HUD_LABEL]).await;
 
+    // 首帧优先复用截图会话的冻结帧，避免覆盖层尚未完全收起时把 0x202020 背景拍进长图
+    let frozen_first = crate::snipaste::crop_session_frame((
+        rect.0 as f64,
+        rect.1 as f64,
+        rect.2 as f64,
+        rect.3 as f64,
+    ))
+    .ok();
+
     // 收起普通截图覆盖层，保持主窗口隐藏
     crate::teardown_session_hidden(app);
     tokio::time::sleep(Duration::from_millis(30)).await;
 
-    // 抓取首帧（放到阻塞线程池）
-    let mon_first = monitor.clone();
-    let first_frame =
-        crate::host::spawn_blocking(move || capture_region(&mon_first, rect))
-            .await
-            .map_err(|e| format!("抓屏任务异常：{e}"))?
-            .map_err(|e| format!("抓取首帧失败：{e}"))?;
+    let first_frame = match frozen_first {
+        Some(frame) => frame,
+        None => {
+            // 冻结帧不可用时回退实时抓取（放到阻塞线程池）
+            let mon_first = monitor.clone();
+            crate::host::spawn_blocking(move || capture_region(&mon_first, rect))
+                .await
+                .map_err(|e| format!("抓屏任务异常：{e}"))?
+                .map_err(|e| format!("抓取首帧失败：{e}"))?
+        }
+    };
 
     let stitcher = ScrollStitcher::new(first_frame).map_err(|e| e.to_string())?;
     let (frame_bounds, border_insets) = compute_frame_bounds(&monitor, rect);

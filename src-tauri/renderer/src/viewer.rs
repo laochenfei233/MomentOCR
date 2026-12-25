@@ -878,6 +878,15 @@ fn load_image(path: &std::path::Path) -> Loaded {
 }
 
 pub fn open(cx: &mut App, path: PathBuf) {
+    open_impl(cx, path, false);
+}
+
+/// 以 100%（1 图像像素 = 1 物理像素）模式打开图片，适合长截图等需要放大细看的场景
+pub fn open_actual(cx: &mut App, path: PathBuf) {
+    open_impl(cx, path, true);
+}
+
+fn open_impl(cx: &mut App, path: PathBuf, start_actual: bool) {
     let file_name = path
         .file_name()
         .map(|s| s.to_string_lossy().to_string())
@@ -949,6 +958,9 @@ pub fn open(cx: &mut App, path: PathBuf) {
                                 let (cw, ch) = (st.geometry.canvas_w, st.geometry.canvas_h);
                                 let mut g = Geometry::new(w, h, dpi);
                                 g.update_canvas(cw, ch, dpi as f64);
+                                if start_actual {
+                                    g.show_actual();
+                                }
                                 st.geometry = g;
                                 st.image = Some((image, w, h));
                                 st.error = None;

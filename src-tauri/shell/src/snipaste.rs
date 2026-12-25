@@ -589,7 +589,7 @@ pub fn session_active() -> bool {
 /// 显示器在虚拟桌面平铺），把每块屏的交集部分按「交集原点 − 选区原点」原样
 /// 摆放即可 1:1 无缝重建选区内容，输出尺寸 = 选区全局物理尺寸。
 /// 不做跨屏密度归一：密度差异是屏幕的真实像素密度，重采样反而引入失真。
-pub fn crop_session_region(rect: (f64, f64, f64, f64)) -> Result<Vec<u8>> {
+pub fn crop_session_frame(rect: (f64, f64, f64, f64)) -> Result<Frame> {
     let (rx, ry, rw, rh) = rect;
     if rw < 1.0 || rh < 1.0 {
         anyhow::bail!("选区太小");
@@ -624,6 +624,11 @@ pub fn crop_session_region(rect: (f64, f64, f64, f64)) -> Result<Vec<u8>> {
     if !painted {
         anyhow::bail!("选区不在任何屏幕内");
     }
+    Ok(canvas)
+}
+
+pub fn crop_session_region(rect: (f64, f64, f64, f64)) -> Result<Vec<u8>> {
+    let canvas = crop_session_frame(rect)?;
     encode_png(&canvas)
 }
 

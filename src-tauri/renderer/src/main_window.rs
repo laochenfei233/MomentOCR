@@ -12,7 +12,7 @@ use overlay_proto::{
     read_msg, write_msg, AppToMain, ComponentStatusInfo, ComponentsStatus, MainSettings,
     MainSnapshot, MainToApp, PluginMeta,
 };
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::io::{BufReader, BufWriter};
 use std::ops::Range;
@@ -80,6 +80,8 @@ enum Act {
     RemoveFile(usize),
     StartShot(&'static str),
     ShotAction(&'static str, &'static str),
+    PreviewLong,
+    SetLongZoom(bool),
     ToggleAutoStart,
     ToggleAutoCopy,
     ToggleFirstLineIndent,
@@ -165,6 +167,13 @@ enum WKind {
     Logo { size: f32 },
     Spinner,
     FileItem { index: usize },
+    Preview {
+        image: std::sync::Arc<RenderImage>,
+        disp_w: f32,
+        disp_h: f32,
+        off_x: f32,
+        off_y: f32,
+    },
 }
 
 #[derive(Clone)]
@@ -188,6 +197,13 @@ struct EditState {
     field: Field,
     text: String,
     marked: Option<Range<usize>>,
+}
+
+#[derive(Clone)]
+struct PreviewImage {
+    image: std::sync::Arc<RenderImage>,
+    width: u32,
+    height: u32,
 }
 
 struct UiState {
@@ -229,6 +245,31 @@ struct UiState {
     split_area: Option<(f32, f32, f32, f32, bool)>,
     logo: Option<std::sync::Arc<RenderImage>>,
     native_window: Option<NativeWindow>,
+    long_preview: Option<PreviewImage>,
+    long_preview_path: String,
+    long_actual: bool,
+    long_scroll: (f32, f32),
+    dpi: f32,
+    long_view_box: Cell<(f32, f32, f32, f32)>,
+    long_view_content: Cell<(f32, f32, f32, f32)>,
+}
+
+fn load_preview_image(path: &str) -> Option<PreviewImage> {
+    let bytes = std::fs::read(path).ok()?;
+    let rgba = image::load_from_memory(&bytes).ok()?.to_rgba8();
+    let (w, h) = rgba.dimensions();
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let mut raw = rgba.into_raw();
+    for px in raw.chunks_exact_mut(4) {
+        px.swap(0, 2);
+    }
+    let buf = image::RgbaImage::from_raw(w, h, raw)?;
+    let image = std::sync::Arc::new(RenderImage::new(smallvec::SmallVec::from_vec(vec![
+        image::Frame::new(buf),
+    ])));
+    Some(PreviewImage { image, width: w, height: h })
 }
 
 impl UiState {
@@ -251,6 +292,20 @@ impl UiState {
         let pages = snap.history.len().div_ceil(6).max(1);
         if self.history_page >= pages {
             self.history_page = pages - 1;
+        }
+        let next_long_path = snap
+            .long_result
+            .as_ref()
+            .map(|r| r.path.clone())
+            .unwrap_or_default();
+        if next_long_path != self.long_preview_path {
+            self.long_preview_path = next_long_path;
+            self.long_preview = if self.long_preview_path.is_empty() {
+                None
+            } else {
+                load_preview_image(&self.long_preview_path)
+            };
+            self.long_scroll = (0.0, 0.0);
         }
         self.snapshot = Some(snap);
     }
@@ -544,8 +599,15 @@ fn build_work(b: &mut Builder, ui: &UiState, snap: &MainSnapshot, content_y: f32
             if snap.last_shot_path.is_some() || snap.long_result.is_some() {
                 let has_shot = snap.last_shot_path.is_some();
                 let has_long = snap.long_result.is_some();
-                let section_h = 12.0 + (if has_shot { 20.0 + 8.0 + 70.0 + 10.0 } else { 0.0 })
-                    + (if has_long { 20.0 + 12.0 } else { 0.0 }) + 8.0;
+                let show_long_preview = has_long && ui.long_preview.is_some();
+                let long_pv_h = if has_shot { 120.0 } else { 210.0 };
+                let shot_block = if has_shot { 20.0 + 8.0 + 70.0 + 10.0 } else { 0.0 };
+                let long_block = if has_long {
+                    22.0 + 8.0 + if show_long_preview { long_pv_h + 10.0 } else { 0.0 }
+                } else {
+                    0.0
+                };
+                let section_h = 12.0 + shot_block + long_block + 8.0;
                 b.panel(0.0, y, win_w, section_h, rgb(0xFFFFFF), 0.0, None);
                 b.panel(0.0, y + section_h - 1.0, win_w, 1.0, rgb(0xE5E5EA), 0.0, None);
                 let mut sy = y + 12.0;
@@ -565,15 +627,65 @@ fn build_work(b: &mut Builder, ui: &UiState, snap: &MainSnapshot, content_y: f32
                 if has_long {
                     b.label(12.0, sy + 2.0, 74.0, 18.0, "最近长截图", 12.0, TextTone::Muted, true);
                     let dims = snap.long_result.as_ref().map(|r| format!("{} × {} px · {} 帧", r.width, r.height, r.frames)).unwrap_or_default();
-                    b.label(88.0, sy + 3.0, 220.0, 16.0, &dims, 11.0, TextTone::Muted, false);
-                    let mut ax = win_w - 12.0 - 5.0 * 50.0 + 4.0;
+                    b.label(88.0, sy + 3.0, 160.0, 16.0, &dims, 11.0, TextTone::Muted, false);
+                    let fit_style = if ui.long_actual { BtnStyle::Action } else { BtnStyle::Accent };
+                    let actual_style = if ui.long_actual { BtnStyle::Accent } else { BtnStyle::Action };
+                    b.button(252.0, sy + 1.0, 40.0, 20.0, "适应", Act::SetLongZoom(false), fit_style);
+                    b.button(294.0, sy + 1.0, 42.0, 20.0, "100%", Act::SetLongZoom(true), actual_style);
+                    let mut ax = win_w - 12.0 - 6.0 * 50.0 + 4.0;
+                    b.button(ax, sy, 46.0, 22.0, "查看", Act::PreviewLong, BtnStyle::Action);
+                    ax += 50.0;
                     for (label, action) in [("保存", "save"), ("复制", "copy"), ("贴图", "pin"), ("识别", "ocr"), ("清除", "clear")] {
-                        let style = if action == "clear" { BtnStyle::Action } else { BtnStyle::Action };
-                        b.button(ax, sy, 46.0, 22.0, label, Act::ShotAction("long", action), style);
+                        b.button(ax, sy, 46.0, 22.0, label, Act::ShotAction("long", action), BtnStyle::Action);
                         ax += 50.0;
                     }
+                    if show_long_preview {
+                        if let Some(p) = &ui.long_preview {
+                            let box_x = 12.0;
+                            let box_y = sy + 30.0;
+                            let box_w = win_w - 24.0;
+                            let box_h = long_pv_h;
+                            let pad = 8.0;
+                            let inner_w = (box_w - pad * 2.0).max(1.0);
+                            let inner_h = (box_h - pad * 2.0).max(1.0);
+                            let dpi = ui.dpi.max(0.5);
+                            let (disp_w, disp_h) = if ui.long_actual {
+                                (p.width as f32 / dpi, p.height as f32 / dpi)
+                            } else {
+                                let w = inner_w;
+                                (w, p.height as f32 * w / p.width as f32)
+                            };
+                            let max_x = (disp_w - inner_w).max(0.0);
+                            let max_y = (disp_h - inner_h).max(0.0);
+                            let sx = ui.long_scroll.0.clamp(0.0, max_x);
+                            let syo = ui.long_scroll.1.clamp(0.0, max_y);
+                            let off_x = pad + if disp_w <= inner_w { (inner_w - disp_w) / 2.0 } else { -sx };
+                            let off_y = pad - syo;
+                            ui.long_view_box.set((box_x, box_y, box_w, box_h));
+                            ui.long_view_content.set((disp_w, disp_h, inner_w, inner_h));
+                            b.push(
+                                box_x,
+                                box_y,
+                                box_w,
+                                box_h,
+                                WKind::Preview {
+                                    image: p.image.clone(),
+                                    disp_w,
+                                    disp_h,
+                                    off_x,
+                                    off_y,
+                                },
+                            );
+                        }
+                    } else {
+                        ui.long_view_box.set((0.0, 0.0, 0.0, 0.0));
+                    }
+                } else {
+                    ui.long_view_box.set((0.0, 0.0, 0.0, 0.0));
                 }
                 y += section_h;
+            } else {
+                ui.long_view_box.set((0.0, 0.0, 0.0, 0.0));
             }
             result_rect = (0.0, y, win_w, (content_bottom - y).max(60.0));
         }
@@ -2150,6 +2262,7 @@ fn build_settings(b: &mut Builder, ui: &UiState, snap: &MainSnapshot) {
 fn dispatch(shared: &Rc<RefCell<UiState>>, act: Act, window: &mut Window, cx: &mut App) {
     let mut send_msgs: Vec<AppToMain> = Vec::new();
     let mut preview_path: Option<String> = None;
+    let mut preview_actual_path: Option<String> = None;
     let mut save = false;
     let mut quit = false;
     {
@@ -2441,6 +2554,17 @@ fn dispatch(shared: &Rc<RefCell<UiState>>, act: Act, window: &mut Window, cx: &m
                 target: target.to_string(),
                 action: action.to_string(),
             }),
+            Act::PreviewLong => {
+                if let Some(lr) = &snap.long_result {
+                    if !lr.path.is_empty() {
+                        preview_actual_path = Some(lr.path.clone());
+                    }
+                }
+            }
+            Act::SetLongZoom(actual) => {
+                ui.long_actual = actual;
+                ui.long_scroll = (0.0, 0.0);
+            }
             Act::ToggleAutoStart => {
                 settings.startup.auto_start = !settings.startup.auto_start;
                 save = true;
@@ -2545,6 +2669,9 @@ fn dispatch(shared: &Rc<RefCell<UiState>>, act: Act, window: &mut Window, cx: &m
     }
     if let Some(path) = preview_path {
         crate::viewer::open(cx, std::path::PathBuf::from(path));
+    }
+    if let Some(path) = preview_actual_path {
+        crate::viewer::open_actual(cx, std::path::PathBuf::from(path));
     }
     notify(shared, cx);
 }
@@ -3043,10 +3170,11 @@ fn register_listeners(window: &mut Window, shared: &Rc<RefCell<UiState>>, focus:
         if phase != DispatchPhase::Capture {
             return;
         }
-        let dy = match event.delta {
-            ScrollDelta::Pixels(p) => p.y.as_f32(),
-            ScrollDelta::Lines(p) => p.y * 20.0,
+        let (dx, dy) = match event.delta {
+            ScrollDelta::Pixels(p) => (p.x.as_f32(), p.y.as_f32()),
+            ScrollDelta::Lines(p) => (p.x * 20.0, p.y * 20.0),
         };
+        let pointer = (event.position.x.as_f32(), event.position.y.as_f32());
         let changed = {
             let mut ui = shared_scroll.borrow_mut();
             if ui.tab == Tab::Settings {
@@ -3054,6 +3182,31 @@ fn register_listeners(window: &mut Window, shared: &Rc<RefCell<UiState>>, focus:
                 let changed = (next - ui.settings_scroll).abs() > 0.01;
                 ui.settings_scroll = next;
                 changed
+            } else if ui.tab == Tab::Snipaste {
+                let (bx, by, bw, bh) = ui.long_view_box.get();
+                let inside = bx > 0.0
+                    && pointer.0 >= bx
+                    && pointer.0 <= bx + bw
+                    && pointer.1 >= by
+                    && pointer.1 <= by + bh;
+                if inside {
+                    let (dw, dh, iw, ih) = ui.long_view_content.get();
+                    let max_x = (dw - iw).max(0.0);
+                    let max_y = (dh - ih).max(0.0);
+                    let (mut ddx, mut ddy) = (dx, dy);
+                    if event.modifiers.shift {
+                        ddx += ddy;
+                        ddy = 0.0;
+                    }
+                    let nx = (ui.long_scroll.0 - ddx).clamp(0.0, max_x);
+                    let ny = (ui.long_scroll.1 - ddy).clamp(0.0, max_y);
+                    let changed = (nx - ui.long_scroll.0).abs() > 0.01
+                        || (ny - ui.long_scroll.1).abs() > 0.01;
+                    ui.long_scroll = (nx, ny);
+                    changed
+                } else {
+                    false
+                }
             } else {
                 false
             }
@@ -3407,6 +3560,26 @@ fn render_widget(w: &Widget, logo: Option<std::sync::Arc<RenderImage>>, editor_f
             }
             el.into_any_element()
         }
+        WKind::Preview { image, disp_w, disp_h, off_x, off_y } => div()
+            .absolute()
+            .left(px(w.x))
+            .top(px(w.y))
+            .w(px(w.w))
+            .h(px(w.h))
+            .overflow_hidden()
+            .rounded(px(8.0))
+            .bg(rgb(0xF7F8FB))
+            .border_1()
+            .border_color(rgb(0xE5E5EA))
+            .child(
+                gpui::img(image.clone())
+                    .absolute()
+                    .left(px(*off_x))
+                    .top(px(*off_y))
+                    .w(px(*disp_w))
+                    .h(px(*disp_h)),
+            )
+            .into_any_element(),
         WKind::Spinner => div()
             .absolute()
             .left(px(w.x))
@@ -3444,11 +3617,15 @@ impl Render for MainView {
         let vp = window.viewport_size();
         let vp_w = vp.width.as_f32().max(320.0);
         let vp_h = vp.height.as_f32().max(260.0);
+        let scale_factor = window.scale_factor();
         {
             let mut ui = shared.borrow_mut();
             if (ui.win_w - vp_w).abs() > 0.5 || (ui.win_h - vp_h).abs() > 0.5 {
                 ui.win_w = vp_w;
                 ui.win_h = vp_h;
+            }
+            if (ui.dpi - scale_factor).abs() > 0.01 {
+                ui.dpi = scale_factor;
             }
         }
         let (widgets, logo, editor_font, tab, scroll) = {
@@ -3895,6 +4072,13 @@ pub fn run() {
         split_area: None,
         logo,
         native_window: None,
+        long_preview: None,
+        long_preview_path: String::new(),
+        long_actual: false,
+        long_scroll: (0.0, 0.0),
+        dpi: 1.0,
+        long_view_box: Cell::new((0.0, 0.0, 0.0, 0.0)),
+        long_view_content: Cell::new((0.0, 0.0, 0.0, 0.0)),
     }));
     let (tx, rx) = smol::channel::unbounded::<Incoming>();
     std::thread::spawn(move || {
@@ -4204,6 +4388,13 @@ mod tests {
             split_area: None,
             logo: None,
             native_window: None,
+            long_preview: None,
+            long_preview_path: String::new(),
+            long_actual: false,
+            long_scroll: (0.0, 0.0),
+            dpi: 1.0,
+            long_view_box: Cell::new((0.0, 0.0, 0.0, 0.0)),
+            long_view_content: Cell::new((0.0, 0.0, 0.0, 0.0)),
         }
     }
 

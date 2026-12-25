@@ -844,9 +844,23 @@ fn handle_prepare(
             let options = cx.update(|cx| window_options(cx, &frame, cursor_monitor));
             let shared_w = shared.clone();
             let index = frame.index;
+            let monitor_rect = (frame.x, frame.y, frame.width, frame.height);
             let opened = cx
                 .open_window(options, move |window, cx| {
                     configure_macos_overlay(window);
+                    #[cfg(target_os = "windows")]
+                    if let Some(ptr) = native_window::from_window(window) {
+                        native_window::exclude_from_capture(ptr);
+                        // GPUI 在混合 DPI 多屏上按主屏缩放换算副屏窗口尺寸会偏小（如 1.25/1.5），
+                        // 这里直接按显示器物理矩形重设客户区，保证任意 DPI 组合都铺满目标屏
+                        native_window::set_client_frame(
+                            ptr,
+                            monitor_rect.0,
+                            monitor_rect.1,
+                            monitor_rect.2,
+                            monitor_rect.3,
+                        );
+                    }
                     let view = cx.new(|cx| MonitorView::new(index, shared_w.clone(), cx));
                     let fh = view.read(cx).focus_handle.clone();
                     window.focus(&fh, cx);

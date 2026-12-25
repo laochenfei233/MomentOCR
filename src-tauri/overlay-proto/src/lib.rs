@@ -376,6 +376,7 @@ pub struct LongResultInfo {
     pub width: u32,
     pub height: u32,
     pub frames: u32,
+    pub path: String,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]

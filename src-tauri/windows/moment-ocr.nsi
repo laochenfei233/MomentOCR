@@ -24,6 +24,11 @@ SetCompressor /SOLID lzma
 
 !define MUI_ICON "${ROOT}\icons\icon.ico"
 !define MUI_UNICON "${ROOT}\icons\icon.ico"
+!define MUI_WELCOMEFINISHPAGE_BITMAP "${ROOT}\windows\installer-sidebar.bmp"
+!define MUI_UNWELCOMEFINISHPAGE_BITMAP "${ROOT}\windows\installer-sidebar.bmp"
+!define MUI_HEADERIMAGE
+!define MUI_HEADERIMAGE_BITMAP "${ROOT}\windows\installer-header.bmp"
+!define MUI_HEADERIMAGE_UNBITMAP "${ROOT}\windows\installer-header.bmp"
 !define MUI_ABORTWARNING
 
 !insertmacro MUI_PAGE_WELCOME

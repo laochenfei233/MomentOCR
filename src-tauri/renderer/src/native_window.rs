@@ -63,6 +63,9 @@ mod win {
         fn SetLayeredWindowAttributes(hwnd: *mut c_void, key: u32, alpha: u8, flags: u32) -> i32;
         fn GetCursorPos(point: *mut Point) -> i32;
         fn GetWindowRect(hwnd: *mut c_void, rect: *mut Rect) -> i32;
+        fn GetClientRect(hwnd: *mut c_void, rect: *mut Rect) -> i32;
+        fn ClientToScreen(hwnd: *mut c_void, point: *mut Point) -> i32;
+        fn SetWindowDisplayAffinity(hwnd: *mut c_void, affinity: u32) -> i32;
     }
 
     #[repr(C)]
@@ -105,6 +108,7 @@ mod win {
     const LWA_ALPHA: u32 = 0x0002;
     const HWND_TOPMOST: isize = -1;
     const HWND_NOTOPMOST: isize = -2;
+    const WDA_EXCLUDEFROMCAPTURE: u32 = 0x0000_0011;
 
     fn hwnd(ptr: usize) -> *mut c_void {
         ptr as *mut c_void
@@ -273,6 +277,41 @@ mod win {
             );
         }
     }
+    /// 按「客户区物理矩形」精确摆位：补偿 GPUI 对 Windows 隐形边框上下偏移的误判
+    pub fn set_client_frame(ptr: usize, x: i32, y: i32, width: u32, height: u32) {
+        let h = hwnd(ptr);
+        let mut wr = Rect { left: 0, top: 0, right: 0, bottom: 0 };
+        let mut cr = Rect { left: 0, top: 0, right: 0, bottom: 0 };
+        let mut pt = Point { x: 0, y: 0 };
+        // SAFETY: ptr 来自当前进程存活窗口，输出结构均为有效可写指针
+        unsafe {
+            if GetWindowRect(h, &mut wr) == 0
+                || GetClientRect(h, &mut cr) == 0
+                || ClientToScreen(h, &mut pt) == 0
+            {
+                return;
+            }
+            let left_inset = pt.x - wr.left;
+            let top_inset = pt.y - wr.top;
+            let right_inset = wr.right - (pt.x + (cr.right - cr.left));
+            let bottom_inset = wr.bottom - (pt.y + (cr.bottom - cr.top));
+            SetWindowPos(
+                h,
+                std::ptr::null_mut(),
+                x - left_inset,
+                y - top_inset,
+                width as i32 + left_inset + right_inset,
+                height as i32 + top_inset + bottom_inset,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+    }
+    pub fn exclude_from_capture(ptr: usize) {
+        // SAFETY: ptr 来自当前进程存活窗口；旧系统不支持时返回失败但无副作用
+        unsafe {
+            let _ = SetWindowDisplayAffinity(hwnd(ptr), WDA_EXCLUDEFROMCAPTURE);
+        }
+    }
     pub fn configure_overlay_frame(ptr: usize) {
         let h = hwnd(ptr);
         let style = get_ex_style(h);
@@ -282,8 +321,9 @@ mod win {
         );
         set_ignores_mouse(ptr, true);
         set_topmost(ptr, true);
-        // SAFETY: ptr 来自当前进程存活窗口
+        // SAFETY: ptr 来自当前进程存活窗口；系统不支持时返回失败但不影响显示
         unsafe {
+            let _ = SetWindowDisplayAffinity(h, WDA_EXCLUDEFROMCAPTURE);
             let _ = ShowWindow(h, SW_SHOW);
         }
     }
@@ -292,8 +332,9 @@ mod win {
         let style = get_ex_style(h);
         set_ex_style(h, (style | WS_EX_TOOLWINDOW) & !WS_EX_APPWINDOW);
         set_topmost(ptr, true);
-        // SAFETY: ptr 来自当前进程存活窗口
+        // SAFETY: ptr 来自当前进程存活窗口；系统不支持时返回失败但不影响显示
         unsafe {
+            let _ = SetWindowDisplayAffinity(h, WDA_EXCLUDEFROMCAPTURE);
             let _ = ShowWindow(h, SW_SHOW);
         }
     }
@@ -653,6 +694,22 @@ pub fn set_frame(ptr: NativeWindow, x: i32, y: i32, width: u32, height: u32) {
     x11::set_frame(ptr, x, y, width, height);
     #[cfg(target_os = "macos")]
     let _ = (ptr, x, y, width, height);
+}
+
+/// 按客户区物理像素矩形精确摆位（仅 Windows 需要补偿 GPUI 边框偏移）
+pub fn set_client_frame(ptr: NativeWindow, x: i32, y: i32, width: u32, height: u32) {
+    #[cfg(target_os = "windows")]
+    win::set_client_frame(ptr, x, y, width, height);
+    #[cfg(not(target_os = "windows"))]
+    let _ = (ptr, x, y, width, height);
+}
+
+/// 让窗口不进入抓屏（Windows WDA_EXCLUDEFROMCAPTURE），其他平台无操作
+pub fn exclude_from_capture(ptr: NativeWindow) {
+    #[cfg(target_os = "windows")]
+    win::exclude_from_capture(ptr);
+    #[cfg(not(target_os = "windows"))]
+    let _ = ptr;
 }
 
 #[cfg(target_os = "windows")]

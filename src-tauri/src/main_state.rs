@@ -328,6 +328,7 @@ pub fn build_snapshot() -> MainSnapshot {
         width: r.width,
         height: r.height,
         frames: r.frames,
+        path: r.path,
     });
     MainSnapshot {
         settings: redact(raw_settings),

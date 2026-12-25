@@ -583,6 +583,13 @@ pub fn run(args: Vec<String>) {
                     if let Some(ptr) = native_window::from_window(window) {
                         frame_shared.borrow_mut().frame_ptr = Some(ptr);
                         native_window::configure_overlay_frame(ptr);
+                        native_window::set_client_frame(
+                            ptr,
+                            fx.round() as i32,
+                            fy.round() as i32,
+                            fw.round().max(1.0) as u32,
+                            fh.round().max(1.0) as u32,
+                        );
                     }
                     let _ = window;
                     view
@@ -618,6 +625,13 @@ pub fn run(args: Vec<String>) {
                     if let Some(ptr) = native_window::from_window(window) {
                         hud_shared.borrow_mut().hud_ptr = Some(ptr);
                         native_window::configure_overlay_hud(ptr);
+                        native_window::set_client_frame(
+                            ptr,
+                            hx.round() as i32,
+                            hy.round() as i32,
+                            hw.round().max(1.0) as u32,
+                            hh.round().max(1.0) as u32,
+                        );
                     }
                     view
                 })

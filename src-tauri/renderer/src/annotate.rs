@@ -560,9 +560,27 @@ pub struct Layer {
     pub pixels: Vec<u8>,
 }
 
+/// 预乘 BGRA -> 直通 BGRA，供 GPUI RenderImage 使用
+fn unpremultiply_bgra(pixels: &[u8]) -> Vec<u8> {
+    let mut out = pixels.to_vec();
+    for px in out.chunks_exact_mut(4) {
+        let a = px[3] as u32;
+        if a == 0 || a == 255 {
+            continue;
+        }
+        for c in 0..3 {
+            px[c] = ((px[c] as u32 * 255 + a / 2) / a).min(255) as u8;
+        }
+    }
+    out
+}
+
 impl Layer {
     pub fn to_image(&self) -> Arc<gpui::RenderImage> {
-        let buffer = image::RgbaImage::from_raw(self.width, self.height, self.pixels.clone())
+        // GPUI RenderImage 按直通 BGRA 解释像素并在 GPU 端再乘 alpha；
+        // 图层内部保存预乘 BGRA（供合图导出），这里必须先反预乘，否则半透明笔迹会二次压暗
+        let pixels = unpremultiply_bgra(&self.pixels);
+        let buffer = image::RgbaImage::from_raw(self.width, self.height, pixels)
             .unwrap_or_else(|| image::RgbaImage::new(1, 1));
         Arc::new(gpui::RenderImage::new(smallvec::SmallVec::from_vec(vec![
             image::Frame::new(buffer),
@@ -932,6 +950,15 @@ mod tests {
         let highlighter = Annotation::new(Tool::Highlighter, (0.0, 0.0), &style);
         assert!(highlighter.effective_stroke() >= 20.0);
         assert!(highlighter.alpha() < 1.0);
+    }
+
+    #[test]
+    fn layer_image_unpremultiplies_translucent_pixels() {
+        // 纯红 alpha=0.4 的预乘 BGRA：R=102, A=102
+        let premultiplied = [0u8, 0, 102, 102, 10, 20, 30, 0];
+        let straight = unpremultiply_bgra(&premultiplied);
+        assert_eq!(&straight[0..4], &[0, 0, 255, 102]);
+        assert_eq!(&straight[4..8], &[10, 20, 30, 0]);
     }
 
     #[test]
